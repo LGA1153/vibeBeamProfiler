@@ -298,26 +298,15 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         ui.label('Exp:')
         exp_min = state.get('exp_min', 10)
         exp_max = state.get('exp_max', 500000)
-
-        def _exp2slider(us):
-            return int(math.log10(max(us, exp_min)) * 100)
-        def _slider2exp(pos):
-            return 10.0 ** (pos / 100.0)
-
-        exp_slider = ui.slider(
-            min=_exp2slider(exp_min), max=_exp2slider(exp_max),
-            value=_exp2slider(state['exposure_us']),
-            step=1,
-        ).classes('w-48').props('label-always')
         exp_input = ui.number('us', value=state['exposure_us'],
                               min=exp_min, max=exp_max,
                               format='%.0f').classes('w-24')
+        ui.label(f'({exp_min:.0f} – {exp_max:.0f} us)').classes('text-grey text-caption')
 
         ui.label('Gain:')
-        gain_slider = ui.slider(min=0, max=30, value=state['gain_db'],
-                                step=0.1).classes('w-32')
         gain_input = ui.number('dB', value=state['gain_db'],
                                min=0, max=30, format='%.1f').classes('w-20')
+        ui.label('(0.0 – 30.0 dB)').classes('text-grey text-caption')
 
         ui.space()
         method_label = ui.label('D4σ').classes('text-bold text-positive')
@@ -414,42 +403,30 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         ui.space()
         ui.label('g=toggle method  d=dark frame  c=clear dark')
 
-    # ====== Sync exposure/gain sliders <-> inputs ======
-    def on_exp_slider():
-        actual = _slider2exp(exp_slider.value)
-        exp_input.value = actual
-        state['exposure_us'] = actual
-        if state['mgr']:
-            state['mgr'].set_exposure(float(actual))
+    # ====== Sync exposure/gain to camera ======
+    # Input blur → apply immediately.  Timer catches any stragglers.
 
     def on_exp_input():
         v = exp_input.value
         if v is None:
             return
-        exp_slider.value = _exp2slider(v)
         state['exposure_us'] = v
-        if state['mgr']:
-            state['mgr'].set_exposure(float(v))
-
-    def on_gain_slider():
-        v = gain_slider.value
-        gain_input.value = v
-        state['gain_db'] = v
-        if state['mgr']:
-            state['mgr'].set_gain(float(v))
+        _apply_settings()
 
     def on_gain_input():
         v = gain_input.value
         if v is None:
             return
-        gain_slider.value = v
         state['gain_db'] = v
-        if state['mgr']:
-            state['mgr'].set_gain(float(v))
+        _apply_settings()
 
-    exp_slider.on('change', on_exp_slider)
+    def _apply_settings():
+        mgr = state.get('mgr')
+        if mgr:
+            mgr.set_exposure(float(state['exposure_us']))
+            mgr.set_gain(float(state['gain_db']))
+
     exp_input.on('blur', on_exp_input)
-    gain_slider.on('change', on_gain_slider)
     gain_input.on('blur', on_gain_input)
 
     # ====== Keyboard shortcuts ======
