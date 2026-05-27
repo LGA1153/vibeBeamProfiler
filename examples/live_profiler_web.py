@@ -25,6 +25,12 @@ from beam_profiler.beam_analysis import analyze_frame
 
 COLORMAPS = ['inferno', 'viridis', 'plasma', 'magma', 'gray', 'hot', 'jet']
 _CM_CACHE = {}
+
+# Camera model → pixel size (µm).  Models not listed here default to 2.4 µm
+# and the user must set the correct value in Settings.
+PIXEL_SIZE_UM = {
+    'MV-CS200-10UM': 2.4,
+}
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
@@ -133,6 +139,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 'last_fps_update': time.time(),
                 'frame_times': [],
                 'status_text': '',
+                'pixel_size_um': 2.4,
+                'display_unit': 'px',
                 '_latest_result': None,  # thread-safe analysis cache
                 '_latest_frame': None,
             })
@@ -146,6 +154,11 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 f"{st.device_model} | {st.width}x{st.height} | "
                 f"{st.pixel_format} | {st.transport}"
             )
+            # Look up pixel size from camera model
+            ps = PIXEL_SIZE_UM.get(st.device_model)
+            if ps is not None:
+                state['pixel_size_um'] = ps
+                state['display_unit'] = 'um'
             # Query exposure limits (ExposureTime is Float, not Int)
             exp_min, exp_max = 10.0, 500000.0
             exp_val = mgr.get_float_param("ExposureTime")
@@ -307,7 +320,15 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 # --- top row: results (left) + camera controls (right) ---
                 with ui.row().classes('items-start w-full'):
                     with ui.column().classes('gap-1 col'):
-                        ui.label('Results').classes('text-h6 text-bold')
+                        with ui.row().classes('items-center gap-2'):
+                            ui.label('Results').classes('text-h6 text-bold')
+                            unit_select = ui.select(
+                                options=['px', 'µm', 'mm'],
+                                value='µm' if state['display_unit'] == 'um' else state['display_unit'],
+                            ).classes('w-20').props('dense')
+                            unit_select.on('update:model-value',
+                                           lambda: state.update({'display_unit':
+                                               'um' if unit_select.value == 'µm' else unit_select.value}))
                         results_labels = {}
                         for key, label in [('centroid', 'Centroid'),
                                            ('d4sigma_wx', 'D4σ major'),
@@ -392,6 +413,12 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             ui.label('Analysis px:')
             anal_w = ui.number(value=state.get('max_analysis_width', 512),
                                min=128, max=2048, format='%d').classes('w-18')
+            ui.label('Pixel size (µm):')
+            pixel_size_input = ui.number(value=state['pixel_size_um'],
+                                         min=0.1, max=100.0,
+                                         format='%.2f').classes('w-24')
+            pixel_size_input.on('blur', lambda: state.update(
+                {'pixel_size_um': pixel_size_input.value}))
 
             # Dark frame
             dark_status = ui.label('Dark: OFF')
@@ -522,6 +549,13 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             f"{st.device_model} | {st.width}x{st.height} | "
             f"{st.pixel_format} | {st.transport}"
         )
+        # Look up pixel size from camera model
+        ps = PIXEL_SIZE_UM.get(st.device_model)
+        if ps is not None:
+            state['pixel_size_um'] = ps
+            state['display_unit'] = 'um'
+            pixel_size_input.value = ps
+            unit_select.value = 'µm'
         # Populate ROI + pixel format
         roi_data = _mgr.get_roi()
         roi_x.value = roi_data['offset_x']
@@ -615,19 +649,28 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
 
         # Update results
         r = result
+        unit = state.get('display_unit', 'px')
+        factor = state.get('pixel_size_um', 2.4)
+        unit_label = 'µm' if unit == 'um' else unit
+        def _conv(val_px):
+            if unit == 'px':
+                return val_px
+            um = val_px * factor
+            return um if unit == 'um' else um / 1000.0
+
         method_tag = '' if state['do_gaussian'] else ' [D4σ]'
         results_labels['centroid'].set_text(
-            f'Centroid: ({r.centroid_x:.1f}, {r.centroid_y:.1f}) px')
+            f'Centroid: ({_conv(r.centroid_x):.2f}, {_conv(r.centroid_y):.2f}) {unit_label}')
         results_labels['d4sigma_wx'].set_text(
-            f'D4σ major: {r.d4sigma_wx:.1f} px{method_tag}')
+            f'D4σ major: {_conv(r.d4sigma_wx):.2f} {unit_label}{method_tag}')
         results_labels['d4sigma_wy'].set_text(
-            f'D4σ minor: {r.d4sigma_wy:.1f} px')
+            f'D4σ minor: {_conv(r.d4sigma_wy):.2f} {unit_label}')
         results_labels['gauss_wx'].set_text(
-            f'1/e² major: {r.gauss_wx:.1f} px' if r.gauss_r2 > 0 else '1/e² major: --')
+            f'1/e² major: {_conv(r.gauss_wx):.2f} {unit_label}' if r.gauss_r2 > 0 else '1/e² major: --')
         results_labels['gauss_wy'].set_text(
-            f'1/e² minor: {r.gauss_wy:.1f} px' if r.gauss_r2 > 0 else '1/e² minor: --')
-        results_labels['fwhm_x'].set_text(f'FWHM X: {r.fwhm_x:.1f} px')
-        results_labels['fwhm_y'].set_text(f'FWHM Y: {r.fwhm_y:.1f} px')
+            f'1/e² minor: {_conv(r.gauss_wy):.2f} {unit_label}' if r.gauss_r2 > 0 else '1/e² minor: --')
+        results_labels['fwhm_x'].set_text(f'FWHM X: {_conv(r.fwhm_x):.2f} {unit_label}')
+        results_labels['fwhm_y'].set_text(f'FWHM Y: {_conv(r.fwhm_y):.2f} {unit_label}')
         results_labels['ellipticity'].set_text(f'Ellipticity: {r.ellipticity:.4f}')
         results_labels['peak'].set_text(f'Peak: {r.peak_fluence:.0f}')
         results_labels['power'].set_text(f'Power: {r.total_power:.0f}')
@@ -655,7 +698,18 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         _plot_start = time.time()
         def _render():
             try:
-                _update_profiles(result, xy_profile_plot)
+                unit = state.get('display_unit', 'px')
+                ps = state.get('pixel_size_um', 2.4)
+                if unit == 'px':
+                    pf = 1.0
+                    plabel = 'px'
+                elif unit == 'um':
+                    pf = ps
+                    plabel = 'µm'
+                else:
+                    pf = ps / 1000.0
+                    plabel = 'mm'
+                _update_profiles(result, xy_profile_plot, pf, plabel)
                 _update_histogram(result, hist_plot)
                 # Track plot FPS
                 dt = time.time() - _plot_start
@@ -706,7 +760,7 @@ def _update_histogram(result, hist_plot):
         print(f'[histogram] {e}')
 
 
-def _update_profiles(result, xy_plot):
+def _update_profiles(result, xy_plot, factor=1.0, plabel='px'):
     """Update X/Y slice profile plots (side-by-side subplots in one figure)."""
     try:
         if xy_plot.is_deleted:
@@ -717,30 +771,34 @@ def _update_profiles(result, xy_plot):
             ax1, ax2 = fig.subplots(1, 2)
 
             if result.col_profile_x is not None and result.col_profile_values is not None:
-                ax1.plot(result.col_profile_x, result.col_profile_values,
+                x = result.col_profile_x * factor
+                cx = result.centroid_x * factor
+                ax1.plot(x, result.col_profile_values,
                          color='#ff7f0e', linewidth=1.5)
                 ax1.set_ylim(bottom=0)
-                ax1.axvline(result.centroid_x, color='lime', linewidth=1, linestyle='--')
+                ax1.axvline(cx, color='lime', linewidth=1, linestyle='--')
                 if result.fwhm_x > 0:
-                    hw = result.fwhm_x / 2
-                    ax1.axvline(result.centroid_x - hw, color='cyan', linewidth=1, linestyle=':')
-                    ax1.axvline(result.centroid_x + hw, color='cyan', linewidth=1, linestyle=':')
+                    hw = result.fwhm_x / 2 * factor
+                    ax1.axvline(cx - hw, color='cyan', linewidth=1, linestyle=':')
+                    ax1.axvline(cx + hw, color='cyan', linewidth=1, linestyle=':')
             ax1.set_title('X Profile', fontsize=13, fontweight='bold')
-            ax1.set_xlabel('px', fontsize=11)
+            ax1.set_xlabel(plabel, fontsize=11)
             ax1.set_ylabel('Intensity', fontsize=10)
             ax1.tick_params(labelsize=10, width=1)
 
             if result.row_profile_y is not None and result.row_profile_values is not None:
-                ax2.plot(result.row_profile_y, result.row_profile_values,
+                y = result.row_profile_y * factor
+                cy = result.centroid_y * factor
+                ax2.plot(y, result.row_profile_values,
                          color='#ff7f0e', linewidth=1.5)
                 ax2.set_ylim(bottom=0)
-                ax2.axvline(result.centroid_y, color='lime', linewidth=1, linestyle='--')
+                ax2.axvline(cy, color='lime', linewidth=1, linestyle='--')
                 if result.fwhm_y > 0:
-                    hw = result.fwhm_y / 2
-                    ax2.axvline(result.centroid_y - hw, color='cyan', linewidth=1, linestyle=':')
-                    ax2.axvline(result.centroid_y + hw, color='cyan', linewidth=1, linestyle=':')
+                    hw = result.fwhm_y / 2 * factor
+                    ax2.axvline(cy - hw, color='cyan', linewidth=1, linestyle=':')
+                    ax2.axvline(cy + hw, color='cyan', linewidth=1, linestyle=':')
             ax2.set_title('Y Profile', fontsize=13, fontweight='bold')
-            ax2.set_xlabel('px', fontsize=11)
+            ax2.set_xlabel(plabel, fontsize=11)
             ax2.set_ylabel('Intensity', fontsize=10)
             ax2.tick_params(labelsize=10, width=1)
 
