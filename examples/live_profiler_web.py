@@ -293,25 +293,6 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
     with ui.header(elevated=True).classes('bg-primary text-white'):
         ui.label('Laser Beam Profiler').classes('text-h5')
 
-    # ====== Control bar (always visible) ======
-    with ui.row().classes('items-center gap-2 w-full bg-grey-2 q-pa-sm'):
-        ui.label('Exp:')
-        exp_min = state.get('exp_min', 10)
-        exp_max = state.get('exp_max', 500000)
-        exp_input = ui.number('us', value=state['exposure_us'],
-                              min=exp_min, max=exp_max,
-                              format='%.0f').classes('w-24')
-        ui.label(f'({exp_min:.0f} – {exp_max:.0f} us)').classes('text-grey text-caption')
-
-        ui.label('Gain:')
-        gain_input = ui.number('dB', value=state['gain_db'],
-                               min=0, max=30, format='%.1f').classes('w-20')
-        ui.label('(0.0 – 30.0 dB)').classes('text-grey text-caption')
-
-        ui.space()
-        method_label = ui.label('D4σ').classes('text-bold text-positive')
-        fps_label = ui.label('FPS: --').classes('text-bold')
-
     # ====== Main content: left-right splitter ======
     with ui.splitter(value=45).classes('w-full') as splitter:
         # LEFT: 2D beam display
@@ -320,23 +301,42 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 '', cross=True,
             ).classes('w-full')
 
-        # RIGHT: Results + Profiles
+        # RIGHT: camera controls, results, profiles
         with splitter.after:
             with ui.column().classes('gap-1 q-pa-sm'):
-                ui.label('Results').classes('text-h6 text-bold')
-                results_labels = {}
-                for key, label in [('centroid', 'Centroid'),
-                                   ('d4sigma_wx', 'D4σ major'),
-                                   ('d4sigma_wy', 'D4σ minor'),
-                                   ('gauss_wx', '1/e² major'),
-                                   ('gauss_wy', '1/e² minor'),
-                                   ('fwhm_x', 'FWHM X'),
-                                   ('fwhm_y', 'FWHM Y'),
-                                   ('ellipticity', 'Ellipticity'),
-                                   ('peak', 'Peak'),
-                                   ('power', 'Power'),
-                                   ('r2', 'R²')]:
-                    results_labels[key] = ui.label(f'{label}: --').classes('text-body1')
+                # --- top row: results (left) + camera controls (right) ---
+                with ui.row().classes('items-start w-full'):
+                    with ui.column().classes('gap-1 col'):
+                        ui.label('Results').classes('text-h6 text-bold')
+                        results_labels = {}
+                        for key, label in [('centroid', 'Centroid'),
+                                           ('d4sigma_wx', 'D4σ major'),
+                                           ('d4sigma_wy', 'D4σ minor'),
+                                           ('gauss_wx', '1/e² major'),
+                                           ('gauss_wy', '1/e² minor'),
+                                           ('fwhm_x', 'FWHM X'),
+                                           ('fwhm_y', 'FWHM Y'),
+                                           ('ellipticity', 'Ellipticity'),
+                                           ('peak', 'Peak'),
+                                           ('power', 'Power'),
+                                           ('r2', 'R²')]:
+                            results_labels[key] = ui.label(f'{label}: --').classes('text-body1')
+
+                    ui.space()
+                    with ui.column().classes('gap-1 items-end'):
+                        exp_min = state.get('exp_min', 10)
+                        exp_max = state.get('exp_max', 500000)
+                        exp_input = ui.number('Exp (us)', value=state['exposure_us'],
+                                              min=exp_min, max=exp_max,
+                                              format='%.0f').classes('w-28')
+                        ui.label(f'{exp_min:.0f} – {exp_max:.0f} us').classes('text-grey text-caption')
+
+                        gain_input = ui.number('Gain (dB)', value=state['gain_db'],
+                                               min=0, max=30, format='%.1f').classes('w-28')
+                        ui.label('0.0 – 30.0 dB').classes('text-grey text-caption')
+
+                        method_label = ui.label('D4σ').classes('text-bold text-positive')
+                        fps_label = ui.label('Cam FPS: --').classes('text-bold')
 
                 ui.separator()
 
