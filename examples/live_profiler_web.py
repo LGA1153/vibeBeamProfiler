@@ -337,6 +337,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
 
                         method_label = ui.label('D4σ').classes('text-bold text-positive')
                         fps_label = ui.label('Cam FPS: --').classes('text-bold')
+                        ui_fps_label = ui.label('UI FPS: --').classes('text-bold text-grey')
+                        plot_fps_label = ui.label('Plot FPS: --').classes('text-grey')
 
                 ui.separator()
 
@@ -536,6 +538,18 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
     # ==================================================================
 
     def update_loop():
+        # Track UI refresh rate (exponential moving average)
+        now = time.time()
+        last_ui = state.get('_last_ui_time')
+        if last_ui is not None:
+            dt = now - last_ui
+            if dt > 0:
+                alpha = 0.3
+                prev = state.get('_ui_fps', 0.0)
+                inst = 1.0 / dt
+                state['_ui_fps'] = alpha * inst + (1 - alpha) * prev if prev > 0 else inst
+        state['_last_ui_time'] = now
+
         # Read latest analysis result from background thread
         if state['demo']:
             result = demo_frame()
@@ -547,6 +561,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             return
 
         fps_label.set_text(f'Cam FPS: {state["fps"]:.1f}')
+        ui_fps_label.set_text(f'UI FPS: {state.get("_ui_fps", 0):.1f}')
+        plot_fps_label.set_text(f'Plot FPS: {state.get("_plot_fps", 0):.1f}')
         status_label.set_text(state['status_text'])
 
         # Downscale frame for display
@@ -618,37 +634,70 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         results_labels['r2'].set_text(
             f'R²: {r.gauss_r2:.4f}' if r.gauss_r2 > 0 else 'R²: N/A')
 
-        # Update plots
-        _update_profiles(result, xy_profile_plot)
-        _update_histogram(result, hist_plot)
-
-    # Start timer
+    # Start timer — main loop updates display + results only (fast)
     timer = ui.timer(0.05, update_loop)  # 50ms → ~20fps target
+
+    # ISSUE: matplotlib takes ~300ms per render on 20MP data, limiting plot
+    # FPS to ~3 even with background-thread rendering.  To fix:
+    #   a) Switch from ui.pyplot to ui.echarts (client-side JS, zero Python cost)
+    #   b) Or render plots to PNG with Agg backend, then display as ui.image
+    #   c) Or reduce plot resolution / reuse axes instead of clearing each frame
+    # Plots rendered in a background thread so matplotlib doesn't block the UI
+    _plot_running = [False]  # mutable flag (Python closure over list)
+
+    def update_plots():
+        if _plot_running[0]:
+            return  # skip if previous plot update still in progress
+        result = state.get('_latest_result') if not state['demo'] else demo_frame()
+        if result is None:
+            return
+        _plot_running[0] = True
+        _plot_start = time.time()
+        def _render():
+            try:
+                _update_profiles(result, xy_profile_plot)
+                _update_histogram(result, hist_plot)
+                # Track plot FPS
+                dt = time.time() - _plot_start
+                prev = state.get('_plot_fps', 0.0)
+                if dt > 0:
+                    state['_plot_fps'] = 0.3 / dt + 0.7 * prev if prev > 0 else 1.0 / dt
+            finally:
+                _plot_running[0] = False
+        _thr.Thread(target=_render, daemon=True).start()
+
+    plot_timer = ui.timer(0.35, update_plots)  # fire often, _plot_running skips overlap
 
 
 def _update_histogram(result, hist_plot):
-    """Update pixel intensity histogram."""
+    """Update pixel intensity histogram.
+
+    Uses np.histogram on the full frame (fast, preserves every pixel's info
+    via binning), then plots only 64 bars with matplotlib.
+    """
     try:
         if hist_plot.is_deleted or result.frame is None:
             return
-        frame = result.frame
-        h, w = frame.shape
-        if w > 800:
-            import cv2
-            s = 800 / w
-            frame = cv2.resize(frame, (800, int(h * s)), interpolation=cv2.INTER_AREA)
-        data = frame.ravel()
-        vmax = np.percentile(data, 99.9)
-        vmin = np.percentile(data, 0.1)
-        if vmax <= vmin:
+        data = result.frame.ravel()
+        x_max = float(np.max(data))
+        if x_max <= 0:
             return
+        x_lim = max(int(np.ceil(x_max / 10.0)) * 10, int(x_max) + 1)
+
+        # Fast numpy binning on full-res data, then plot bars
+        counts, edges = np.histogram(data, bins=64, range=(0, x_lim))
+        centers = (edges[:-1] + edges[1:]) / 2
+        widths = edges[1:] - edges[:-1]
+
         with hist_plot:
             fig = hist_plot.fig
             fig.clear()
             ax = fig.subplots()
-            ax.hist(data, bins=64, range=(vmin, vmax),
-                    color='#1f77b4', alpha=0.8, edgecolor='none')
+            ax.bar(centers, counts, width=widths, color='#1f77b4', alpha=0.8)
+            ax.set_yscale('log')
             ax.axvline(result.peak_fluence, color='lime', linewidth=0.5, linestyle='--')
+            ax.set_xlim(0, x_lim)
+            ax.xaxis.set_major_locator(plt.MaxNLocator(integer=True))
             ax.set_title('Intensity Histogram', fontsize=13, fontweight='bold')
             ax.set_xlabel('Pixel value', fontsize=11)
             ax.tick_params(labelsize=10, width=1)
