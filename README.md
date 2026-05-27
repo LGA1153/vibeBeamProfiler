@@ -1,0 +1,109 @@
+# Hikvision Beam Profiler
+
+Use Hikvision industrial cameras as a laser beam quality profiler. Real-time
+2D elliptical Gaussian fitting, D4σ (ISO 11146), centroid, FWHM, dark-frame
+subtraction, and M² beam quality measurement.
+
+## Prerequisites
+
+### 1. Hikvision MVS SDK
+
+Download and install the [Hikvision Machine Vision Software (MVS)](https://www.hikrobotics.com/en/machinevision) for Windows.
+
+After installation, set the environment variable:
+```
+MVCAM_COMMON_RUNENV=C:\Program Files (x86)\MVS\Development
+```
+
+### 2. Python dependencies
+
+```
+pip install -r requirements.txt
+```
+
+## Quick start
+
+```
+# Browser-based GUI (recommended) — second camera
+python examples\live_profiler_web.py --camera 1
+
+# Use synthetic data (no camera)
+python examples\live_profiler_web.py --demo
+
+# Desktop OpenCV GUI
+python examples\live_profiler.py
+
+# Single-shot analysis
+python examples\single_shot.py --camera --exposure 5000 --csv results.csv
+
+# List connected cameras
+python examples\single_shot.py --list
+```
+
+## M² beam quality measurement
+
+```
+# Interactive mode (move z-stage, press SPACE at each position)
+python examples\m2_measurement.py --camera --wavelength 1064
+
+# From saved images with a positions file
+python examples\m2_measurement.py images/*.bmp --positions z_positions.txt --wavelength 632.8
+```
+
+## Beam metrics
+
+| Metric | Method |
+|--------|--------|
+| **Centroid** | Center-of-mass of the intensity distribution |
+| **D4σ width** | ISO 11146 second-moment (4σ) — model-free |
+| **Gaussian fit** | 2D elliptical Gaussian via Levenberg-Marquardt — most robust for near-Gaussian beams |
+| **1/e² width** | Elliptical Gaussian half-widths on major/minor axes |
+| **FWHM** | Horizontal and vertical slice through centroid |
+| **Ellipticity** | Minor / major axis ratio (always ≤ 1) |
+| **M² factor** | Hyperbolic fit of beam width vs. z-position |
+
+## Controls (`live_profiler_web.py`)
+
+| Key | Action |
+|-----|--------|
+| `g` | Toggle Gaussian fit / D4σ |
+| `d` | Capture dark frame (block laser first!) |
+| `c` | Clear dark frame |
+
+## Controls (`live_profiler.py`)
+
+| Key | Action |
+|-----|--------|
+| `q` / `Esc` | Quit |
+| `g` | Toggle Gaussian fitting |
+| `d` | Capture dark frame |
+| `s` | Save current frame as PNG |
+| `h` | Toggle help bar |
+| `i` | Print camera status |
+| Mouse drag | Select ROI |
+| Right-click | Reset ROI to full sensor |
+
+## Project structure
+
+```
+beam_profiler/          # Core library (no MVS SDK dependency except camera.py)
+├── camera.py           # CameraManager — wraps Hikvision MVS C++ SDK
+├── beam_analysis.py    # Centroid, Gaussian fit, D4σ, FWHM
+├── display.py          # OpenCV display rendering with overlays
+├── gui.py              # OpenCV desktop GUI
+├── utils.py            # Pixel format conversion utilities
+└── profiles/           # Reusable beam model functions
+    ├── gaussian.py     # 2D elliptical Gaussian model
+    ├── general.py      # Model-free metrics (FWHM, knife-edge)
+    └── top_hat.py      # Flat-top beam analysis
+examples/
+├── live_profiler_web.py    # NiceGUI browser-based profiler (primary UI)
+├── live_profiler.py        # OpenCV desktop profiler
+├── single_shot.py          # Single-frame analysis + report
+└── m2_measurement.py       # M² beam quality via z-scan
+mvs_ref/                # Hikvision MVS SDK reference examples (read-only)
+```
+
+## License
+
+MIT

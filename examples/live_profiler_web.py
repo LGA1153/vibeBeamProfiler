@@ -1,0 +1,789 @@
+#!/usr/bin/env python3
+"""Laser Beam Profiler — NiceGUI-based GUI.
+
+Browser-based, Python-only UI. No HTML/JS required.
+
+Usage:
+  python live_profiler_web.py              # connect first camera
+  python live_profiler_web.py --camera 3   # specific camera index
+  python live_profiler_web.py --demo       # synthetic data, no camera needed
+  python live_profiler_web.py --native     # desktop window instead of browser
+"""
+
+import sys, os, time, math
+
+import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+
+from beam_profiler.camera import CameraManager
+from beam_profiler.beam_analysis import analyze_frame
+
+# ---------------------------------------------------------------------------
+# Display helpers
+# ---------------------------------------------------------------------------
+
+COLORMAPS = ['inferno', 'viridis', 'plasma', 'magma', 'gray', 'hot', 'jet']
+_CM_CACHE = {}
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+
+def _get_cmap(name: str):
+    if name not in _CM_CACHE:
+        _CM_CACHE[name] = plt.get_cmap(name)
+    return _CM_CACHE[name]
+
+def frame_to_rgba(frame: np.ndarray, cmap_name: str = 'inferno',
+                  vmin: float | None = None, vmax: float | None = None) -> np.ndarray:
+    """Convert float32 (H,W) to RGBA uint8 via matplotlib colormap.
+
+    By default uses fixed range 0-255 (Mono8) so dark = dark.
+    Set vmin/vmax for auto-scaling.
+    """
+    f = np.maximum(frame, 0).astype(np.float64)
+    if vmin is not None and vmax is not None:
+        if vmax <= vmin:
+            vmax = vmin + 1.0
+    else:
+        # Fixed range: Mono8 default 0-255. For higher bit depths, use data max.
+        vmin = 0.0
+        vmax = max(float(np.max(f)), 1.0)
+    f_norm = np.clip((f - vmin) / (vmax - vmin), 0, 1)
+    rgba = _get_cmap(cmap_name)(f_norm)  # (H, W, 4) float64
+    return (rgba * 255).astype(np.uint8)
+
+def downscale(frame: np.ndarray, max_width: int = 800) -> np.ndarray:
+    """Downscale frame for display, preserving aspect ratio."""
+    h, w = frame.shape[:2]
+    if w <= max_width:
+        return frame
+    new_w = max_width
+    new_h = int(h * max_width / w)
+    import cv2
+    return cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_AREA)
+
+def make_svg_overlay(result, img_w: int, img_h: int) -> str:
+    """Build SVG overlay string for crosshair + ellipse at beam position.
+
+    Coordinates are in the display image space (after downscaling).
+    """
+    cx = result.centroid_x
+    cy = result.centroid_y
+    wm = result.gauss_wx / 2.0   # half-width for ellipse radius
+    wn = result.gauss_wy / 2.0
+    angle = math.degrees(result.gauss_theta) if result.gauss_r2 > 0 else math.degrees(result.d4sigma_theta)
+
+    # Crosshair
+    ch_len = 15
+    svg = (
+        f'<line x1="{cx-ch_len}" y1="{cy}" x2="{cx+ch_len}" y2="{cy}" '
+        f'stroke="lime" stroke-width="1"/>'
+        f'<line x1="{cx}" y1="{cy-ch_len}" x2="{cx}" y2="{cy+ch_len}" '
+        f'stroke="lime" stroke-width="1"/>'
+        f'<circle cx="{cx}" cy="{cy}" r="3" fill="none" stroke="lime" stroke-width="1"/>'
+    )
+
+    # Ellipse (only if fit succeeded and width > 0)
+    if wm > 1 and wn > 1 and result.gauss_r2 > 0:
+        svg += (
+            f'<ellipse cx="{cx}" cy="{cy}" rx="{wm}" ry="{wn}" '
+            f'transform="rotate({angle} {cx} {cy})" '
+            f'fill="none" stroke="yellow" stroke-width="1"/>'
+        )
+
+    # FWHM markers on crosshair lines (horizontal)
+    if result.fwhm_x > 0:
+        hw = result.fwhm_x / 2
+        svg += (
+            f'<line x1="{cx-hw}" y1="{cy-6}" x2="{cx-hw}" y2="{cy+6}" '
+            f'stroke="cyan" stroke-width="1"/>'
+            f'<line x1="{cx+hw}" y1="{cy-6}" x2="{cx+hw}" y2="{cy+6}" '
+            f'stroke="cyan" stroke-width="1"/>'
+        )
+
+    return svg
+
+
+# ---------------------------------------------------------------------------
+# NiceGUI app
+# ---------------------------------------------------------------------------
+
+def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = None):
+    """Build UI widgets. Camera must be already opened via on_startup."""
+
+    from nicegui import ui
+
+    # If shared state provided, use it; otherwise create local (for standalone test)
+    if shared is not None:
+        state = shared
+        if 'dark_frame' not in state:
+            state.update({
+                'dark_frame': None,
+                'do_gaussian': False,   # Default: fast D4σ, toggle with 'g'
+                'exposure_us': 10000.0,
+                'gain_db': 0.0,
+                'frame_rate': 0.0,
+                'cmap': 'inferno',
+                'max_display_width': 800,
+                'max_analysis_width': 512,
+                'exp_min': 10,
+                'exp_max': 500000,
+                'fps': 0.0,
+                'last_fps_update': time.time(),
+                'frame_times': [],
+                'status_text': '',
+                '_latest_result': None,  # thread-safe analysis cache
+                '_latest_frame': None,
+            })
+        mgr = state.get('mgr')
+        if mgr and not state.get('_initialized'):
+            st = mgr.get_status()
+            state['exposure_us'] = st.exposure_us or 10000
+            state['gain_db'] = st.gain_db or 0
+            state['frame_rate'] = st.frame_rate or 0
+            state['status_text'] = (
+                f"{st.device_model} | {st.width}x{st.height} | "
+                f"{st.pixel_format} | {st.transport}"
+            )
+            # Query exposure limits (ExposureTime is Float, not Int)
+            exp_min, exp_max = 10.0, 500000.0
+            exp_val = mgr.get_float_param("ExposureTime")
+            if exp_val is not None:
+                state['exposure_us'] = exp_val
+            # Read range via MVCC_FLOATVALUE which has fMin/fMax
+            if mgr._cam:
+                try:
+                    from CameraParams_header import MVCC_FLOATVALUE
+                    st = MVCC_FLOATVALUE()
+                    from ctypes import memset, sizeof, byref
+                    memset(byref(st), 0, sizeof(st))
+                    if mgr._cam.MV_CC_GetFloatValue("ExposureTime", st) == 0:
+                        exp_min = float(st.fMin)
+                        exp_max = float(st.fMax)
+                except Exception:
+                    pass
+            state['exp_min'] = max(exp_min, 1)
+            state['exp_max'] = exp_max
+            state['_initialized'] = True
+        state.setdefault('exp_min', 10)
+        state.setdefault('exp_max', 500000)
+    else:
+        state = {
+            'camera_index': camera_index, 'demo': demo, 'mgr': None,
+            'dark_frame': None, 'do_gaussian': True,
+            'exposure_us': 10000.0, 'gain_db': 0.0, 'frame_rate': 0.0,
+            'cmap': 'inferno', 'max_display_width': 800,
+            'fps': 0.0, 'fps_samples': [], 'last_fps_update': time.time(),
+            'frame_times': [], 'status_text': '',
+        }
+
+    # ---- FPS tracker (real camera frames, not display refresh) ----
+    state['_frame_count'] = 0
+    state['_fps_start'] = time.time()
+
+    def update_fps():
+        now = time.time()
+        elapsed = now - state.get('_fps_start', now)
+        count = state.get('_frame_count', 0)
+        if elapsed > 1.0 and count > 0:
+            state['fps'] = count / elapsed
+            state['_frame_count'] = 0
+            state['_fps_start'] = now
+
+    # ---- Analysis (runs in bg thread so UI stays responsive) ----
+    import threading as _thr
+
+    def _analysis_worker():
+        """Background thread: grab frame, downscale, analyze, cache result.
+        Only re-analyzes when a NEW frame arrives (checks frame number)."""
+        last_frame_num = -1
+        while True:
+            if not state.get('_running', True):
+                break
+            if state['demo']:
+                time.sleep(0.1)
+                continue
+            mgr = state.get('mgr')
+            if mgr is None:
+                time.sleep(0.2)
+                continue
+            frame = mgr.get_latest_frame()
+            if frame is None:
+                time.sleep(0.01)
+                continue
+
+            # Check if this is actually a new frame from the camera
+            info = mgr.get_latest_frame_info()
+            fn = info.get('frame_num', -1) if info else -1
+            if fn == last_frame_num:
+                time.sleep(0.005)  # no new frame yet, brief sleep
+                continue
+            last_frame_num = fn
+
+            # Update FPS based on real new frames
+            state['_frame_count'] = state.get('_frame_count', 0) + 1
+
+            # Downscale for analysis (huge speedup for 20MP sensors)
+            aw = state.get('max_analysis_width', 512)
+            h, w = frame.shape
+            if w > aw:
+                import cv2
+                scale = aw / w
+                small = cv2.resize(frame, (aw, int(h * scale)),
+                                   interpolation=cv2.INTER_AREA)
+            else:
+                small = frame
+
+            result = analyze_frame(small, dark_frame=state['dark_frame'],
+                                   do_gaussian_fit=state['do_gaussian'])
+            # Scale results back to original coordinates
+            if small is not frame:
+                s = w / aw
+                result.centroid_x *= s
+                result.centroid_y *= s
+                result.gauss_cx *= s
+                result.gauss_cy *= s
+                result.gauss_wx *= s
+                result.gauss_wy *= s
+                result.d4sigma_wx *= s
+                result.d4sigma_wy *= s
+                result.fwhm_x *= s
+                result.fwhm_y *= s
+                # Recompute slice profiles on full-res frame (fast — 2 slices)
+                h_full, w_full = frame.shape
+                cx_i = int(round(np.clip(result.centroid_x, 0, w_full - 1)))
+                cy_i = int(round(np.clip(result.centroid_y, 0, h_full - 1)))
+                result.row_profile_y = np.arange(h_full, dtype=np.float64)
+                result.row_profile_values = frame[:, cx_i].astype(np.float64).copy()
+                result.col_profile_x = np.arange(w_full, dtype=np.float64)
+                result.col_profile_values = frame[cy_i, :].astype(np.float64).copy()
+
+            result.frame = frame
+            state['_latest_result'] = result
+            state['_latest_frame'] = frame
+
+    state['_running'] = True
+    _worker_thread = _thr.Thread(target=_analysis_worker, daemon=True)
+    _worker_thread.start()
+
+    def demo_frame():
+        t = time.time()
+        w, h = 1280, 1024
+        y, x = np.indices((h, w))
+        cx = w / 2 + 40 * math.sin(t * 0.5)
+        cy = h / 2 + 30 * math.cos(t * 0.7)
+        sx = 25 + 8 * math.sin(t * 0.3)
+        sy = 20 + 6 * math.cos(t * 0.4)
+        th = t * 0.2
+        ct, st = math.cos(th), math.sin(th)
+        dx, dy = x - cx, y - cy
+        a = ct * ct / (2 * sx ** 2) + st * st / (2 * sy ** 2)
+        b = -st * ct / (2 * sx ** 2) + st * ct / (2 * sy ** 2)
+        c0 = st * st / (2 * sx ** 2) + ct * ct / (2 * sy ** 2)
+        arg = a * dx * dx + 2 * b * dx * dy + c0 * dy * dy
+        frame = 200 * np.exp(-arg) + 5
+        frame += np.random.normal(0, 2, (h, w))
+        frame = np.maximum(frame, 0).astype(np.float32)
+        result = analyze_frame(frame, dark_frame=None, do_gaussian_fit=True)
+        result.frame = frame
+        return result
+
+    # ---- UI construction (single-page, no tabs) ----
+    with ui.header(elevated=True).classes('bg-primary text-white'):
+        ui.label('Laser Beam Profiler').classes('text-h5')
+
+    # ====== Control bar (always visible) ======
+    with ui.row().classes('items-center gap-2 w-full bg-grey-2 q-pa-sm'):
+        ui.label('Exp:')
+        exp_min = state.get('exp_min', 10)
+        exp_max = state.get('exp_max', 500000)
+
+        def _exp2slider(us):
+            return int(math.log10(max(us, exp_min)) * 100)
+        def _slider2exp(pos):
+            return 10.0 ** (pos / 100.0)
+
+        exp_slider = ui.slider(
+            min=_exp2slider(exp_min), max=_exp2slider(exp_max),
+            value=_exp2slider(state['exposure_us']),
+            step=1,
+        ).classes('w-48').props('label-always')
+        exp_input = ui.number('us', value=state['exposure_us'],
+                              min=exp_min, max=exp_max,
+                              format='%.0f').classes('w-24')
+
+        ui.label('Gain:')
+        gain_slider = ui.slider(min=0, max=30, value=state['gain_db'],
+                                step=0.1).classes('w-32')
+        gain_input = ui.number('dB', value=state['gain_db'],
+                               min=0, max=30, format='%.1f').classes('w-20')
+
+        ui.space()
+        method_label = ui.label('D4σ').classes('text-bold text-positive')
+        fps_label = ui.label('FPS: --').classes('text-bold')
+
+    # ====== Main content: left-right splitter ======
+    with ui.splitter(value=45).classes('w-full') as splitter:
+        # LEFT: 2D beam display
+        with splitter.before:
+            beam_image = ui.interactive_image(
+                '', cross=True,
+            ).classes('w-full')
+
+        # RIGHT: Results + Profiles
+        with splitter.after:
+            with ui.column().classes('gap-1 q-pa-sm'):
+                ui.label('Results').classes('text-h6 text-bold')
+                results_labels = {}
+                for key, label in [('centroid', 'Centroid'),
+                                   ('d4sigma_wx', 'D4σ major'),
+                                   ('d4sigma_wy', 'D4σ minor'),
+                                   ('gauss_wx', '1/e² major'),
+                                   ('gauss_wy', '1/e² minor'),
+                                   ('fwhm_x', 'FWHM X'),
+                                   ('fwhm_y', 'FWHM Y'),
+                                   ('ellipticity', 'Ellipticity'),
+                                   ('peak', 'Peak'),
+                                   ('power', 'Power'),
+                                   ('r2', 'R²')]:
+                    results_labels[key] = ui.label(f'{label}: --').classes('text-body1')
+
+                ui.separator()
+
+                # X/Y slice profiles side-by-side (single figure with 2 subplots)
+                ui.label('X / Y Profiles').classes('text-subtitle1 text-bold')
+                xy_profile_plot = ui.pyplot(close=False, figsize=(6, 2.2)).style('max-height: 180px').classes('w-full')
+
+                # Histogram — same width as X+Y combined
+                ui.label('Histogram').classes('text-subtitle1 text-bold')
+                hist_plot = ui.pyplot(close=False, figsize=(6, 2.2)).style('max-height: 180px').classes('w-full')
+
+    # ====== Collapsible settings ======
+    with ui.expansion('Settings', icon='settings', value=False).classes('w-full'):
+        with ui.row().classes('items-center gap-2'):
+            # Camera selector
+            if not state['demo']:
+                devs = CameraManager.enumerate_devices()
+                dev_opts = {
+                    f"[{d.index}] {d.model} (S/N:{d.serial})": d.index
+                    for d in devs
+                }
+            else:
+                dev_opts = {'Demo (no camera)': 0}
+            device_select = ui.select(options=dev_opts, value=None).classes('w-64')
+            device_select.value = 0 if state['demo'] else state['camera_index']
+            ui.button('Reconnect', icon='refresh', on_click=lambda: reconnect())
+
+            # Pixel format
+            pf_select = ui.select(options={'Mono8': 'Mono8'}, value='Mono8').classes('w-36')
+
+            # ROI
+            roi_x = ui.number('X', value=0, min=0, format='%d').classes('w-16')
+            roi_y = ui.number('Y', value=0, min=0, format='%d').classes('w-16')
+            roi_w = ui.number('W', value=0, min=0, format='%d').classes('w-20')
+            roi_h = ui.number('H', value=0, min=0, format='%d').classes('w-20')
+            ui.button('Set ROI', on_click=lambda: apply_roi())
+            ui.button('Full', on_click=lambda: reset_roi())
+
+        with ui.row().classes('items-center gap-2'):
+            # Colormap
+            cmap_select = ui.select(options=COLORMAPS, value=state['cmap']).classes('w-28')
+            cmap_select.on('update:model-value',
+                           lambda e: state.update({'cmap': e.args[0]}))
+
+            # Display / analysis width
+            ui.label('Display px:')
+            disp_w = ui.number(value=state['max_display_width'], min=200, max=2000,
+                               format='%d').classes('w-18')
+            ui.label('Analysis px:')
+            anal_w = ui.number(value=state.get('max_analysis_width', 512),
+                               min=128, max=2048, format='%d').classes('w-18')
+
+            # Dark frame
+            dark_status = ui.label('Dark: OFF')
+            ui.button('Capture', icon='camera',
+                      on_click=lambda: capture_dark())
+            ui.button('Clear', on_click=lambda: clear_dark())
+
+    # Status bar
+    with ui.row().classes('w-full text-grey text-caption'):
+        status_label = ui.label(state['status_text'])
+        ui.space()
+        ui.label('g=toggle method  d=dark frame  c=clear dark')
+
+    # ====== Sync exposure/gain sliders <-> inputs ======
+    def on_exp_slider():
+        actual = _slider2exp(exp_slider.value)
+        exp_input.value = actual
+        state['exposure_us'] = actual
+        if state['mgr']:
+            state['mgr'].set_exposure(float(actual))
+
+    def on_exp_input():
+        v = exp_input.value
+        if v is None:
+            return
+        exp_slider.value = _exp2slider(v)
+        state['exposure_us'] = v
+        if state['mgr']:
+            state['mgr'].set_exposure(float(v))
+
+    def on_gain_slider():
+        v = gain_slider.value
+        gain_input.value = v
+        state['gain_db'] = v
+        if state['mgr']:
+            state['mgr'].set_gain(float(v))
+
+    def on_gain_input():
+        v = gain_input.value
+        if v is None:
+            return
+        gain_slider.value = v
+        state['gain_db'] = v
+        if state['mgr']:
+            state['mgr'].set_gain(float(v))
+
+    exp_slider.on('change', on_exp_slider)
+    exp_input.on('blur', on_exp_input)
+    gain_slider.on('change', on_gain_slider)
+    gain_input.on('blur', on_gain_input)
+
+    # ====== Keyboard shortcuts ======
+    def on_key(e):
+        if e.action.keydown:
+            if e.key == 'g':
+                state['do_gaussian'] = not state['do_gaussian']
+                method = 'Gauss fit' if state['do_gaussian'] else 'D4σ'
+                method_label.set_text(method)
+                mcolor = 'text-warning' if state['do_gaussian'] else 'text-positive'
+                method_label.classes(replace='text-warning text-positive')
+                method_label.classes(add=mcolor)
+            elif e.key == 'd':
+                if state['mgr'] and not state['demo']:
+                    mgr = state['mgr']
+                    time.sleep(0.5)
+                    df = mgr.capture_dark_frame(n_frames=10)
+                    if df is not None:
+                        state['dark_frame'] = df
+                        dark_status.set_text(f'Dark: ON (mean={df.mean():.0f})')
+                    else:
+                        ui.notify('Dark capture failed', type='error')
+            elif e.key == 'c':
+                state['dark_frame'] = None
+                dark_status.set_text('Dark: OFF')
+
+    ui.keyboard(on_key)
+
+    # ====== Settings helper functions ======
+    def apply_roi():
+        if state['demo'] or state['mgr'] is None:
+            return
+        state['mgr'].stop_streaming()
+        state['mgr'].set_roi(
+            int(roi_x.value), int(roi_y.value),
+            int(roi_w.value), int(roi_h.value),
+        )
+        state['mgr'].start_streaming()
+        ui.notify(f'ROI: {roi_w.value}x{roi_h.value} @ ({roi_x.value},{roi_y.value})')
+
+    def reset_roi():
+        if state['demo'] or state['mgr'] is None:
+            return
+        state['mgr'].stop_streaming()
+        state['mgr'].reset_roi()
+        state['mgr'].start_streaming()
+        st = state['mgr'].get_status()
+        roi_x.value = 0
+        roi_y.value = 0
+        roi_w.value = st.width
+        roi_h.value = st.height
+        ui.notify('ROI reset to full sensor')
+
+    def capture_dark():
+        if state['demo'] or state['mgr'] is None:
+            return
+        df = state['mgr'].capture_dark_frame(n_frames=10)
+        if df is not None:
+            state['dark_frame'] = df
+            dark_status.set_text(f'Dark: ON (mean={df.mean():.0f})')
+        else:
+            ui.notify('Dark capture failed', type='error')
+
+    def clear_dark():
+        state['dark_frame'] = None
+        dark_status.set_text('Dark: OFF')
+
+    def reconnect():
+        if state['demo']:
+            return
+        _mgr = state.get('mgr')
+        if _mgr:
+            _mgr.stop_streaming()
+            _mgr.close()
+        CameraManager.finalize_sdk()
+        CameraManager.init_sdk()
+        _mgr = CameraManager()
+        idx = device_select.value
+        if idx is None or idx < 0:
+            idx = 0
+        _mgr.open(device_index=idx,
+                   exposure_us=state['exposure_us'],
+                   gain_db=state['gain_db'])
+        _mgr.start_streaming()
+        state['mgr'] = _mgr
+        state['dark_frame'] = None
+        dark_status.set_text('Dark: OFF')
+        state['_latest_result'] = None
+        st = _mgr.get_status()
+        state['status_text'] = (
+            f"{st.device_model} | {st.width}x{st.height} | "
+            f"{st.pixel_format} | {st.transport}"
+        )
+        # Populate ROI + pixel format
+        roi_data = _mgr.get_roi()
+        roi_x.value = roi_data['offset_x']
+        roi_y.value = roi_data['offset_y']
+        roi_w.value = roi_data['width']
+        roi_h.value = roi_data['height']
+        fmts = _mgr.get_supported_pixel_formats()
+        pf_select.set_options({f['symbolic']: f['symbolic'] for f in fmts})
+        pf_select.value = st.pixel_format
+        ui.notify(f'Connected: {st.device_model}')
+
+    # ==================================================================
+    # Main update loop
+    # ==================================================================
+
+    def update_loop():
+        # Read latest analysis result from background thread
+        if state['demo']:
+            result = demo_frame()
+        else:
+            result = state.get('_latest_result')
+        update_fps()
+
+        if result is None:
+            return
+
+        fps_label.set_text(f'Cam FPS: {state["fps"]:.1f}')
+        status_label.set_text(state['status_text'])
+
+        # Downscale frame for display
+        frame = result.frame
+        if frame is None:
+            return
+        ds = downscale(frame, state['max_display_width'])
+        ds_h, ds_w = ds.shape[:2]
+
+        # Scale analysis coordinates to display size
+        scale_x = ds_w / frame.shape[1]
+        scale_y = ds_h / frame.shape[0]
+
+        # Build scaled result for overlay
+        from beam_profiler.beam_analysis import BeamResult
+        scaled = BeamResult(
+            centroid_x=result.centroid_x * scale_x,
+            centroid_y=result.centroid_y * scale_y,
+            gauss_cx=result.gauss_cx * scale_x,
+            gauss_cy=result.gauss_cy * scale_y,
+            gauss_wx=result.gauss_wx * scale_x,
+            gauss_wy=result.gauss_wy * scale_y,
+            gauss_theta=result.gauss_theta,
+            gauss_amplitude=result.gauss_amplitude,
+            gauss_offset=result.gauss_offset,
+            gauss_r2=result.gauss_r2,
+            d4sigma_wx=result.d4sigma_wx * scale_x,
+            d4sigma_wy=result.d4sigma_wy * scale_y,
+            d4sigma_theta=result.d4sigma_theta,
+            fwhm_x=result.fwhm_x * scale_x,
+            fwhm_y=result.fwhm_y * scale_y,
+            peak_fluence=result.peak_fluence,
+            total_power=result.total_power,
+            ellipticity=result.ellipticity,
+        )
+
+        # Render 2D display
+        rgba = frame_to_rgba(ds, cmap_name=state['cmap'])
+        # JPEG-encode via OpenCV (no PIL dependency)
+        import cv2
+        _, jpg = cv2.imencode('.jpg', cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR),
+                              [cv2.IMWRITE_JPEG_QUALITY, 75])
+        import base64
+        data_uri = 'data:image/jpeg;base64,' + base64.b64encode(jpg.tobytes()).decode()
+        beam_image.set_source(data_uri)
+
+        # SVG overlay
+        svg = make_svg_overlay(scaled, ds_w, ds_h)
+        beam_image.set_content(svg)
+
+        # Update results
+        r = result
+        method_tag = '' if state['do_gaussian'] else ' [D4σ]'
+        results_labels['centroid'].set_text(
+            f'Centroid: ({r.centroid_x:.1f}, {r.centroid_y:.1f}) px')
+        results_labels['d4sigma_wx'].set_text(
+            f'D4σ major: {r.d4sigma_wx:.1f} px{method_tag}')
+        results_labels['d4sigma_wy'].set_text(
+            f'D4σ minor: {r.d4sigma_wy:.1f} px')
+        results_labels['gauss_wx'].set_text(
+            f'1/e² major: {r.gauss_wx:.1f} px' if r.gauss_r2 > 0 else '1/e² major: --')
+        results_labels['gauss_wy'].set_text(
+            f'1/e² minor: {r.gauss_wy:.1f} px' if r.gauss_r2 > 0 else '1/e² minor: --')
+        results_labels['fwhm_x'].set_text(f'FWHM X: {r.fwhm_x:.1f} px')
+        results_labels['fwhm_y'].set_text(f'FWHM Y: {r.fwhm_y:.1f} px')
+        results_labels['ellipticity'].set_text(f'Ellipticity: {r.ellipticity:.4f}')
+        results_labels['peak'].set_text(f'Peak: {r.peak_fluence:.0f}')
+        results_labels['power'].set_text(f'Power: {r.total_power:.0f}')
+        results_labels['r2'].set_text(
+            f'R²: {r.gauss_r2:.4f}' if r.gauss_r2 > 0 else 'R²: N/A')
+
+        # Update plots
+        _update_profiles(result, xy_profile_plot)
+        _update_histogram(result, hist_plot)
+
+    # Start timer
+    timer = ui.timer(0.05, update_loop)  # 50ms → ~20fps target
+
+
+def _update_histogram(result, hist_plot):
+    """Update pixel intensity histogram."""
+    try:
+        if hist_plot.is_deleted or result.frame is None:
+            return
+        frame = result.frame
+        h, w = frame.shape
+        if w > 800:
+            import cv2
+            s = 800 / w
+            frame = cv2.resize(frame, (800, int(h * s)), interpolation=cv2.INTER_AREA)
+        data = frame.ravel()
+        vmax = np.percentile(data, 99.9)
+        vmin = np.percentile(data, 0.1)
+        if vmax <= vmin:
+            return
+        with hist_plot:
+            fig = hist_plot.fig
+            fig.clear()
+            ax = fig.subplots()
+            ax.hist(data, bins=64, range=(vmin, vmax),
+                    color='#1f77b4', alpha=0.8, edgecolor='none')
+            ax.axvline(result.peak_fluence, color='lime', linewidth=0.5, linestyle='--')
+            ax.set_title('Intensity Histogram', fontsize=13, fontweight='bold')
+            ax.set_xlabel('Pixel value', fontsize=11)
+            ax.tick_params(labelsize=10, width=1)
+            fig.tight_layout(pad=0.8)
+    except Exception as e:
+        print(f'[histogram] {e}')
+
+
+def _update_profiles(result, xy_plot):
+    """Update X/Y slice profile plots (side-by-side subplots in one figure)."""
+    try:
+        if xy_plot.is_deleted:
+            return
+        with xy_plot:
+            fig = xy_plot.fig
+            fig.clear()
+            ax1, ax2 = fig.subplots(1, 2)
+
+            if result.col_profile_x is not None and result.col_profile_values is not None:
+                ax1.plot(result.col_profile_x, result.col_profile_values,
+                         color='#ff7f0e', linewidth=1.5)
+                ax1.set_ylim(bottom=0)
+                ax1.axvline(result.centroid_x, color='lime', linewidth=1, linestyle='--')
+                if result.fwhm_x > 0:
+                    hw = result.fwhm_x / 2
+                    ax1.axvline(result.centroid_x - hw, color='cyan', linewidth=1, linestyle=':')
+                    ax1.axvline(result.centroid_x + hw, color='cyan', linewidth=1, linestyle=':')
+            ax1.set_title('X Profile', fontsize=13, fontweight='bold')
+            ax1.set_xlabel('px', fontsize=11)
+            ax1.set_ylabel('Intensity', fontsize=10)
+            ax1.tick_params(labelsize=10, width=1)
+
+            if result.row_profile_y is not None and result.row_profile_values is not None:
+                ax2.plot(result.row_profile_y, result.row_profile_values,
+                         color='#ff7f0e', linewidth=1.5)
+                ax2.set_ylim(bottom=0)
+                ax2.axvline(result.centroid_y, color='lime', linewidth=1, linestyle='--')
+                if result.fwhm_y > 0:
+                    hw = result.fwhm_y / 2
+                    ax2.axvline(result.centroid_y - hw, color='cyan', linewidth=1, linestyle=':')
+                    ax2.axvline(result.centroid_y + hw, color='cyan', linewidth=1, linestyle=':')
+            ax2.set_title('Y Profile', fontsize=13, fontweight='bold')
+            ax2.set_xlabel('px', fontsize=11)
+            ax2.set_ylabel('Intensity', fontsize=10)
+            ax2.tick_params(labelsize=10, width=1)
+
+            fig.tight_layout(pad=0.8)
+    except Exception as e:
+        print(f'[profiles] {e}')
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description='Laser Beam Profiler — NiceGUI')
+    parser.add_argument('--demo', action='store_true', help='Synthetic data (no camera)')
+    parser.add_argument('--camera', type=int, default=0, help='Camera index (default: 0)')
+    parser.add_argument('--native', action='store_true', help='Desktop window mode')
+    args = parser.parse_args()
+
+    camera_index = args.camera
+    demo = args.demo
+
+    from nicegui import ui, app
+
+    # Shared state — survives page refreshes
+    shared = {
+        'mgr': None,
+        'demo': demo,
+        'camera_index': camera_index,
+    }
+
+    @app.on_startup
+    def init_camera():
+        """Open camera once at server startup."""
+        if demo:
+            return
+        CameraManager.init_sdk()
+        devices = CameraManager.enumerate_devices()
+        idx = camera_index
+        if idx < 0 or idx >= len(devices):
+            print(f'Camera {idx} not found (have {len(devices)} device(s))')
+            shared['demo'] = True
+            return
+        mgr = CameraManager()
+        mgr.open(device_index=idx, exposure_us=10000, gain_db=0)
+        mgr.start_streaming()
+        shared['mgr'] = mgr
+        st = mgr.get_status()
+        print(f'Camera ready: {st.device_model}  {st.width}x{st.height}  {st.pixel_format}  {st.transport}')
+
+    @app.on_shutdown
+    def shutdown():
+        mgr = shared.get('mgr')
+        if mgr:
+            mgr.stop_streaming()
+            mgr.close()
+        CameraManager.finalize_sdk()
+
+    @ui.page('/')
+    def index():
+        build_app(camera_index=camera_index, demo=demo, shared=shared)
+
+    ui.run(
+        title='Laser Beam Profiler',
+        native=args.native,
+        dark=False,
+        reload=False,
+        show=True,
+    )
+
+
+if __name__ in {'__main__', '__mp_main__'}:
+    main()
