@@ -115,6 +115,24 @@ def pixel_bytes_per_pixel(en_pixel_type: int) -> int:
     return mapping.get(en_pixel_type, 1)
 
 
+def max_for_pixel_format(en_pixel_type: int) -> int:
+    """Return the maximum possible pixel value for a given format.
+
+    Used by auto-exposure to determine the target peak value.
+    """
+    if en_pixel_type in (PIXEL_TYPE_MONO8, PIXEL_TYPE_MONO8_SIGNED):
+        return 255
+    if en_pixel_type in (PIXEL_TYPE_MONO10, PIXEL_TYPE_MONO10_PACKED):
+        return 1023
+    if en_pixel_type in (PIXEL_TYPE_MONO12, PIXEL_TYPE_MONO12_PACKED):
+        return 4095
+    if en_pixel_type == PIXEL_TYPE_MONO14:
+        return 16383
+    if en_pixel_type == PIXEL_TYPE_MONO16:
+        return 65535
+    return 255  # fallback
+
+
 def buffer_to_numpy(p_buf_addr, width: int, height: int,
                     en_pixel_type: int) -> np.ndarray:
     """Convert an MVS frame buffer pointer to a float32 numpy array (H, W).

@@ -352,6 +352,31 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                                               format='%.0f').classes('w-28')
                         ui.label(f'{exp_min:.0f} – {exp_max:.0f} us').classes('text-grey text-caption')
 
+                        def auto_expose():
+                            mgr = state.get('mgr')
+                            if mgr is None:
+                                return
+                            auto_exp_btn.props('loading')
+                            auto_exp_btn.disable()
+                            def _run():
+                                try:
+                                    result = mgr.auto_exposure(target_pct=0.9)
+                                    if result > 0:
+                                        state['exposure_us'] = result
+                                        exp_input.value = result
+                                        state['_ae_done'] = f'Auto exposure: {result:.0f} us'
+                                    else:
+                                        state['_ae_done'] = 'Auto exposure: no signal detected'
+                                except Exception as e:
+                                    state['_ae_done'] = f'Auto exposure failed: {e}'
+                                finally:
+                                    auto_exp_btn.props(remove='loading')
+                                    auto_exp_btn.enable()
+                            _thr.Thread(target=_run, daemon=True).start()
+
+                        auto_exp_btn = ui.button('Auto Exp', icon='tune',
+                                                  on_click=auto_expose).props('flat dense')
+
                         gain_input = ui.number('Gain (dB)', value=state['gain_db'],
                                                min=0, max=30, format='%.1f').classes('w-28')
                         ui.label('0.0 – 30.0 dB').classes('text-grey text-caption')
@@ -597,6 +622,10 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         fps_label.set_text(f'Cam FPS: {state["fps"]:.1f}')
         ui_fps_label.set_text(f'UI FPS: {state.get("_ui_fps", 0):.1f}')
         plot_fps_label.set_text(f'Plot FPS: {state.get("_plot_fps", 0):.1f}')
+        # Auto-exposure notification (set by background thread)
+        ae_msg = state.pop('_ae_done', None)
+        if ae_msg:
+            ui.notify(ae_msg, type='positive' if 'failed' not in ae_msg else 'negative')
         status_label.set_text(state['status_text'])
 
         # Downscale frame for display

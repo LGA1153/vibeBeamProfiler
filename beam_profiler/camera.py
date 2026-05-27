@@ -37,6 +37,7 @@ from .utils import (
     buffer_to_numpy,
     is_hb_format,
     is_mono_format,
+    max_for_pixel_format,
 )
 
 # ---------------------------------------------------------------------------
@@ -853,6 +854,119 @@ class CameraManager:
         if not frames:
             return None
         return np.mean(frames, axis=0).astype(np.float32)
+
+    # ==================================================================
+    # Auto-exposure
+    # ==================================================================
+
+    def auto_exposure(self, target_pct: float = 0.9, max_iters: int = 12) -> float:
+        """Adjust exposure so the peak pixel value reaches target_pct of max.
+
+        Stops streaming, grabs single frames at each exposure setting,
+        and converges using the linear relationship peak ∝ exposure.
+        Restores original streaming state on completion.
+
+        Returns the final exposure value in microseconds.
+        """
+        was_streaming = self._streaming
+        if was_streaming:
+            self.stop_streaming()
+
+        try:
+            exp = self.get_exposure()
+            if exp is None:
+                return 0.0
+            exp_min, exp_max = self._get_exposure_limits()
+            pf = self.get_pixel_format()
+            max_val = float(max_for_pixel_format(pf['value']) if pf else 255)
+            target = target_pct * max_val
+
+            for _ in range(max_iters):
+                frame = self._grab_single_frame()
+                if frame is None:
+                    break
+                peak = float(frame.max())
+
+                # Converged?
+                if 0.85 * target <= peak <= 0.98 * target:
+                    break
+
+                # At limit and can't go further in the needed direction?
+                if exp <= exp_min and peak > target:
+                    exp = exp_min
+                    break
+                if exp >= exp_max and peak < target:
+                    exp = exp_max
+                    break
+
+                if peak >= 0.98 * max_val:
+                    # Saturated — reduce based on how much clipping
+                    sat_frac = float(np.sum(frame >= 0.98 * max_val)) / frame.size
+                    if sat_frac > 0.01:
+                        factor = 0.2
+                    elif sat_frac > 0.001:
+                        factor = 0.4
+                    else:
+                        factor = 0.7
+                    new_exp = exp * factor
+                else:
+                    # Linear regime — proportional control
+                    peak_safe = max(peak, 1.0)
+                    new_exp = exp * target / peak_safe
+                    new_exp = min(new_exp, exp * 50.0)  # cap jump to 50x
+
+                new_exp = max(exp_min, min(new_exp, exp_max))
+
+                if abs(new_exp - exp) / max(exp, 1.0) < 0.02:
+                    exp = new_exp
+                    break
+
+                exp = new_exp
+                self.set_exposure(exp)
+
+            return exp
+        finally:
+            if was_streaming:
+                self.start_streaming()
+
+    def _grab_single_frame(self, timeout_ms: int = 1000) -> np.ndarray | None:
+        """Grab one frame via MV_CC_GetImageBuffer. Returns float32 array.
+
+        Must be called while NOT streaming (no grab thread running).
+        Temporarily starts and stops internal grabbing.
+        """
+        if not self._cam or not self._opened:
+            return None
+        ret = self._cam.MV_CC_StartGrabbing()
+        if ret != 0:
+            return None
+        try:
+            st_frame = MV_FRAME_OUT()
+            memset(byref(st_frame), 0, sizeof(st_frame))
+            ret = self._cam.MV_CC_GetImageBuffer(st_frame, timeout_ms)
+            if ret != 0 or st_frame.pBufAddr is None:
+                return None
+            try:
+                return self._convert_frame_to_numpy(st_frame)
+            finally:
+                self._cam.MV_CC_FreeImageBuffer(st_frame)
+        finally:
+            self._cam.MV_CC_StopGrabbing()
+
+    def _get_exposure_limits(self) -> tuple[float, float]:
+        """Return (min, max) exposure in microseconds."""
+        exp_min, exp_max = 44.0, 830000.0
+        if self._cam:
+            try:
+                from CameraParams_header import MVCC_FLOATVALUE
+                st = MVCC_FLOATVALUE()
+                memset(byref(st), 0, sizeof(st))
+                if self._cam.MV_CC_GetFloatValue("ExposureTime", st) == 0:
+                    exp_min = float(st.fMin)
+                    exp_max = float(st.fMax)
+            except Exception:
+                pass
+        return exp_min, exp_max
 
     # ==================================================================
     # Grab thread
