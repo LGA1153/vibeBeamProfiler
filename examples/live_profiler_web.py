@@ -376,6 +376,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             ui.button('Reconnect', icon='refresh', on_click=lambda: reconnect())
 
             # Pixel format
+            ui.label('Pixel fmt:')
             pf_select = ui.select(options={'Mono8': 'Mono8'}, value='Mono8').classes('w-36')
 
             # ROI
@@ -388,9 +389,10 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
 
         with ui.row().classes('items-center gap-2'):
             # Colormap
+            ui.label('Colormap:')
             cmap_select = ui.select(options=COLORMAPS, value=state['cmap']).classes('w-28')
             cmap_select.on('update:model-value',
-                           lambda e: state.update({'cmap': e.args[0]}))
+                           lambda: state.update({'cmap': cmap_select.value}))
 
             # Display / analysis width
             ui.label('Display px:')
