@@ -62,13 +62,18 @@ python examples\m2_measurement.py images/*.bmp --positions z_positions.txt --wav
 | **Ellipticity** | Minor / major axis ratio (always ≤ 1) |
 | **M² factor** | Hyperbolic fit of beam width vs. z-position |
 
-## Controls (`live_profiler_web.py`)
+## Features (`live_profiler_web.py`)
 
-| Key | Action |
-|-----|--------|
-| `g` | Toggle Gaussian fit / D4σ |
-| `d` | Capture dark frame (block laser first!) |
-| `c` | Clear dark frame |
+| Control | Action |
+|---------|--------|
+| Exp + Auto Exp | Manual exposure input or automatic exposure to ~90% of dynamic range |
+| Gain | Sensor gain in dB |
+| Method (in Settings) | Toggle between D4σ and 2D Gaussian fit |
+| Snap / Clr | Record current beam position overlay for alignment comparison |
+| Bg / BgOff | Capture or clear background (dark frame) for subtraction |
+| Unit dropdown (px/µm/mm) | Convert all spatial results to physical units |
+| X/Y Profiles / Histogram | Collapsible panels for slice profiles and intensity histogram |
+| Settings | Camera selection, ROI, pixel format, colormap, display width, pixel size |
 
 ## Controls (`live_profiler.py`)
 
