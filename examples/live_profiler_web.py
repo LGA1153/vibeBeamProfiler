@@ -10,7 +10,7 @@ Usage:
   python live_profiler_web.py --native     # desktop window instead of browser
 """
 
-import sys, os, time, math
+import sys, os, time, math, asyncio
 
 import numpy as np
 
@@ -131,6 +131,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
     # If shared state provided, use it; otherwise create local (for standalone test)
     if shared is not None:
         state = shared
+        state.setdefault('max_display_width', 2500)
         if 'dark_frame' not in state:
             state.update({
                 'dark_frame': None,
@@ -139,7 +140,6 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 'gain_db': 0.0,
                 'frame_rate': 0.0,
                 'cmap': 'inferno',
-                'max_display_width': 800,
                 'max_analysis_width': 512,
                 'exp_min': 10,
                 'exp_max': 500000,
@@ -322,7 +322,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         ui.label('Laser Beam Profiler').classes('text-h5')
 
     # ====== Main content: left-right splitter ======
-    with ui.splitter(value=45).classes('w-full') as splitter:
+    with ui.splitter(value=state.get('_splitter_pct', 65)).classes('w-full') as splitter:
+        shared['_splitter'] = splitter  # so on_connect can update it
         # LEFT: 2D beam display
         with splitter.before:
             beam_image = ui.interactive_image(
@@ -512,7 +513,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
 
             # Display / analysis width
             ui.label('Display px:')
-            disp_w = ui.number(value=state['max_display_width'], min=200, max=2000,
+            disp_w = ui.number(value=state['max_display_width'], min=200, max=4000,
                                format='%d').classes('w-18')
             ui.label('Analysis px:')
             anal_w = ui.number(value=state.get('max_analysis_width', 512),
@@ -812,6 +813,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
 
     plot_timer = ui.timer(0.35, update_plots)  # fire often, _plot_running skips overlap
 
+    # Auto-scale: max_display_width set by on_connect in main()
+
 
 def _update_histogram(result, hist_plot):
     """Update pixel intensity histogram.
@@ -947,6 +950,22 @@ def main():
             mgr.stop_streaming()
             mgr.close()
         CameraManager.finalize_sdk()
+
+    @app.on_connect
+    async def on_connect(client):
+        # Wait for page to render, then measure the actual image container
+        await asyncio.sleep(0.8)
+        js = ('const el = document.querySelector(".q-splitter__before");'
+              'const r = el ? el.getBoundingClientRect() : null;'
+              'JSON.stringify(r ? {w:r.width, h:r.height} : null)')
+        result = await client.run_javascript(js, timeout=5.0)
+        if result and result != 'null':
+            import json
+            rect = json.loads(result)
+            pw, ph = int(rect['w']), int(rect['h'])
+            if pw > 0 and ph > 0:
+                # Limit display width so image fits within the available panel
+                shared['max_display_width'] = max(400, min(pw, int(ph * 1.5), 3000))
 
     @ui.page('/')
     def index():
