@@ -69,43 +69,51 @@ def downscale(frame: np.ndarray, max_width: int = 800) -> np.ndarray:
     import cv2
     return cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_AREA)
 
-def make_svg_overlay(result, img_w: int, img_h: int) -> str:
-    """Build SVG overlay string for crosshair + ellipse at beam position.
+def make_svg_overlay(result, img_w: int, img_h: int,
+                     cross='lime', ellipse_c='yellow', axis_c='cyan',
+                     width='1') -> str:
+    """Build SVG overlay: crosshair + ellipse + major/minor axis lines.
 
     Coordinates are in the display image space (after downscaling).
     """
     cx = result.centroid_x
     cy = result.centroid_y
-    wm = result.gauss_wx / 2.0   # half-width for ellipse radius
-    wn = result.gauss_wy / 2.0
-    angle = math.degrees(result.gauss_theta) if result.gauss_r2 > 0 else math.degrees(result.d4sigma_theta)
+    # Use Gaussian widths if available, otherwise D4σ
+    if result.gauss_r2 > 0 and result.gauss_wx > 0:
+        wm = result.gauss_wx / 2.0
+        wn = result.gauss_wy / 2.0
+        theta = result.gauss_theta
+    else:
+        wm = result.d4sigma_wx / 2.0
+        wn = result.d4sigma_wy / 2.0
+        theta = result.d4sigma_theta
+    angle_deg = math.degrees(theta)
 
-    # Crosshair
-    ch_len = 15
+    # Centroid marker (small circle only)
     svg = (
-        f'<line x1="{cx-ch_len}" y1="{cy}" x2="{cx+ch_len}" y2="{cy}" '
-        f'stroke="lime" stroke-width="1"/>'
-        f'<line x1="{cx}" y1="{cy-ch_len}" x2="{cx}" y2="{cy+ch_len}" '
-        f'stroke="lime" stroke-width="1"/>'
-        f'<circle cx="{cx}" cy="{cy}" r="3" fill="none" stroke="lime" stroke-width="1"/>'
+        f'<circle cx="{cx}" cy="{cy}" r="3" fill="none" stroke="{cross}" stroke-width="{width}"/>'
     )
 
-    # Ellipse (only if fit succeeded and width > 0)
-    if wm > 1 and wn > 1 and result.gauss_r2 > 0:
+    # Ellipse and axis lines (whenever we have valid widths)
+    if wm > 1 and wn > 1:
         svg += (
             f'<ellipse cx="{cx}" cy="{cy}" rx="{wm}" ry="{wn}" '
-            f'transform="rotate({angle} {cx} {cy})" '
-            f'fill="none" stroke="yellow" stroke-width="1"/>'
+            f'transform="rotate({angle_deg} {cx} {cy})" '
+            f'fill="none" stroke="{ellipse_c}" stroke-width="{width}"/>'
         )
-
-    # FWHM markers on crosshair lines (horizontal)
-    if result.fwhm_x > 0:
-        hw = result.fwhm_x / 2
+        ct = math.cos(theta)
+        st = math.sin(theta)
+        # Major axis line
         svg += (
-            f'<line x1="{cx-hw}" y1="{cy-6}" x2="{cx-hw}" y2="{cy+6}" '
-            f'stroke="cyan" stroke-width="1"/>'
-            f'<line x1="{cx+hw}" y1="{cy-6}" x2="{cx+hw}" y2="{cy+6}" '
-            f'stroke="cyan" stroke-width="1"/>'
+            f'<line x1="{cx - wm * ct}" y1="{cy - wm * st}" '
+            f'x2="{cx + wm * ct}" y2="{cy + wm * st}" '
+            f'stroke="{axis_c}" stroke-width="{width}" stroke-dasharray="4,3"/>'
+        )
+        # Minor axis line
+        svg += (
+            f'<line x1="{cx + wn * st}" y1="{cy - wn * ct}" '
+            f'x2="{cx - wn * st}" y2="{cy + wn * ct}" '
+            f'stroke="{axis_c}" stroke-width="{width}" stroke-dasharray="4,3"/>'
         )
 
     return svg
@@ -248,7 +256,14 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             else:
                 small = frame
 
-            result = analyze_frame(small, dark_frame=state['dark_frame'],
+            # Match dark frame to analysis size if present
+            dark = state['dark_frame']
+            if dark is not None and dark.shape != small.shape:
+                import cv2
+                dark = cv2.resize(dark, (small.shape[1], small.shape[0]),
+                                  interpolation=cv2.INTER_AREA)
+
+            result = analyze_frame(small, dark_frame=dark,
                                    do_gaussian_fit=state['do_gaussian'])
             # Scale results back to original coordinates
             if small is not frame:
@@ -319,7 +334,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             with ui.column().classes('gap-1 q-pa-sm'):
                 # --- top row: results (left) + camera controls (right) ---
                 with ui.row().classes('items-start w-full'):
-                    with ui.column().classes('gap-1 col'):
+                    with ui.column().classes('gap-1 col').style('white-space: nowrap'):
                         with ui.row().classes('items-center gap-2'):
                             ui.label('Results').classes('text-h6 text-bold')
                             unit_select = ui.select(
@@ -347,10 +362,6 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                     with ui.column().classes('gap-1 items-end'):
                         exp_min = state.get('exp_min', 10)
                         exp_max = state.get('exp_max', 500000)
-                        exp_input = ui.number('Exp (us)', value=state['exposure_us'],
-                                              min=exp_min, max=exp_max,
-                                              format='%.0f').classes('w-28')
-                        ui.label(f'{exp_min:.0f} – {exp_max:.0f} us').classes('text-grey text-caption')
 
                         def auto_expose():
                             mgr = state.get('mgr')
@@ -374,27 +385,95 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                                     auto_exp_btn.enable()
                             _thr.Thread(target=_run, daemon=True).start()
 
-                        auto_exp_btn = ui.button('Auto Exp', icon='tune',
-                                                  on_click=auto_expose).props('flat dense')
+                        with ui.row().classes('gap-1 items-center'):
+                            exp_input = ui.number('Exp (us)', value=state['exposure_us'],
+                                                  min=exp_min, max=exp_max,
+                                                  format='%.0f').classes('w-28')
+                            auto_exp_btn = ui.button('Auto Exp', icon='tune',
+                                                      on_click=auto_expose).props('flat dense')
+
+                        ui.label(f'{exp_min:.0f} – {exp_max:.0f} us').classes('text-grey text-caption')
 
                         gain_input = ui.number('Gain (dB)', value=state['gain_db'],
                                                min=0, max=30, format='%.1f').classes('w-28')
                         ui.label('0.0 – 30.0 dB').classes('text-grey text-caption')
 
                         method_label = ui.label('D4σ').classes('text-bold text-positive')
-                        fps_label = ui.label('Cam FPS: --').classes('text-bold')
-                        ui_fps_label = ui.label('UI FPS: --').classes('text-bold text-grey')
-                        plot_fps_label = ui.label('Plot FPS: --').classes('text-grey')
+
+                        # FPS row — three compact values
+                        with ui.row().classes('gap-2'):
+                            fps_label = ui.label('Cam FPS: --').classes('text-bold')
+                            ui_fps_label = ui.label('UI FPS: --').classes('text-bold text-grey')
+                            plot_fps_label = ui.label('Plot FPS: --').classes('text-grey')
+
+                        # Snapshot / background buttons
+                        def snap_overlay():
+                            r = state.get('_latest_result')
+                            if r is not None:
+                                state['_snap'] = {
+                                    'centroid_x': r.centroid_x,
+                                    'centroid_y': r.centroid_y,
+                                    'gauss_wx': r.gauss_wx, 'gauss_wy': r.gauss_wy,
+                                    'gauss_theta': r.gauss_theta, 'gauss_r2': r.gauss_r2,
+                                    'd4sigma_wx': r.d4sigma_wx, 'd4sigma_wy': r.d4sigma_wy,
+                                    'd4sigma_theta': r.d4sigma_theta,
+                                    'fwhm_x': r.fwhm_x, 'fwhm_y': r.fwhm_y,
+                                }
+                                snap_btn.props('color=secondary')
+                        def clear_snap():
+                            state['_snap'] = None
+                            snap_btn.props(remove='color=secondary')
+
+                        def capture_bg():
+                            mgr = state.get('mgr')
+                            if mgr is None or state['demo']:
+                                return
+                            bg_cap_btn.props('loading')
+                            def _run():
+                                try:
+                                    time.sleep(0.5)
+                                    df = mgr.capture_dark_frame(n_frames=10)
+                                    if df is not None:
+                                        state['dark_frame'] = df
+                                        bg_status.set_text(f'Bg: ON ({df.mean():.0f})')
+                                    else:
+                                        ui.notify('Background capture failed', type='negative')
+                                finally:
+                                    bg_cap_btn.props(remove='loading')
+                            _thr.Thread(target=_run, daemon=True).start()
+                        def clear_bg():
+                            state['dark_frame'] = None
+                            bg_status.set_text('Bg: OFF')
+                        def toggle_method():
+                            state['do_gaussian'] = not state['do_gaussian']
+                            method = 'Gauss fit' if state['do_gaussian'] else 'D4σ'
+                            method_label.set_text(method)
+                            mcolor = 'text-warning' if state['do_gaussian'] else 'text-positive'
+                            method_label.classes(replace='text-warning text-positive')
+                            method_label.classes(add=mcolor)
+                            method_btn.set_text(method)
+
+                        with ui.row().classes('gap-1'):
+                            snap_btn = ui.button('Snap', icon='push_pin',
+                                                  on_click=snap_overlay).props('flat dense')
+                            ui.button('Clr', icon='clear',
+                                      on_click=clear_snap).props('flat dense')
+                        with ui.row().classes('gap-1 items-center'):
+                            bg_status = ui.label('Bg: OFF').classes('text-caption text-grey')
+                            bg_cap_btn = ui.button('Bg', icon='dark_mode',
+                                                    on_click=capture_bg).props('flat dense')
+                            ui.button('BgOff', icon='light_mode',
+                                      on_click=clear_bg).props('flat dense')
 
                 ui.separator()
 
-                # X/Y slice profiles side-by-side (single figure with 2 subplots)
-                ui.label('X / Y Profiles').classes('text-subtitle1 text-bold')
-                xy_profile_plot = ui.pyplot(close=False, figsize=(6, 2.2)).style('max-height: 180px').classes('w-full')
+                # X/Y slice profiles (collapsible)
+                with ui.expansion('X / Y Profiles', icon='analytics', value=True).classes('w-full'):
+                    xy_profile_plot = ui.pyplot(close=False, figsize=(6, 2.2)).style('max-height: 180px').classes('w-full')
 
-                # Histogram — same width as X+Y combined
-                ui.label('Histogram').classes('text-subtitle1 text-bold')
-                hist_plot = ui.pyplot(close=False, figsize=(6, 2.2)).style('max-height: 180px').classes('w-full')
+                # Histogram (collapsible)
+                with ui.expansion('Histogram', icon='bar_chart', value=True).classes('w-full'):
+                    hist_plot = ui.pyplot(close=False, figsize=(6, 2.2)).style('max-height: 180px').classes('w-full')
 
     # ====== Collapsible settings ======
     with ui.expansion('Settings', icon='settings', value=False).classes('w-full'):
@@ -445,17 +524,14 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             pixel_size_input.on('blur', lambda: state.update(
                 {'pixel_size_um': pixel_size_input.value}))
 
-            # Dark frame
-            dark_status = ui.label('Dark: OFF')
-            ui.button('Capture', icon='camera',
-                      on_click=lambda: capture_dark())
-            ui.button('Clear', on_click=lambda: clear_dark())
+            # Method toggle
+            ui.label('Method:')
+            method_btn = ui.button('D4σ' if not state['do_gaussian'] else 'Gauss fit',
+                                    on_click=toggle_method).props('flat dense')
 
     # Status bar
     with ui.row().classes('w-full text-grey text-caption'):
         status_label = ui.label(state['status_text'])
-        ui.space()
-        ui.label('g=toggle method  d=dark frame  c=clear dark')
 
     # ====== Sync exposure/gain to camera ======
     # Input blur → apply immediately.  Timer catches any stragglers.
@@ -483,31 +559,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
     exp_input.on('blur', on_exp_input)
     gain_input.on('blur', on_gain_input)
 
-    # ====== Keyboard shortcuts ======
-    def on_key(e):
-        if e.action.keydown:
-            if e.key == 'g':
-                state['do_gaussian'] = not state['do_gaussian']
-                method = 'Gauss fit' if state['do_gaussian'] else 'D4σ'
-                method_label.set_text(method)
-                mcolor = 'text-warning' if state['do_gaussian'] else 'text-positive'
-                method_label.classes(replace='text-warning text-positive')
-                method_label.classes(add=mcolor)
-            elif e.key == 'd':
-                if state['mgr'] and not state['demo']:
-                    mgr = state['mgr']
-                    time.sleep(0.5)
-                    df = mgr.capture_dark_frame(n_frames=10)
-                    if df is not None:
-                        state['dark_frame'] = df
-                        dark_status.set_text(f'Dark: ON (mean={df.mean():.0f})')
-                    else:
-                        ui.notify('Dark capture failed', type='error')
-            elif e.key == 'c':
-                state['dark_frame'] = None
-                dark_status.set_text('Dark: OFF')
-
-    ui.keyboard(on_key)
+    # Keyboard shortcuts — use buttons in the UI instead
 
     # ====== Settings helper functions ======
     def apply_roi():
@@ -534,20 +586,6 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         roi_h.value = st.height
         ui.notify('ROI reset to full sensor')
 
-    def capture_dark():
-        if state['demo'] or state['mgr'] is None:
-            return
-        df = state['mgr'].capture_dark_frame(n_frames=10)
-        if df is not None:
-            state['dark_frame'] = df
-            dark_status.set_text(f'Dark: ON (mean={df.mean():.0f})')
-        else:
-            ui.notify('Dark capture failed', type='error')
-
-    def clear_dark():
-        state['dark_frame'] = None
-        dark_status.set_text('Dark: OFF')
-
     def reconnect():
         if state['demo']:
             return
@@ -567,7 +605,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         _mgr.start_streaming()
         state['mgr'] = _mgr
         state['dark_frame'] = None
-        dark_status.set_text('Dark: OFF')
+        bg_status.set_text('Bg: OFF')
         state['_latest_result'] = None
         st = _mgr.get_status()
         state['status_text'] = (
@@ -672,8 +710,31 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         data_uri = 'data:image/jpeg;base64,' + base64.b64encode(jpg.tobytes()).decode()
         beam_image.set_source(data_uri)
 
-        # SVG overlay
-        svg = make_svg_overlay(scaled, ds_w, ds_h)
+        # SVG overlay — snapshot (bottom layer) then live (on top)
+        snap = state.get('_snap')
+        if snap is not None:
+            from beam_profiler.beam_analysis import BeamResult as BR
+            snap_scaled = BR(
+                centroid_x=snap['centroid_x'] * scale_x,
+                centroid_y=snap['centroid_y'] * scale_y,
+                gauss_cx=0, gauss_cy=0, gauss_amplitude=0, gauss_offset=0,
+                gauss_wx=snap['gauss_wx'] * scale_x,
+                gauss_wy=snap['gauss_wy'] * scale_y,
+                gauss_theta=snap['gauss_theta'],
+                gauss_r2=snap['gauss_r2'],
+                d4sigma_wx=snap['d4sigma_wx'] * scale_x,
+                d4sigma_wy=snap['d4sigma_wy'] * scale_y,
+                d4sigma_theta=snap['d4sigma_theta'],
+                fwhm_x=snap['fwhm_x'] * scale_x,
+                fwhm_y=snap['fwhm_y'] * scale_y,
+                peak_fluence=0, total_power=0, ellipticity=0,
+            )
+            svg = make_svg_overlay(snap_scaled, ds_w, ds_h,
+                                   cross='magenta', ellipse_c='magenta',
+                                   axis_c='magenta', width='1.5')
+            svg += make_svg_overlay(scaled, ds_w, ds_h)
+        else:
+            svg = make_svg_overlay(scaled, ds_w, ds_h)
         beam_image.set_content(svg)
 
         # Update results
