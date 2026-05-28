@@ -75,6 +75,49 @@ python examples\m2_measurement.py images/*.bmp --positions z_positions.txt --wav
 | X/Y Profiles / Histogram | Collapsible panels for slice profiles and intensity histogram |
 | Settings | Camera selection, ROI, pixel format, colormap, display width, pixel size |
 
+## Usage guide
+
+### Daily beam profiling workflow
+
+1. Start the app: `python examples\live_profiler_web.py --camera 3`
+2. Click **Auto Exp** — exposure converges to ~90% of the sensor's dynamic range
+3. Block the laser, click **Bg** to capture a background frame at the same exposure, then unblock. Background subtraction is now active
+4. The unit defaults to µm (pixel size auto-detected from camera model). Switch to px or mm with the dropdown as needed
+5. Read beam widths from the Results panel. Toggle **Method** (in Settings) to compare D4σ and Gaussian 1/e² widths
+
+### Aligning beams with the snap overlay
+
+The **Snap** button is useful when aligning two beams (e.g. pump and signal, or before/after an optic):
+
+1. With the first beam visible, click **Snap**. A magenta ellipse appears, locked in place
+2. Switch to the second beam. Drag the magenta ellipse on top of the live (green/yellow) ellipse to align centers
+3. Click **Clr** to remove the snapshot when done
+
+### Physical unit measurement
+
+- The unit dropdown (px / µm / mm) converts all spatial results in real-time
+- Pixel size is set in **Settings** → _Pixel size (µm)_
+- Known camera models (e.g. MV-CS200-10UM → 2.4 µm) are auto-detected; unknown models default to px units — set the pixel size manually in Settings
+
+### Single-shot analysis and CSV export
+
+For recorded measurements or batch processing:
+
+```
+# Capture one frame and save an annotated image
+python examples\single_shot.py --camera --exposure 5000
+
+# Append results to a CSV log
+python examples\single_shot.py --camera --csv beam_log.csv
+
+# Analyze a saved image
+python examples\single_shot.py beam.bmp --dark dark_frame.bmp
+```
+
+### M² measurement
+
+See `python examples\m2_measurement.py --help` for the full workflow.
+
 ## Controls (`live_profiler.py`)
 
 | Key | Action |
