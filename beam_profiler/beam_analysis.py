@@ -70,8 +70,12 @@ class BeamResult:
 # ---------------------------------------------------------------------------
 
 
-def _prepare(img: np.ndarray, dark_frame: np.ndarray | None) -> np.ndarray:
-    """Sanitize and optionally subtract dark frame. Returns float64 copy."""
+def _prepare(img: np.ndarray, dark_frame: np.ndarray | None,
+             threshold: float = 0.0) -> np.ndarray:
+    """Sanitize, optionally subtract dark frame, apply noise threshold.
+
+    Returns float64 copy.
+    """
     img = img.astype(np.float64, copy=True)
     np.nan_to_num(img, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
     img = np.maximum(img, 0.0)
@@ -80,6 +84,9 @@ def _prepare(img: np.ndarray, dark_frame: np.ndarray | None) -> np.ndarray:
         dark = dark_frame.astype(np.float64)
         img = img - dark
         img = np.maximum(img, 0.0)
+
+    if threshold > 0:
+        img[img < threshold] = 0.0
 
     return img
 
@@ -137,17 +144,19 @@ def _widths_theta_to_abc(sigma_x: float, sigma_y: float, theta: float):
 
 
 def centroid(frame: np.ndarray,
-             dark_frame: np.ndarray | None = None) -> tuple[float, float]:
+             dark_frame: np.ndarray | None = None,
+             threshold: float = 0.0) -> tuple[float, float]:
     """Center-of-mass centroid.
 
     Args:
         frame: 2D float array (H, W).
         dark_frame: Optional dark frame for pixel-by-pixel subtraction.
+        threshold: Pixels below this value after subtraction are zeroed.
 
     Returns:
         (cx, cy) in pixels (x=column, y=row).
     """
-    img = _prepare(frame, dark_frame)
+    img = _prepare(frame, dark_frame, threshold)
     total = img.sum()
     if total == 0:
         h, w = frame.shape
@@ -157,7 +166,8 @@ def centroid(frame: np.ndarray,
 
 
 def d4sigma_width(frame: np.ndarray,
-                  dark_frame: np.ndarray | None = None) -> tuple[float, float, float]:
+                  dark_frame: np.ndarray | None = None,
+                  threshold: float = 0.0) -> tuple[float, float, float]:
     """ISO 11146 D4σ beam width.
 
     Second-moment covariance of the intensity distribution.
@@ -169,7 +179,7 @@ def d4sigma_width(frame: np.ndarray,
     Returns:
         (wx, wy, theta) — D4σ widths (pixels), rotation angle (radians).
     """
-    img = _prepare(frame, dark_frame)
+    img = _prepare(frame, dark_frame, threshold)
     total = img.sum()
     if total == 0:
         return 0.0, 0.0, 0.0
@@ -228,7 +238,8 @@ def fwhm_slice(frame: np.ndarray,
 
 
 def fit_gaussian_2d(frame: np.ndarray,
-                    dark_frame: np.ndarray | None = None) -> tuple[tuple, float]:
+                    dark_frame: np.ndarray | None = None,
+                    threshold: float = 0.0) -> tuple[tuple, float]:
     """Fit 2D elliptical Gaussian — the recommended method for beam width.
 
     Parameters (7): cx, cy, a, b, c, amplitude, offset.
@@ -237,12 +248,13 @@ def fit_gaussian_2d(frame: np.ndarray,
     Args:
         frame: 2D float array (H, W).
         dark_frame: Optional dark frame for subtraction before fitting.
+        threshold: Pixels below this value after subtraction are zeroed.
 
     Returns:
         ((cx, cy, wx, wy, theta, amplitude, offset), r_squared)
         wx, wy are 1/e² half-widths (2σ) in pixels.
     """
-    img = _prepare(frame, dark_frame)
+    img = _prepare(frame, dark_frame, threshold)
 
     h, w = img.shape
     if w < 4 or h < 4:
@@ -328,7 +340,8 @@ def fit_gaussian_2d(frame: np.ndarray,
 
 def analyze_frame(frame: np.ndarray,
                   dark_frame: np.ndarray | None = None,
-                  do_gaussian_fit: bool = True) -> BeamResult:
+                  do_gaussian_fit: bool = True,
+                  threshold: float = 0.0) -> BeamResult:
     """Run full beam analysis on a single frame.
 
     Args:
@@ -337,11 +350,13 @@ def analyze_frame(frame: np.ndarray,
                     Subtracted pixel-by-pixel to remove background.
         do_gaussian_fit: Whether to run 2D Gaussian fitting.
                          Set False for fast centroid + D4σ only.
+        threshold: Pixels below this value (after dark subtraction)
+                   are zeroed. 0 = no threshold.
 
     Returns:
         BeamResult with all metrics.
     """
-    img = _prepare(frame, dark_frame)
+    img = _prepare(frame, dark_frame, threshold)
 
     cx, cy = centroid(img)
     wx_d4, wy_d4, th_d4 = d4sigma_width(img)
@@ -360,7 +375,7 @@ def analyze_frame(frame: np.ndarray,
 
     if do_gaussian_fit:
         (gc_x, gc_y, gw_x, gw_y, gth, gamp, goff), gr2 = \
-            fit_gaussian_2d(frame, dark_frame)
+            fit_gaussian_2d(frame, dark_frame, threshold)
     else:
         gc_x = gc_y = gw_x = gw_y = gth = gamp = goff = gr2 = 0.0
 

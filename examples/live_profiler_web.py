@@ -264,7 +264,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                                   interpolation=cv2.INTER_AREA)
 
             result = analyze_frame(small, dark_frame=dark,
-                                   do_gaussian_fit=state['do_gaussian'])
+                                   do_gaussian_fit=state['do_gaussian'],
+                                   threshold=state.get('threshold', 0.0))
             # Scale results back to original coordinates
             if small is not frame:
                 s = w / aw
@@ -524,6 +525,13 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                                          format='%.2f').classes('w-24')
             pixel_size_input.on('blur', lambda: state.update(
                 {'pixel_size_um': pixel_size_input.value}))
+
+            ui.label('Threshold:')
+            threshold_input = ui.number(value=state.setdefault('threshold', 0.0),
+                                        min=0, max=255,
+                                        format='%.1f').classes('w-20')
+            threshold_input.on('blur', lambda: state.update(
+                {'threshold': threshold_input.value}))
 
             # Method toggle
             ui.label('Method:')
