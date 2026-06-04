@@ -533,6 +533,13 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             threshold_input.on('blur', lambda: state.update(
                 {'threshold': threshold_input.value}))
 
+            ui.label('Delta font:')
+            delta_font_input = ui.number(value=state.setdefault('delta_font', 84),
+                                         min=12, max=200,
+                                         format='%d').classes('w-18')
+            delta_font_input.on('blur', lambda: state.update(
+                {'delta_font': int(delta_font_input.value)}))
+
             # Method toggle
             ui.label('Method:')
             method_btn = ui.button('D4σ' if not state['do_gaussian'] else 'Gauss fit',
@@ -742,6 +749,21 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                                    cross='magenta', ellipse_c='magenta',
                                    axis_c='magenta', width='1.5')
             svg += make_svg_overlay(scaled, ds_w, ds_h)
+            # Displacement from snap centroid (in current unit)
+            dx = result.centroid_x - snap['centroid_x']
+            dy = result.centroid_y - snap['centroid_y']
+            unit = state.get('display_unit', 'px')
+            factor = state.get('pixel_size_um', 2.4)
+            ulabel = 'µm' if unit == 'um' else unit
+            dx_c, dy_c = dx, dy
+            if unit != 'px':
+                dx_c = dx * (factor if unit == 'um' else factor / 1000.0)
+                dy_c = dy * (factor if unit == 'um' else factor / 1000.0)
+            delta_text = (f'Δ {dx_c:+.1f} , {dy_c:+.1f} {ulabel}')
+            fs = state.get('delta_font', 84)
+            svg += (f'<text x="12" y="{fs * 1.2}" font-size="{fs}" font-weight="bold" '
+                    f'fill="white" stroke="black" stroke-width="3" '
+                    f'paint-order="stroke">{delta_text}</text>')
         else:
             svg = make_svg_overlay(scaled, ds_w, ds_h)
         beam_image.set_content(svg)
