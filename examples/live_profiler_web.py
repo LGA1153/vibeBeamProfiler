@@ -34,6 +34,7 @@ PIXEL_SIZE_UM = {
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+plt.rcParams['axes.formatter.use_mathtext'] = False
 
 def _get_cmap(name: str):
     if name not in _CM_CACHE:
@@ -483,14 +484,17 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             # Camera selector
             if not state['demo']:
                 devs = CameraManager.enumerate_devices()
-                dev_opts = {
-                    f"[{d.index}] {d.model} (S/N:{d.serial})": d.index
+                dev_opts = [
+                    f"[{d.index}] {d.model} (S/N:{d.serial})"
                     for d in devs
-                }
+                ]
             else:
-                dev_opts = {'Demo (no camera)': 0}
-            device_select = ui.select(options=dev_opts, value=None).classes('w-64')
-            device_select.value = 0 if state['demo'] else state['camera_index']
+                dev_opts = ['Demo (no camera)']
+            device_select = ui.select(options=dev_opts,
+                                      value=dev_opts[0] if dev_opts else None,
+                                      ).classes('w-64')
+            if not state['demo'] and state['camera_index'] < len(dev_opts):
+                device_select.value = dev_opts[state['camera_index']]
             ui.button('Reconnect', icon='refresh', on_click=lambda: reconnect())
 
             # Pixel format
@@ -605,6 +609,15 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
     def reconnect():
         if state['demo']:
             return
+        label = device_select.value
+        if label is None:
+            return
+        if label.startswith('Demo'):
+            state['demo'] = True
+            return
+        idx = int(label.split(']')[0][1:])  # "[3] MV-CS200..." → 3
+        state['camera_index'] = idx
+        print(f'Switching to camera {idx}...')
         _mgr = state.get('mgr')
         if _mgr:
             _mgr.stop_streaming()
@@ -612,9 +625,6 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         CameraManager.finalize_sdk()
         CameraManager.init_sdk()
         _mgr = CameraManager()
-        idx = device_select.value
-        if idx is None or idx < 0:
-            idx = 0
         _mgr.open(device_index=idx,
                    exposure_us=state['exposure_us'],
                    gain_db=state['gain_db'])
@@ -624,6 +634,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         bg_status.set_text('Bg: OFF')
         state['_latest_result'] = None
         st = _mgr.get_status()
+        print(f'Camera ready: {st.device_model}  S/N:{st.device_serial}  {st.width}x{st.height}  {st.pixel_format}  {st.transport}')
         state['status_text'] = (
             f"{st.device_model} | {st.width}x{st.height} | "
             f"{st.pixel_format} | {st.transport}"
@@ -635,6 +646,12 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             state['display_unit'] = 'um'
             pixel_size_input.value = ps
             unit_select.value = 'µm'
+        else:
+            state['pixel_size_um'] = 2.4
+            state['display_unit'] = 'px'
+            pixel_size_input.value = 2.4
+            unit_select.value = 'px'
+            print(f'  Note: pixel size unknown for {st.device_model}, set manually in Settings')
         # Populate ROI + pixel format
         roi_data = _mgr.get_roi()
         roi_x.value = roi_data['offset_x']
@@ -971,7 +988,7 @@ def main():
         mgr.start_streaming()
         shared['mgr'] = mgr
         st = mgr.get_status()
-        print(f'Camera ready: {st.device_model}  {st.width}x{st.height}  {st.pixel_format}  {st.transport}')
+        print(f'Camera ready: {st.device_model}  S/N:{st.device_serial}  {st.width}x{st.height}  {st.pixel_format}  {st.transport}')
 
     @app.on_shutdown
     def shutdown():
