@@ -34,7 +34,6 @@ PIXEL_SIZE_UM = {
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
-plt.rcParams['axes.formatter.use_mathtext'] = False
 
 def _get_cmap(name: str):
     if name not in _CM_CACHE:
@@ -889,6 +888,8 @@ def _update_histogram(result, hist_plot):
             ax = fig.subplots()
             ax.bar(centers, counts, width=widths, color='#1f77b4', alpha=0.8)
             ax.set_yscale('log')
+            from matplotlib.ticker import LogFormatterSciNotation
+            ax.yaxis.set_major_formatter(LogFormatterSciNotation(base=10))
             ax.axvline(result.peak_fluence, color='lime', linewidth=0.5, linestyle='--')
             ax.set_xlim(0, x_lim)
             ax.xaxis.set_major_locator(plt.MaxNLocator(integer=True))
