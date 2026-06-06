@@ -66,32 +66,35 @@ python examples\m2_measurement.py images/*.bmp --positions z_positions.txt --wav
 
 | Control | Action |
 |---------|--------|
-| Exp + Auto Exp | Manual exposure input or automatic exposure to ~90% of dynamic range |
+| Exp + Auto Exp | Manual exposure or auto-exposure to ~90% of dynamic range |
 | Gain | Sensor gain in dB |
-| Method (in Settings) | Toggle between D4σ and 2D Gaussian fit |
-| Snap / Clr | Record current beam position overlay for alignment comparison |
+| Ref / Clr + X(px)/Y(px) | Record beam position overlay, or manually enter reference coordinates for alignment |
 | Bg / BgOff | Capture or clear background (dark frame) for subtraction |
+| Method (in Settings) | Toggle between D4σ and 2D Gaussian fit |
 | Unit dropdown (px/µm/mm) | Convert all spatial results to physical units |
 | X/Y Profiles / Histogram | Collapsible panels for slice profiles and intensity histogram |
-| Settings | Camera selection, ROI, pixel format, colormap, display width, pixel size |
+| Settings | Camera selection, ROI, pixel format, colormap, display/pixel size, threshold, delta font |
 
 ## Usage guide
 
 ### Daily beam profiling workflow
 
-1. Start the app: `python examples\live_profiler_web.py --camera 3`
+1. Start the app: `python examples\live_profiler_web.py --camera 3` (omit `--camera` to pick from a list at runtime via Settings)
 2. Click **Auto Exp** — exposure converges to ~90% of the sensor's dynamic range
 3. Block the laser, click **Bg** to capture a background frame at the same exposure, then unblock. Background subtraction is now active
-4. The unit defaults to µm (pixel size auto-detected from camera model). Switch to px or mm with the dropdown as needed
-5. Read beam widths from the Results panel. Toggle **Method** (in Settings) to compare D4σ and Gaussian 1/e² widths
+4. If D4σ is noisy, set **Threshold** (in Settings) to suppress residual background noise — e.g. 3–5 counts. This zeroes out low-level pixels after subtraction and improves D4σ accuracy
+5. The unit defaults to µm (pixel size auto-detected from camera model). Switch to px or mm with the dropdown as needed
+6. Read beam widths from the Results panel. Toggle **Method** (in Settings) to compare D4σ and Gaussian 1/e² widths
 
-### Aligning beams with the snap overlay
+### Beam alignment with the reference overlay
 
-The **Snap** button is useful when aligning two beams (e.g. pump and signal, or before/after an optic):
+The **Ref** button records a reference beam position for alignment:
 
-1. With the first beam visible, click **Snap**. A magenta ellipse appears, locked in place
-2. Switch to the second beam. Drag the magenta ellipse on top of the live (green/yellow) ellipse to align centers
-3. Click **Clr** to remove the snapshot when done
+- **Live reference:** With the first beam visible, click **Ref** to record its shape (magenta ellipse + axes). Switch to the second beam — a large delta readout (Δ) shows the displacement from the reference in real time. Align until both centroids match.
+- **Manual reference:** Enter coordinates in **X(px)** / **Y(px)** to place a full-screen magenta crosshair at a fixed location. Use this as an alignment target or aperture reference.
+- Click **Clr** to remove the reference when done.
+
+The delta font size is adjustable in **Settings** → _Delta font_.
 
 ### Physical unit measurement
 
