@@ -89,13 +89,23 @@ def make_svg_overlay(result, img_w: int, img_h: int,
         theta = result.d4sigma_theta
     angle_deg = math.degrees(theta)
 
-    # Centroid marker (small circle only)
+    # Centroid marker
     svg = (
         f'<circle cx="{cx}" cy="{cy}" r="3" fill="none" stroke="{cross}" stroke-width="{width}"/>'
     )
 
+    # If no beam shape data (manual reference): draw full-screen crosshair
+    if wm <= 0 or wn <= 0:
+        sw = float(width) + 0.5
+        svg += (
+            f'<line x1="0" y1="{cy}" x2="{img_w}" y2="{cy}" '
+            f'stroke="{cross}" stroke-width="{sw}"/>'
+            f'<line x1="{cx}" y1="0" x2="{cx}" y2="{img_h}" '
+            f'stroke="{cross}" stroke-width="{sw}"/>'
+        )
+
     # Ellipse and axis lines (whenever we have valid widths)
-    if wm > 1 and wn > 1:
+    elif wm > 1 and wn > 1:
         svg += (
             f'<ellipse cx="{cx}" cy="{cy}" rx="{wm}" ry="{wn}" '
             f'transform="rotate({angle_deg} {cx} {cy})" '
@@ -411,7 +421,19 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                         # Snapshot / background buttons
                         def snap_overlay():
                             r = state.get('_latest_result')
-                            if r is not None:
+                            ref_x = ref_x_input.value
+                            ref_y = ref_y_input.value
+                            if ref_x is not None and ref_y is not None:
+                                # Manual reference — centroid only, no beam shape
+                                state['_snap'] = {
+                                    'centroid_x': ref_x, 'centroid_y': ref_y,
+                                    'gauss_wx': 0, 'gauss_wy': 0,
+                                    'gauss_theta': 0, 'gauss_r2': 0,
+                                    'd4sigma_wx': 0, 'd4sigma_wy': 0,
+                                    'd4sigma_theta': 0,
+                                    'fwhm_x': 0, 'fwhm_y': 0,
+                                }
+                            elif r is not None:
                                 state['_snap'] = {
                                     'centroid_x': r.centroid_x,
                                     'centroid_y': r.centroid_y,
@@ -421,10 +443,12 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                                     'd4sigma_theta': r.d4sigma_theta,
                                     'fwhm_x': r.fwhm_x, 'fwhm_y': r.fwhm_y,
                                 }
-                                snap_btn.props('color=secondary')
+                            else:
+                                return
+                            ref_btn.props('color=secondary')
                         def clear_snap():
                             state['_snap'] = None
-                            snap_btn.props(remove='color=secondary')
+                            ref_btn.props(remove='color=secondary')
 
                         def capture_bg():
                             mgr = state.get('mgr')
@@ -455,11 +479,15 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                             method_label.classes(add=mcolor)
                             method_btn.set_text(method)
 
-                        with ui.row().classes('gap-1'):
-                            snap_btn = ui.button('Snap', icon='push_pin',
+                        with ui.row().classes('gap-1 items-center'):
+                            ref_btn = ui.button('Ref', icon='push_pin',
                                                   on_click=snap_overlay).props('flat dense')
                             ui.button('Clr', icon='clear',
                                       on_click=clear_snap).props('flat dense')
+                            ref_x_input = ui.number('X (px)', value=None,
+                                                    min=0, format='%.0f').classes('w-24')
+                            ref_y_input = ui.number('Y (px)', value=None,
+                                                    min=0, format='%.0f').classes('w-24')
                         with ui.row().classes('gap-1 items-center'):
                             bg_status = ui.label('Bg: OFF').classes('text-caption text-grey')
                             bg_cap_btn = ui.button('Bg', icon='dark_mode',
