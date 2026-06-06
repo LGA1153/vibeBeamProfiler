@@ -871,6 +871,7 @@ class CameraManager:
         was_streaming = self._streaming
         if was_streaming:
             self.stop_streaming()
+            time.sleep(0.2)  # let SDK release resources
 
         try:
             exp = self.get_exposure()

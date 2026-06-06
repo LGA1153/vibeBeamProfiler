@@ -916,8 +916,14 @@ def _update_histogram(result, hist_plot):
             ax = fig.subplots()
             ax.bar(centers, counts, width=widths, color='#1f77b4', alpha=0.8)
             ax.set_yscale('log')
-            from matplotlib.ticker import LogFormatterSciNotation
-            ax.yaxis.set_major_formatter(LogFormatterSciNotation(base=10))
+            from matplotlib.ticker import FuncFormatter
+            def _fmt(x, _):
+                if x >= 1e6:
+                    return f'{x/1e6:.0f}M'
+                if x >= 1e3:
+                    return f'{x/1e3:.0f}k'
+                return f'{x:.0f}'
+            ax.yaxis.set_major_formatter(FuncFormatter(_fmt))
             ax.axvline(result.peak_fluence, color='lime', linewidth=0.5, linestyle='--')
             ax.set_xlim(0, x_lim)
             ax.xaxis.set_major_locator(plt.MaxNLocator(integer=True))
