@@ -1,0 +1,13 @@
+[project]
+name = "vibebeamprofiler"
+version = "0.1.0"
+description = "Laser Beam Quality Profiler — multi-camera beam analysis tool"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.22",
+    "scipy>=1.8",
+    "opencv-python>=4.6",
+    "nicegui>=1.4",
+    "matplotlib>=3.5",
+    "pyvcam>=2.3",
+]
