@@ -1,25 +1,44 @@
-# Hikvision Beam Profiler
+# VibeBeamProfiler
 
-Use Hikvision industrial cameras as a laser beam quality profiler. Real-time
-2D elliptical Gaussian fitting, D4σ (ISO 11146), centroid, FWHM, dark-frame
-subtraction, and M² beam quality measurement.
+Multi-camera laser beam quality profiler. Real-time 2D elliptical Gaussian
+fitting, D4σ (ISO 11146), centroid, FWHM, dark-frame subtraction, and M²
+beam quality measurement.
+
+Supported cameras: Hikvision USB3/GigE (MVS SDK) · Teledyne Photometrics
+PCIe sCMOS (PVCAM/PyVCAM) · Hamamatsu (planned)
 
 ## Prerequisites
 
-### 1. Hikvision MVS SDK
+### Python environment
 
-Download and install the [Hikvision Machine Vision Software (MVS)](https://www.hikrobotics.com/en/machinevision) for Windows.
+This project uses **uv** for dependency management (Python 3.12):
 
-After installation, set the environment variable:
+```
+uv sync
+```
+
+All dependencies are locked in `uv.lock` for reproducible installs across lab members.
+Run the app with `.venv\Scripts\python examples\live_profiler_web.py`.
+
+### Camera SDKs (install only what you need)
+
+At least one camera SDK is required. The app auto-detects installed SDKs.
+
+#### Hikvision (MVS SDK)
+
+Download and install [Hikvision MVS](https://www.hikrobotics.com/en/machinevision) for Windows.
+Set the environment variable:
 ```
 MVCAM_COMMON_RUNENV=C:\Program Files (x86)\MVS\Development
 ```
+No additional Python package needed (the MVS Python bindings ship with the SDK).
 
-### 2. Python dependencies
+#### Teledyne Photometrics (PVCAM)
 
-```
-pip install -r requirements.txt
-```
+1. Install the [PVCAM driver](https://www.teledynevisionsolutions.com/products/pvcam-sdk-amp-driver/)
+2. PyVCAM is already included in `pyproject.toml` — installed automatically by `uv sync`
+
+The PVCAM runtime DLLs are bundled with the driver; no environment variable needed.
 
 ## Quick start
 
@@ -137,22 +156,25 @@ See `python examples\m2_measurement.py --help` for the full workflow.
 ## Project structure
 
 ```
-beam_profiler/          # Core library (no MVS SDK dependency except camera.py)
-├── camera.py           # CameraManager — wraps Hikvision MVS C++ SDK
-├── beam_analysis.py    # Centroid, Gaussian fit, D4σ, FWHM
-├── display.py          # OpenCV display rendering with overlays
-├── gui.py              # OpenCV desktop GUI
-├── utils.py            # Pixel format conversion utilities
-└── profiles/           # Reusable beam model functions
-    ├── gaussian.py     # 2D elliptical Gaussian model
-    ├── general.py      # Model-free metrics (FWHM, knife-edge)
-    └── top_hat.py      # Flat-top beam analysis
+beam_profiler/               # Core library
+├── _camera_base.py          # Shared base class, dataclasses, factory
+├── camera.py                # Import facade + backward-compat re-exports
+├── camera_hikvision.py      # Hikvision MVS backend
+├── camera_photometrics.py   # Teledyne PVCAM backend
+├── beam_analysis.py         # Centroid, Gaussian fit, D4σ, FWHM
+├── display.py               # OpenCV display rendering with overlays
+├── gui.py                   # OpenCV desktop GUI
+├── utils.py                 # Pixel format conversion utilities
+└── profiles/                # Reusable beam model functions
+    ├── gaussian.py
+    ├── general.py
+    └── top_hat.py
 examples/
-├── live_profiler_web.py    # NiceGUI browser-based profiler (primary UI)
-├── live_profiler.py        # OpenCV desktop profiler
-├── single_shot.py          # Single-frame analysis + report
-└── m2_measurement.py       # M² beam quality via z-scan
-mvs_ref/                # Hikvision MVS SDK reference examples (read-only)
+├── live_profiler_web.py     # NiceGUI browser-based profiler (primary UI)
+├── live_profiler.py         # OpenCV desktop profiler
+├── single_shot.py           # Single-frame analysis + report
+└── m2_measurement.py        # M² beam quality via z-scan
+camera_sdk_ref/              # Third-party SDK samples (git-ignored)
 ```
 
 ## License

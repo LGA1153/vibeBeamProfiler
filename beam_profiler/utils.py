@@ -1,7 +1,7 @@
 """Pixel format classification and buffer-to-numpy conversion utilities.
 
-References pixel format constants from the MVS SDK's PixelType_header.py.
-These helpers are extracted from the MVS OpenCV sample code patterns.
+Pixel format constants follow the GenICam PFNC standard.
+Helpers are extracted from MVS OpenCV sample code patterns.
 """
 
 import ctypes
@@ -188,3 +188,25 @@ def buffer_to_numpy(p_buf_addr, width: int, height: int,
     raw = ctypes.string_at(p_buf_addr, width * height)
     arr = np.frombuffer(raw, dtype=np.uint8).reshape(height, width)
     return arr.astype(np.float32)
+
+
+def max_value_for_bit_depth(bit_depth: int) -> int:
+    """Return the maximum pixel value for a given bit depth.
+
+    Examples:
+        max_value_for_bit_depth(8)  → 255
+        max_value_for_bit_depth(12) → 4095
+        max_value_for_bit_depth(16) → 65535
+    """
+    return (1 << bit_depth) - 1
+
+
+def bit_depth_to_pixel_name(bit_depth: int) -> str:
+    """Return a GenICam-style pixel format name from a bit depth.
+
+    Examples:
+        bit_depth_to_pixel_name(8)  → "Mono8"
+        bit_depth_to_pixel_name(12) → "Mono12"
+        bit_depth_to_pixel_name(16) → "Mono16"
+    """
+    return f"Mono{bit_depth}"

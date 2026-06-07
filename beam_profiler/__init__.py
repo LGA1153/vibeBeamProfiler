@@ -1,1 +1,1 @@
-# Hikvision Laser Beam Quality Profiler
+# Laser Beam Quality Profiler

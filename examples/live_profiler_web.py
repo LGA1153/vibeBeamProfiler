@@ -16,7 +16,8 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
-from beam_profiler.camera import CameraManager
+from beam_profiler.camera import (CameraManager, enumerate_all_devices,
+                                   get_camera_class, available_backends)
 from beam_profiler.beam_analysis import analyze_frame
 
 # ---------------------------------------------------------------------------
@@ -29,7 +30,11 @@ _CM_CACHE = {}
 # Camera model → pixel size (µm).  Models not listed here default to 2.4 µm
 # and the user must set the correct value in Settings.
 PIXEL_SIZE_UM = {
+    # Hikvision
     'MV-CS200-10UM': 2.4,
+    # Teledyne Photometrics
+    'Prime95B': 11.0,
+    'PrimeBSI': 6.5,
 }
 import matplotlib
 matplotlib.use('Agg')
@@ -167,23 +172,11 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             if ps is not None:
                 state['pixel_size_um'] = ps
                 state['display_unit'] = 'um'
-            # Query exposure limits (ExposureTime is Float, not Int)
-            exp_min, exp_max = 10.0, 500000.0
-            exp_val = mgr.get_float_param("ExposureTime")
+            # Query exposure limits via public API (works across backends)
+            exp_min, exp_max = mgr.get_exposure_limits()
+            exp_val = mgr.get_exposure()
             if exp_val is not None:
                 state['exposure_us'] = exp_val
-            # Read range via MVCC_FLOATVALUE which has fMin/fMax
-            if mgr._cam:
-                try:
-                    from CameraParams_header import MVCC_FLOATVALUE
-                    st = MVCC_FLOATVALUE()
-                    from ctypes import memset, sizeof, byref
-                    memset(byref(st), 0, sizeof(st))
-                    if mgr._cam.MV_CC_GetFloatValue("ExposureTime", st) == 0:
-                        exp_min = float(st.fMin)
-                        exp_max = float(st.fMax)
-                except Exception:
-                    pass
             state['exp_min'] = max(exp_min, 1)
             state['exp_max'] = exp_max
             state['_initialized'] = True
@@ -512,15 +505,18 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
     # ====== Collapsible settings ======
     with ui.expansion('Settings', icon='settings', value=False).classes('w-full'):
         with ui.row().classes('items-center gap-2'):
-            # Camera selector
+            # Camera selector — multi-backend
             if not state['demo']:
-                devs = CameraManager.enumerate_devices()
-                dev_opts = [
-                    f"[{d.index}] {d.model} (S/N:{d.serial})"
-                    for d in devs
-                ]
+                devs = enumerate_all_devices()
+                device_map = {}  # label → DeviceInfo
+                dev_opts = []
+                for d in devs:
+                    label = f"[{d.backend}] {d.model} (S/N:{d.serial})"
+                    device_map[label] = d
+                    dev_opts.append(label)
             else:
                 dev_opts = ['Demo (no camera)']
+                device_map = {}
             device_select = ui.select(options=dev_opts,
                                       value=dev_opts[0] if dev_opts else None,
                                       ).classes('w-64')
@@ -704,32 +700,49 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         if label.startswith('Demo'):
             state['demo'] = True
             return
-        idx = int(label.split(']')[0][1:])  # "[3] MV-CS200..." → 3
+
+        # Look up device info from the device map
+        info = device_map.get(label) if 'device_map' in dir() else None
+        if info is None:
+            # Fallback: parse old-format label "[N] model..."
+            idx = int(label.split(']')[0][1:])
+            backend = 'hikvision'
+        else:
+            idx = info.index
+            backend = info.backend
+
         state['camera_index'] = idx
-        print(f'Switching to camera {idx}...')
+        state['backend'] = backend
+        print(f'Switching to [{backend}] camera {idx}...')
+
+        # Close old camera
         _mgr = state.get('mgr')
         if _mgr:
             _mgr.stop_streaming()
             _mgr.close()
-        CameraManager.finalize_sdk()
-        CameraManager.init_sdk()
-        _mgr = CameraManager()
+
+        # Create new camera via factory
+        cls = get_camera_class(backend)
+        gain_val = state.get('gain_value', state.get('gain_db', 0))
+        _mgr = cls()
         _mgr.open(device_index=idx,
                    exposure_us=state['exposure_us'],
-                   gain_db=state['gain_db'])
-        _mgr.reset_roi()  # ensure full sensor
+                   gain=gain_val)
+        _mgr.reset_roi()
         _mgr.start_streaming()
         state['mgr'] = _mgr
         state['dark_frame'] = None
         bg_status.set_text('Bg: OFF')
         state['_latest_result'] = None
+
         st = _mgr.get_status()
         state['_roi'] = (st.offset_x, st.offset_y, st.width, st.height)
         print(f'Camera ready: {st.device_model}  S/N:{st.device_serial}  {st.width}x{st.height}  {st.pixel_format}  {st.transport}')
         state['status_text'] = (
-            f"{st.device_model} | {st.width}x{st.height} | "
+            f"[{st.backend}] {st.device_model} | {st.width}x{st.height} | "
             f"{st.pixel_format} | {st.transport}"
         )
+
         # Look up pixel size from camera model
         ps = PIXEL_SIZE_UM.get(st.device_model)
         if ps is not None:
@@ -743,6 +756,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             pixel_size_input.value = 2.4
             unit_select.value = 'px'
             print(f'  Note: pixel size unknown for {st.device_model}, set manually in Settings')
+
         # Populate ROI + pixel format
         roi_data = _mgr.get_roi()
         roi_x.value = roi_data['offset_x'] + roi_data['width'] // 2
@@ -752,7 +766,19 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         fmts = _mgr.get_supported_pixel_formats()
         pf_select.set_options({f['symbolic']: f['symbolic'] for f in fmts})
         pf_select.value = st.pixel_format
-        ui.notify(f'Connected: {st.device_model}')
+
+        # Adapt gain UI to backend
+        try:
+            gain_info = _mgr.get_gain_info()
+        except Exception:
+            gain_info = {'value': 0, 'min': 0, 'max': 30, 'step': 0.1,
+                         'label': 'Gain', 'unit': ''}
+        state['gain_step'] = gain_info['step']
+        state['gain_min'] = gain_info['min']
+        state['gain_max'] = gain_info['max']
+        state['gain_label'] = f"{gain_info['label']} ({gain_info['unit']})" if gain_info['unit'] else gain_info['label']
+        state['gain_value'] = gain_info['value']
+        ui.notify(f'Connected: [{st.backend}] {st.device_model}')
 
     # ==================================================================
     # Main update loop
@@ -1081,21 +1107,30 @@ def main():
 
     @app.on_startup
     def init_camera():
-        """Open camera once at server startup."""
+        """Open camera once at server startup — multi-backend."""
         if demo:
             return
-        CameraManager.init_sdk()
-        devices = CameraManager.enumerate_devices()
+        # Init all available SDKs
+        for name in available_backends():
+            try:
+                get_camera_class(name).init_sdk()
+            except Exception:
+                pass
+        all_devs = enumerate_all_devices()
         idx = camera_index
-        if idx < 0 or idx >= len(devices):
-            print(f'Camera {idx} not found (have {len(devices)} device(s))')
+        if idx < 0 or idx >= len(all_devs):
+            print(f'Camera {idx} not found (have {len(all_devs)} device(s))')
             shared['demo'] = True
             return
-        mgr = CameraManager()
-        mgr.open(device_index=idx, exposure_us=10000, gain_db=0)
+        d = all_devs[idx]
+        cls = get_camera_class(d.backend)
+        mgr = cls()
+        mgr.open(device_index=d.index, exposure_us=10000, gain=0)
         mgr.reset_roi()  # ensure full sensor
         mgr.start_streaming()
         shared['mgr'] = mgr
+        shared['backend'] = d.backend
+        shared['camera_index'] = idx
         st = mgr.get_status()
         print(f'Camera ready: {st.device_model}  S/N:{st.device_serial}  {st.width}x{st.height}  {st.pixel_format}  {st.transport}')
 
@@ -1105,7 +1140,11 @@ def main():
         if mgr:
             mgr.stop_streaming()
             mgr.close()
-        CameraManager.finalize_sdk()
+        for name in available_backends():
+            try:
+                get_camera_class(name).finalize_sdk()
+            except Exception:
+                pass
 
     @app.on_connect
     async def on_connect(client):

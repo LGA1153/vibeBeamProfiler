@@ -1,0 +1,556 @@
+"""Camera abstraction layer — shared base class, dataclasses, and factory.
+
+Defines the public interface that every camera backend must implement.
+Provides shared frame-buffer infrastructure (thread-safe, lock-protected)
+so backends only need to implement SDK-specific lifecycle and acquisition.
+
+Usage:
+    from beam_profiler._camera_base import (BaseCamera, DeviceInfo,
+        CameraStatus, CameraError, CameraNotAvailable,
+        register_backend, get_camera_class, available_backends,
+        enumerate_all_devices)
+"""
+
+import threading
+import time
+from dataclasses import dataclass
+from typing import Optional
+
+import numpy as np
+
+
+# ============================================================================
+# Dataclasses
+# ============================================================================
+
+
+@dataclass
+class DeviceInfo:
+    """Full information about one discovered camera.
+
+    The ``backend`` field identifies which SDK discovered this device
+    (``"hikvision"`` / ``"photometrics"``) so the factory can construct
+    the correct Camera class.
+    """
+    index: int
+    transport: int
+    transport_name: str
+    model: str
+    serial: str
+    user_id: str
+    ip: str
+    subnet_mask: str
+    gateway: str
+    mac: str
+    firmware_version: str
+    device_version: str
+    manufacturer: str
+    backend: str = ""
+
+    def summary(self) -> str:
+        lines = [
+            f"  [{self.index}] {self.model}",
+            f"      Transport:  {self.transport_name}",
+            f"      Serial:     {self.serial}",
+            f"      Firmware:   {self.firmware_version}",
+        ]
+        if self.ip != 'N/A':
+            lines.append(f"      IP:         {self.ip}")
+            lines.append(f"      MAC:        {self.mac}")
+        if self.user_id:
+            lines.append(f"      User ID:    {self.user_id}")
+        return "\n".join(lines)
+
+
+@dataclass
+class CameraStatus:
+    """Live status snapshot of a connected camera.
+
+    Fields that are not applicable to a particular backend are left at
+    their default (empty string / zero).
+    """
+    # Device identity
+    device_model: str = ""
+    device_serial: str = ""
+    device_user_id: str = ""
+    firmware_version: str = ""
+    # Sensor
+    sensor_width: int = 0
+    sensor_height: int = 0
+    # Current acquisition settings
+    pixel_format: str = ""
+    pixel_format_value: int = 0
+    width: int = 0
+    height: int = 0
+    offset_x: int = 0
+    offset_y: int = 0
+    exposure_us: float = 0.0
+    gain_db: float = 0.0          # float dB (MVS) / 0 (PVCAM)
+    frame_rate: float = 0.0
+    acquisition_mode: str = ""
+    trigger_mode: str = ""
+    trigger_source: str = ""
+    # Network (GigE)
+    transport: str = ""
+    ip: str = ""
+    packet_size: int = 0
+    # Temperature
+    temperature_c: float = 0.0
+    # Multi-backend additions
+    gain_name: str = ""            # "Gain 1" (PVCAM) / "Gain" (MVS)
+    gain_index: int = 0            # integer gain index (PVCAM only)
+    readout_port: str = ""         # "Port 0" / "" (MVS)
+    speed_name: str = ""           # "100MHz" / "" (MVS)
+    bit_depth: int = 0             # native sensor bit depth (12, 16 …)
+    pixel_time_ns: float = 0.0     # pixel readout time in nanoseconds
+    backend: str = ""              # "hikvision" / "photometrics"
+    # Connection state
+    is_connected: bool = False
+    is_streaming: bool = False
+
+    def summary(self) -> str:
+        lines = [
+            f"  Device:     {self.device_model}  (S/N: {self.device_serial})",
+            f"  Firmware:   {self.firmware_version}",
+            f"  Transport:  {self.transport}",
+        ]
+        if self.ip:
+            lines.append(f"  IP:         {self.ip}")
+        lines += [
+            f"  Sensor:     {self.sensor_width} x {self.sensor_height}",
+            f"  ROI:        {self.width} x {self.height} "
+            f"@ ({self.offset_x}, {self.offset_y})",
+            f"  Pixel fmt:  {self.pixel_format}",
+            f"  Exposure:   {self.exposure_us:.1f} us",
+        ]
+        if self.gain_db:
+            lines.append(f"  Gain:       {self.gain_db:.2f} dB")
+        if self.gain_name:
+            lines.append(f"  Gain name:  {self.gain_name}")
+        if self.bit_depth:
+            lines.append(f"  Bit depth:  {self.bit_depth}-bit")
+        lines.append(f"  Frame rate: {self.frame_rate:.1f} fps")
+        lines.append(f"  Trigger:    {self.trigger_mode}  "
+                     f"source={self.trigger_source}")
+        if self.temperature_c > 0:
+            lines.append(f"  Temp:       {self.temperature_c:.1f} C")
+        return "\n".join(lines)
+
+
+# ============================================================================
+# Exceptions
+# ============================================================================
+
+
+class CameraError(Exception):
+    """A camera operation failed."""
+
+
+class CameraNotAvailable(CameraError):
+    """SDK not installed or no camera connected."""
+
+
+# ============================================================================
+# BaseCamera
+# ============================================================================
+
+
+class BaseCamera:
+    """Abstract camera interface for beam profiling.
+
+    Provides thread-safe frame buffering.  Subclasses implement
+    SDK-specific lifecycle, acquisition, and parameter access.
+
+    Every method that **must** be overridden raises ``NotImplementedError``
+    by default.  Methods with a reasonable default implementation
+    (e.g. ``get_latest_frame``, ``capture_dark_frame``, ``save_image``)
+    are provided in the base class and may be overridden if the backend
+    can do something more efficient.
+    """
+
+    # ---- shared frame-buffer infrastructure -------------------------
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._latest_frame: Optional[np.ndarray] = None
+        self._latest_frame_info: Optional[dict] = None
+        self._frame_count: int = 0
+        self._new_frame_event = threading.Event()
+
+        self._thread: Optional[threading.Thread] = None
+        self._opened: bool = False
+        self._streaming: bool = False
+        self._exit: bool = False
+        self._roi_aligned: bool = False
+
+    # ---- SDK lifecycle (static — override in subclass) --------------
+
+    @staticmethod
+    def init_sdk():
+        """Initialise the camera SDK (one-time, process-wide)."""
+        raise NotImplementedError
+
+    @staticmethod
+    def finalize_sdk():
+        """Shut down the camera SDK."""
+        raise NotImplementedError
+
+    @staticmethod
+    def get_sdk_version() -> str:
+        """Return SDK version string, e.g. ``"2.3.2"``."""
+        raise NotImplementedError
+
+    @staticmethod
+    def is_sdk_available() -> bool:
+        """Return True if the SDK can be imported on this machine."""
+        raise NotImplementedError
+
+    # ---- device enumeration (static — override in subclass) ---------
+
+    @staticmethod
+    def enumerate_devices() -> "list[DeviceInfo]":
+        """Return a list of all connected devices for this backend."""
+        raise NotImplementedError
+
+    # ---- open / close -----------------------------------------------
+
+    def open(self, device_index: int = 0,
+             exposure_us: float = 5000.0, gain: float = 0.0):
+        """Connect to a camera by enumeration index."""
+        raise NotImplementedError
+
+    def close(self):
+        """Disconnect from the camera and release SDK resources."""
+        raise NotImplementedError
+
+    @property
+    def is_open(self) -> bool:
+        return self._opened
+
+    # ---- streaming --------------------------------------------------
+
+    def start_streaming(self):
+        """Begin continuous acquisition in a background thread."""
+        raise NotImplementedError
+
+    def stop_streaming(self):
+        """Stop background acquisition and join the grab thread."""
+        raise NotImplementedError
+
+    @property
+    def is_streaming(self) -> bool:
+        return self._streaming
+
+    @property
+    def frame_count(self) -> int:
+        with self._lock:
+            return self._frame_count
+
+    # ---- frame access (default impls — may override) ----------------
+
+    def get_latest_frame(self, timeout: Optional[float] = None
+                         ) -> Optional[np.ndarray]:
+        """Return the most recent frame as a float32 numpy array (H, W).
+
+        Blocks up to *timeout* seconds for a new frame if given.
+        Returns ``None`` if no frame is available.
+        """
+        if timeout is not None:
+            self._new_frame_event.wait(timeout)
+            self._new_frame_event.clear()
+        with self._lock:
+            if self._latest_frame is not None:
+                return self._latest_frame.copy()
+            return None
+
+    def get_latest_frame_info(self) -> Optional[dict]:
+        """Return metadata dict for the most recent frame."""
+        with self._lock:
+            if self._latest_frame_info is not None:
+                return dict(self._latest_frame_info)
+            return None
+
+    # ---- exposure / gain --------------------------------------------
+
+    def set_exposure(self, exposure_us: float):
+        """Set exposure time in microseconds."""
+        raise NotImplementedError
+
+    def get_exposure(self) -> Optional[float]:
+        """Get current exposure time in microseconds."""
+        raise NotImplementedError
+
+    def set_gain(self, value):
+        """Set gain.  MVS: float dB; PVCAM: int gain index."""
+        raise NotImplementedError
+
+    def get_gain(self):
+        """Get current gain.  MVS: float dB; PVCAM: int gain index."""
+        raise NotImplementedError
+
+    def get_exposure_limits(self) -> "tuple[float, float]":
+        """Return (min_us, max_us) exposure range.  Default: (10, 1E7)."""
+        return (10.0, 10_000_000.0)
+
+    def get_gain_info(self) -> dict:
+        """Return gain metadata so the GUI can render the right control.
+
+        Returns a dict with keys:
+            value, min, max, step, label, unit
+        """
+        return {
+            "value": 0.0, "min": 0.0, "max": 0.0, "step": 0.1,
+            "label": "Gain", "unit": "",
+        }
+
+    # ---- frame rate -------------------------------------------------
+
+    def set_frame_rate(self, fps: float) -> bool:
+        """Set target frame rate.  Returns True on success."""
+        raise NotImplementedError
+
+    def get_frame_rate(self) -> Optional[float]:
+        """Get current frame rate in fps."""
+        raise NotImplementedError
+
+    # ---- pixel format -----------------------------------------------
+
+    def get_pixel_format(self) -> Optional[dict]:
+        """Return current pixel format {value, symbolic}.
+
+        PVCAM backends derive this from bit_depth (e.g. 12 → "Mono12").
+        """
+        raise NotImplementedError
+
+    def set_pixel_format(self, value_or_name) -> bool:
+        """Set pixel format by integer value or symbolic name.
+
+        PVCAM cannot set pixel format directly — raises NotImplementedError.
+        """
+        raise NotImplementedError
+
+    def get_supported_pixel_formats(self) -> list[dict]:
+        """List all supported pixel formats as [{value, symbolic}, …].
+
+        PVCAM returns a single entry derived from bit_depth.
+        """
+        raise NotImplementedError
+
+    # ---- ROI --------------------------------------------------------
+
+    def get_roi(self) -> dict:
+        """Return current ROI {width, height, offset_x, offset_y}."""
+        raise NotImplementedError
+
+    def set_roi(self, x: int, y: int, width: int, height: int
+                ) -> "tuple[int, int, int, int]":
+        """Set ROI.  Returns (ox, oy, w, h) after hardware alignment."""
+        raise NotImplementedError
+
+    def get_sensor_size(self) -> "tuple[int, int]":
+        """Return max sensor (width, height) in pixels."""
+        raise NotImplementedError
+
+    def reset_roi(self):
+        """Reset ROI to full sensor."""
+        raise NotImplementedError
+
+    # ---- readout config (sCMOS — primarily PVCAM) -------------------
+
+    def get_readout_config(self) -> dict:
+        """Return current readout configuration.
+
+        Keys: port, speed_index, speed_name, gain_index, gain_name,
+              bit_depth, pixel_time_ns.
+
+        MVS backends return an empty dict.
+        """
+        return {}
+
+    def set_readout_config(self, port=None, speed_index=None,
+                           gain_index=None):
+        """Change readout port / speed / gain.  Order matters for PVCAM.
+
+        MVS backends silently no-op.
+        """
+
+    def get_supported_readout_configs(self) -> list[dict]:
+        """Return all available (port, speed, gain, bit_depth) combos.
+
+        MVS backends return an empty list.
+        """
+        return []
+
+    # ---- bit depth --------------------------------------------------
+
+    def get_bit_depth(self) -> int:
+        """Return current native bit depth (e.g. 8, 12, 16)."""
+        raise NotImplementedError
+
+    # ---- trigger ----------------------------------------------------
+
+    def set_trigger_mode(self, enabled: bool, source=None):
+        """Enable / disable trigger and optionally set trigger source."""
+        raise NotImplementedError
+
+    def software_trigger(self):
+        """Issue a software trigger command."""
+        raise NotImplementedError
+
+    # ---- config save / load -----------------------------------------
+
+    def save_config(self, path: str) -> bool:
+        """Save camera parameters to file.  Returns True on success."""
+        raise NotImplementedError
+
+    def load_config(self, path: str) -> bool:
+        """Load camera parameters from file.  Returns True on success."""
+        raise NotImplementedError
+
+    # ---- network ----------------------------------------------------
+
+    def get_network_info(self) -> dict:
+        """Return GigE network info.  Returns {} if not applicable."""
+        raise NotImplementedError
+
+    # ---- device status ----------------------------------------------
+
+    def get_status(self) -> CameraStatus:
+        """Query live camera status snapshot."""
+        raise NotImplementedError
+
+    def get_device_info(self) -> Optional[DeviceInfo]:
+        """Return DeviceInfo for the currently connected camera."""
+        raise NotImplementedError
+
+    # ---- image save / dark frame (default impls — may override) -----
+
+    def save_image(self, path: str):
+        """Save the latest frame as an 8-bit-normalised PNG."""
+        frame = self.get_latest_frame()
+        if frame is None:
+            return
+        fmax = frame.max()
+        if fmax > 255:
+            frame_u8 = ((frame / fmax) * 255).astype(np.uint8) \
+                if fmax > 0 else frame.astype(np.uint8)
+        else:
+            frame_u8 = frame.astype(np.uint8)
+        import cv2
+        cv2.imwrite(path, frame_u8)
+
+    def capture_dark_frame(self, n_frames: int = 10) -> Optional[np.ndarray]:
+        """Average N frames for background subtraction.
+
+        Block the laser beam before calling.
+        """
+        frames = []
+        for _ in range(n_frames):
+            f = self.get_latest_frame(timeout=1.0)
+            if f is not None:
+                frames.append(f)
+            else:
+                time.sleep(0.05)
+        if not frames:
+            return None
+        return np.mean(frames, axis=0).astype(np.float32)
+
+    # ---- auto-exposure ----------------------------------------------
+
+    def auto_exposure(self, target_pct: float = 0.9,
+                      max_iters: int = 12) -> float:
+        """Adjust exposure so peak pixel reaches target_pct of max value.
+
+        Subclasses may override for SDK-specific single-frame grab.
+        """
+        raise NotImplementedError
+
+    # ---- context manager --------------------------------------------
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+# ============================================================================
+# Backend registry & factory
+# ============================================================================
+
+
+_BACKEND_REGISTRY: dict[str, type] = {}
+
+
+def register_backend(name: str, cls: type):
+    """Register a camera backend class.
+
+    Called at module load time by each backend file, e.g.::
+
+        register_backend("hikvision", HikvisionCamera)
+    """
+    _BACKEND_REGISTRY[name] = cls
+
+
+def get_camera_class(backend: str) -> type:
+    """Return the camera class for *backend* (``"hikvision"``, …)."""
+    if backend not in _BACKEND_REGISTRY:
+        raise CameraNotAvailable(
+            f"Unknown backend: '{backend}'. "
+            f"Available: {list(_BACKEND_REGISTRY)}"
+        )
+    return _BACKEND_REGISTRY[backend]
+
+
+def available_backends() -> list[str]:
+    """Return names of all registered backends whose SDK is installed."""
+    result = []
+    for name, cls in _BACKEND_REGISTRY.items():
+        try:
+            if cls.is_sdk_available():
+                result.append(name)
+        except Exception:
+            pass
+    return result
+
+
+def enumerate_all_devices() -> list[DeviceInfo]:
+    """Enumerate cameras across **all** installed backends.
+
+    Each ``DeviceInfo`` has its ``.backend`` field set so the factory
+    can construct the correct class.
+    """
+    all_devices: list[DeviceInfo] = []
+    for backend_name in available_backends():
+        cls = _BACKEND_REGISTRY[backend_name]
+        try:
+            for d in cls.enumerate_devices():
+                d.backend = backend_name
+                all_devices.append(d)
+        except Exception:
+            pass
+    return all_devices
+
+
+def create_camera(backend: str, **kwargs):
+    """Factory: instantiate a camera for the given backend.
+
+    Args:
+        backend: ``"hikvision"``, ``"photometrics"``, …
+        **kwargs: forwarded to the camera class constructor.
+
+    Returns:
+        A ``BaseCamera`` subclass instance.
+    """
+    cls = get_camera_class(backend)
+    if not cls.is_sdk_available():
+        raise CameraNotAvailable(
+            f"SDK for backend '{backend}' is not installed."
+        )
+    return cls(**kwargs)
