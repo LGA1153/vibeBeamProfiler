@@ -253,13 +253,13 @@ class HikvisionCamera(BaseCamera):
     # ==================================================================
 
     def open(self, device_index: int = 0,
-             exposure_us: float = 5000.0, gain_db: float = 0.0):
+             exposure_us: float = 5000.0, gain: float = 0.0):
         """Connect to a camera by enumeration index."""
         if self._opened:
             return
 
         self._exposure_us = exposure_us
-        self._gain_db = gain_db
+        self._gain_db = gain
 
         device_list = MV_CC_DEVICE_INFO_LIST()
         tlayer = (
