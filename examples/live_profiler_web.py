@@ -59,16 +59,6 @@ def frame_to_rgba(frame: np.ndarray, cmap_name: str = 'inferno',
     rgba = _get_cmap(cmap_name)(f_norm)  # (H, W, 4) float64
     return (rgba * 255).astype(np.uint8)
 
-def downscale(frame: np.ndarray, max_width: int = 800) -> np.ndarray:
-    """Downscale frame for display, preserving aspect ratio."""
-    h, w = frame.shape[:2]
-    if w <= max_width:
-        return frame
-    new_w = max_width
-    new_h = int(h * max_width / w)
-    import cv2
-    return cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_AREA)
-
 def make_svg_overlay(result, img_w: int, img_h: int,
                      cross='lime', ellipse_c='yellow', axis_c='cyan',
                      width='1') -> str:
@@ -226,7 +216,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
     import threading as _thr
 
     def _analysis_worker():
-        """Background thread: grab frame, downscale, analyze, cache result.
+        """Background thread: grab frame, analyze, cache result.
         Only re-analyzes when a NEW frame arrives (checks frame number)."""
         last_frame_num = -1
         while True:
@@ -804,7 +794,16 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         frame = result.frame
         if frame is None:
             return
-        ds = downscale(frame, state['max_display_width'])
+        # Fit within panel: downscale large images, upscale small ones
+        target_w = max(state['max_display_width'], 1)
+        h, w = frame.shape
+        if w != target_w:
+            import cv2
+            target_h = int(h * target_w / w)
+            interp = cv2.INTER_NEAREST if w < target_w else cv2.INTER_AREA
+            ds = cv2.resize(frame, (target_w, target_h), interpolation=interp)
+        else:
+            ds = frame
         ds_h, ds_w = ds.shape[:2]
 
         # Scale analysis coordinates to display size
