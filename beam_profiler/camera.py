@@ -240,6 +240,7 @@ class CameraManager:
         self._thread: threading.Thread | None = None
         self._exposure_us: float = 5000.0
         self._gain_db: float = 0.0
+        self._roi_aligned: bool = False
 
     # ==================================================================
     # SDK lifecycle (static)
@@ -747,12 +748,31 @@ class CameraManager:
             "offset_y": self.get_int_param("OffsetY") or 0,
         }
 
-    def set_roi(self, x: int, y: int, width: int, height: int):
-        """Set ROI. Must call before start_streaming."""
+    def set_roi(self, x: int, y: int, width: int, height: int) -> tuple[int, int, int, int]:
+        """Set ROI. Returns (ox, oy, w, h) aligned to camera granularity."""
         if self._streaming:
             raise CameraError("Cannot change ROI while streaming.")
         if not self._cam:
-            return
+            return x, y, width, height
+        # Align to camera granularity only if needed
+        inc_x = (self.get_int_param_range("OffsetX") or {}).get("inc", 1)
+        inc_y = (self.get_int_param_range("OffsetY") or {}).get("inc", 1)
+        inc_w = (self.get_int_param_range("Width") or {}).get("inc", 1)
+        inc_h = (self.get_int_param_range("Height") or {}).get("inc", 1)
+        aligned = False
+        def _align(v, inc):
+            return (v // inc) * inc
+        if inc_x > 1 and x % inc_x:
+            x = _align(x, inc_x); aligned = True
+        if inc_y > 1 and y % inc_y:
+            y = _align(y, inc_y); aligned = True
+        if inc_w > 1 and width % inc_w:
+            width = max(inc_w, _align(width, inc_w)); aligned = True
+        if inc_h > 1 and height % inc_h:
+            height = max(inc_h, _align(height, inc_h)); aligned = True
+        if aligned:
+            # Inform caller via a flag that values were adjusted
+            self._roi_aligned = True
         # Reset offset to 0 first, then size, then final offset — avoids
         # intermediate state where offset + width exceeds sensor boundary
         self.set_int_param("OffsetX", 0)
@@ -761,6 +781,7 @@ class CameraManager:
         self.set_int_param("Height", height)
         self.set_int_param("OffsetX", x)
         self.set_int_param("OffsetY", y)
+        return x, y, width, height
 
     def get_sensor_size(self) -> tuple[int, int]:
         """Return max sensor (width, height)."""
@@ -773,6 +794,7 @@ class CameraManager:
         sw, sh = self.get_sensor_size()
         if sw and sh:
             self.set_roi(0, 0, sw, sh)
+        return 0, 0, sw, sh
 
     # ==================================================================
     # Trigger

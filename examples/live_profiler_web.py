@@ -670,12 +670,20 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         old_st = state['mgr'].get_status()
         old_ox, old_oy = old_st.offset_x, old_st.offset_y
         state['mgr'].stop_streaming()
-        state['mgr'].set_roi(ox, oy, w, h)
+        ox, oy, w, h = state['mgr'].set_roi(ox, oy, w, h)
         state['mgr'].start_streaming()
         _fit_display()
         _xform_ref(old_ox, old_oy, w, h)
-        state['_roi'] = (ox, oy, w, h)  # stored as offset for dark-frame cropping
-        ui.notify(f'ROI: {w}x{h} center ({cx},{cy})')
+        state['_roi'] = (ox, oy, w, h)
+        state['max_analysis_width'] = min(512, w)
+        anal_w.value = state['max_analysis_width']
+        actual_cx = ox + w // 2
+        actual_cy = oy + h // 2
+        if state['mgr']._roi_aligned:
+            state['mgr']._roi_aligned = False
+            ui.notify(f'ROI aligned to hardware: {w}x{h} center ({actual_cx},{actual_cy})', type='warning')
+        else:
+            ui.notify(f'ROI: {w}x{h} center ({actual_cx},{actual_cy})')
 
     def reset_roi():
         if state['demo'] or state['mgr'] is None:
@@ -693,6 +701,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         _fit_display()
         _xform_ref(old_ox, old_oy, st.width, st.height)
         state['_roi'] = (0, 0, st.width, st.height)
+        state['max_analysis_width'] = 512
+        anal_w.value = 512
         ui.notify('ROI reset to full sensor')
 
     def reconnect():
