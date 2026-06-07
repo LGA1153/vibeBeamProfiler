@@ -266,12 +266,24 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             else:
                 small = frame
 
-            # Match dark frame to analysis size if present
+            # Match dark frame: crop to ROI then resize to analysis size
             dark = state['dark_frame']
-            if dark is not None and dark.shape != small.shape:
-                import cv2
-                dark = cv2.resize(dark, (small.shape[1], small.shape[0]),
-                                  interpolation=cv2.INTER_AREA)
+            if dark is not None:
+                roi = state.get('_roi')
+                if roi is not None:
+                    ox, oy, rw, rh = roi
+                    h_dark, w_dark = dark.shape
+                    if ox + rw <= w_dark and oy + rh <= h_dark:
+                        dark = dark[oy:oy+rh, ox:ox+rw]
+                    else:
+                        # Dark frame smaller than current ROI — invalid
+                        state['dark_frame'] = None
+                        bg_status.set_text('Bg: OFF')
+                        dark = None
+                if dark is not None and dark.shape[:2] != small.shape[:2]:
+                    import cv2
+                    dark = cv2.resize(dark, (small.shape[1], small.shape[0]),
+                                      interpolation=cv2.INTER_AREA)
 
             result = analyze_frame(small, dark_frame=dark,
                                    do_gaussian_fit=state['do_gaussian'],
@@ -337,9 +349,11 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         shared['_splitter'] = splitter  # so on_connect can update it
         # LEFT: 2D beam display
         with splitter.before:
-            beam_image = ui.interactive_image(
-                '', cross=True,
-            ).classes('w-full')
+            with ui.element('div').style('display:flex; justify-content:center; '
+                                          'align-items:center; width:100%; height:100%'):
+                beam_image = ui.interactive_image(
+                    '', cross=True,
+                ).style('max-width: 100%; max-height: 100%')
 
         # RIGHT: camera controls, results, profiles
         with splitter.after:
@@ -529,10 +543,11 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             pf_select = ui.select(options={'Mono8': 'Mono8'}, value='Mono8').classes('w-36')
 
             # ROI
-            roi_x = ui.number('X', value=0, min=0, format='%d').classes('w-16')
-            roi_y = ui.number('Y', value=0, min=0, format='%d').classes('w-16')
-            roi_w = ui.number('W', value=0, min=0, format='%d').classes('w-20')
-            roi_h = ui.number('H', value=0, min=0, format='%d').classes('w-20')
+            roi_x = ui.number('CX (px)', value=0, min=0, format='%d').classes('w-20')
+            roi_y = ui.number('CY (px)', value=0, min=0, format='%d').classes('w-20')
+            roi_w = ui.number('W (px)', value=0, min=0, format='%d').classes('w-20')
+            roi_h = ui.number('H (px)', value=0, min=0, format='%d').classes('w-20')
+            ui.label('(center)').classes('text-caption text-grey')
             ui.button('Set ROI', on_click=lambda: apply_roi())
             ui.button('Full', on_click=lambda: reset_roi())
 
@@ -609,28 +624,75 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
     # Keyboard shortcuts — use buttons in the UI instead
 
     # ====== Settings helper functions ======
+    def _fit_display():
+        """Recompute max_display_width for current ROI aspect ratio."""
+        pw = state.get('_panel_w', 0)
+        ph = state.get('_panel_h', 0)
+        if pw <= 0 or ph <= 0:
+            return
+        st = state['mgr'].get_status()
+        aspect = st.width / max(st.height, 1)
+        w_limit = min(pw, int(ph * aspect))
+        state['max_display_width'] = max(400, min(int(w_limit * 0.92), 3000))
+
+    def _xform_ref(old_ox, old_oy, new_w, new_h):
+        """Transform Ref coordinates from old ROI origin to new ROI origin."""
+        snap = state.get('_snap')
+        if snap is None:
+            return
+        st = state['mgr'].get_status()
+        new_ox, new_oy = st.offset_x, st.offset_y
+        rx = snap['centroid_x'] + old_ox - new_ox
+        ry = snap['centroid_y'] + old_oy - new_oy
+        if 0 <= rx < new_w and 0 <= ry < new_h:
+            snap['centroid_x'] = rx
+            snap['centroid_y'] = ry
+            ref_x_input.value = rx
+            ref_y_input.value = ry
+        else:
+            state['_snap'] = None
+            ref_btn.props(remove='color=secondary')
+            ref_x_input.value = None
+            ref_y_input.value = None
+
     def apply_roi():
         if state['demo'] or state['mgr'] is None:
             return
+        cx, cy, w, h = int(roi_x.value), int(roi_y.value), int(roi_w.value), int(roi_h.value)
+        sw, sh = state['mgr'].get_sensor_size()
+        if w <= 0 or h <= 0:
+            ui.notify('ROI: width and height must be > 0', type='negative')
+            return
+        ox, oy = cx - w // 2, cy - h // 2  # center → top-left offset
+        if ox < 0 or oy < 0 or ox + w > sw or oy + h > sh:
+            ui.notify(f'ROI out of bounds (sensor {sw}x{sh})', type='negative')
+            return
+        old_st = state['mgr'].get_status()
+        old_ox, old_oy = old_st.offset_x, old_st.offset_y
         state['mgr'].stop_streaming()
-        state['mgr'].set_roi(
-            int(roi_x.value), int(roi_y.value),
-            int(roi_w.value), int(roi_h.value),
-        )
+        state['mgr'].set_roi(ox, oy, w, h)
         state['mgr'].start_streaming()
-        ui.notify(f'ROI: {roi_w.value}x{roi_h.value} @ ({roi_x.value},{roi_y.value})')
+        _fit_display()
+        _xform_ref(old_ox, old_oy, w, h)
+        state['_roi'] = (ox, oy, w, h)  # stored as offset for dark-frame cropping
+        ui.notify(f'ROI: {w}x{h} center ({cx},{cy})')
 
     def reset_roi():
         if state['demo'] or state['mgr'] is None:
             return
+        old_st = state['mgr'].get_status()
+        old_ox, old_oy = old_st.offset_x, old_st.offset_y
         state['mgr'].stop_streaming()
         state['mgr'].reset_roi()
         state['mgr'].start_streaming()
         st = state['mgr'].get_status()
-        roi_x.value = 0
-        roi_y.value = 0
+        roi_x.value = st.width // 2
+        roi_y.value = st.height // 2
         roi_w.value = st.width
         roi_h.value = st.height
+        _fit_display()
+        _xform_ref(old_ox, old_oy, st.width, st.height)
+        state['_roi'] = (0, 0, st.width, st.height)
         ui.notify('ROI reset to full sensor')
 
     def reconnect():
@@ -655,12 +717,14 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         _mgr.open(device_index=idx,
                    exposure_us=state['exposure_us'],
                    gain_db=state['gain_db'])
+        _mgr.reset_roi()  # ensure full sensor
         _mgr.start_streaming()
         state['mgr'] = _mgr
         state['dark_frame'] = None
         bg_status.set_text('Bg: OFF')
         state['_latest_result'] = None
         st = _mgr.get_status()
+        state['_roi'] = (st.offset_x, st.offset_y, st.width, st.height)
         print(f'Camera ready: {st.device_model}  S/N:{st.device_serial}  {st.width}x{st.height}  {st.pixel_format}  {st.transport}')
         state['status_text'] = (
             f"{st.device_model} | {st.width}x{st.height} | "
@@ -681,8 +745,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             print(f'  Note: pixel size unknown for {st.device_model}, set manually in Settings')
         # Populate ROI + pixel format
         roi_data = _mgr.get_roi()
-        roi_x.value = roi_data['offset_x']
-        roi_y.value = roi_data['offset_y']
+        roi_x.value = roi_data['offset_x'] + roi_data['width'] // 2
+        roi_y.value = roi_data['offset_y'] + roi_data['height'] // 2
         roi_w.value = roi_data['width']
         roi_h.value = roi_data['height']
         fmts = _mgr.get_supported_pixel_formats()
@@ -1020,6 +1084,7 @@ def main():
             return
         mgr = CameraManager()
         mgr.open(device_index=idx, exposure_us=10000, gain_db=0)
+        mgr.reset_roi()  # ensure full sensor
         mgr.start_streaming()
         shared['mgr'] = mgr
         st = mgr.get_status()
@@ -1046,6 +1111,8 @@ def main():
             rect = json.loads(result)
             pw, ph = int(rect['w']), int(rect['h'])
             if pw > 0 and ph > 0:
+                shared['_panel_w'] = pw
+                shared['_panel_h'] = ph
                 # Limit display width so image fits within the available panel
                 shared['max_display_width'] = max(400, min(pw, int(ph * 1.5), 3000))
 

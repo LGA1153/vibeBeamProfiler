@@ -595,7 +595,7 @@ class CameraManager:
     def set_int_param(self, name: str, value: int) -> bool:
         if not self._cam:
             return False
-        return self._cam.MV_CC_SetIntValueEx(name, c_int64(value)) == 0
+        return self._cam.MV_CC_SetIntValueEx(name, value) == 0
 
     def get_int_param_range(self, name: str) -> dict | None:
         """Return {cur, min, max, inc} for an integer parameter."""
@@ -753,10 +753,14 @@ class CameraManager:
             raise CameraError("Cannot change ROI while streaming.")
         if not self._cam:
             return
-        self.set_int_param("OffsetX", x)
-        self.set_int_param("OffsetY", y)
+        # Reset offset to 0 first, then size, then final offset — avoids
+        # intermediate state where offset + width exceeds sensor boundary
+        self.set_int_param("OffsetX", 0)
+        self.set_int_param("OffsetY", 0)
         self.set_int_param("Width", width)
         self.set_int_param("Height", height)
+        self.set_int_param("OffsetX", x)
+        self.set_int_param("OffsetY", y)
 
     def get_sensor_size(self) -> tuple[int, int]:
         """Return max sensor (width, height)."""

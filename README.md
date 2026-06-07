@@ -73,7 +73,7 @@ python examples\m2_measurement.py images/*.bmp --positions z_positions.txt --wav
 | Method (in Settings) | Toggle between D4σ and 2D Gaussian fit |
 | Unit dropdown (px/µm/mm) | Convert all spatial results to physical units |
 | X/Y Profiles / Histogram | Collapsible panels for slice profiles and intensity histogram |
-| Settings | Camera selection, ROI, pixel format, colormap, display/pixel size, threshold, delta font |
+| Settings | Camera selection, ROI (center CX/CY + W/H in px, validated against sensor), pixel format, colormap, display/pixel size, threshold, delta font |
 
 ## Usage guide
 
