@@ -324,12 +324,128 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         result.frame = frame
         return result
 
-    # ---- UI construction (single-page, no tabs) ----
+    # ---- UI construction ----
+    device_map = {}
+
     with ui.header(elevated=True).classes('bg-primary text-white'):
         with ui.row().classes('w-full items-center justify-between'):
             ui.label('Laser Beam Profiler').classes('text-h5')
-            ui.button('Quit', icon='power_settings_new', color='negative',
-                       on_click=lambda: os._exit(0)).props('flat')
+            with ui.row().classes('gap-2 items-center'):
+                ui.label('Camera:')
+                if not state['demo']:
+                    devs = enumerate_all_devices()
+                    dev_opts = []
+                    device_map.clear()
+                    for d in devs:
+                        label = f"[{d.backend}] #{d.index}: {d.model} (S/N:{d.serial})"
+                        device_map[label] = d
+                        dev_opts.append(label)
+                else:
+                    dev_opts = ['Demo (no camera)']
+                device_select = ui.select(options=dev_opts,
+                                          value=dev_opts[0] if dev_opts else None,
+                                          ).classes('w-96').props('dense dark')
+                ui.button('Reconnect', icon='refresh',
+                           on_click=lambda: state.get('_reconnect', lambda: None)()
+                           ).props('dense')
+                ui.button(icon='settings',
+                           on_click=lambda: state.get('_toggle_settings', lambda: None)()
+                           ).props('dense').tooltip('Settings')
+                ui.button('Quit', icon='power_settings_new', color='negative',
+                           on_click=lambda: os._exit(0)).props('dense')
+
+    # ====== Settings panel (hidden by default, toggled from header) ======
+    settings_panel = ui.card().classes('w-full q-px-md q-py-sm')
+    settings_panel.set_visibility(False)
+    with settings_panel:
+        with ui.tabs() as tabs:
+            cam_tab = ui.tab('Camera')
+            roi_tab = ui.tab('ROI')
+            disp_tab = ui.tab('Display')
+            anal_tab = ui.tab('Analysis')
+        with ui.tab_panels(tabs, value=cam_tab).classes('w-full'):
+            with ui.tab_panel(cam_tab):
+                with ui.row().classes('items-center gap-3'):
+                    ui.label('Pixel fmt:')
+                    pf_select = ui.select(options={'Mono8': 'Mono8'}, value='Mono8').classes('w-36')
+                    # Readout config (sCMOS — populated in reconnect)
+                    readout_label = ui.label('Readout:')
+                    readout_select = ui.select(options={}, value=None).classes('w-56')
+                    readout_label.set_visibility(False)
+                    readout_select.set_visibility(False)
+                    def _on_readout_change():
+                        label = readout_select.value
+                        cfg = state.get('_rc_map', {}).get(label) if label else None
+                        if cfg:
+                            mgr = state.get('mgr')
+                            if mgr:
+                                mgr.stop_streaming()
+                                mgr.set_readout_config(port=cfg['port'], speed_index=cfg['speed_index'],
+                                                       gain_index=cfg['gain_index'])
+                                mgr.start_streaming()
+                                new_pf = mgr.get_pixel_format()
+                                if new_pf:
+                                    pf_select.set_options({new_pf['symbolic']: new_pf['symbolic']})
+                                    pf_select.value = new_pf['symbolic']
+                                ui.notify(f'Readout: {cfg["speed_name"]} {cfg["gain_name"]} {cfg["bit_depth"]}-bit')
+                    readout_select.on('update:model-value', lambda _: _on_readout_change())
+                    gain_input = ui.number('Gain', value=state['gain_db'],
+                                           min=0, max=30, format='%.1f' if state.get('gain_step', 0.1) < 1 else '%d').classes('w-28')
+                    exp_label = ui.label(f'{state.get("exp_min", 10):.0f} – '
+                                         f'{state.get("exp_max", 500000):.0f} us').classes('text-grey text-caption')
+                    ui.button('Save', icon='save', on_click=lambda: _save_config()).props('flat dense')
+                    ui.button('Load', icon='folder_open', on_click=lambda: _load_config()).props('flat dense')
+            with ui.tab_panel(roi_tab):
+                with ui.row().classes('items-center gap-2'):
+                    roi_x = ui.number('CX (px)', value=0, min=0, format='%d').classes('w-20')
+                    roi_y = ui.number('CY (px)', value=0, min=0, format='%d').classes('w-20')
+                    roi_w = ui.number('W (px)', value=0, min=0, format='%d').classes('w-20')
+                    roi_h = ui.number('H (px)', value=0, min=0, format='%d').classes('w-20')
+                    ui.label('(center)').classes('text-caption text-grey')
+                    ui.button('Set ROI', on_click=lambda: apply_roi())
+                    ui.button('Full', on_click=lambda: reset_roi())
+                    ui.label('').bind_text_from(state, 'sensor_label').classes('text-grey text-caption')
+            with ui.tab_panel(disp_tab):
+                with ui.row().classes('items-center gap-3'):
+                    ui.label('Colormap:')
+                    cmap_select = ui.select(options=COLORMAPS, value=state['cmap']).classes('w-28')
+                    cmap_select.on('update:model-value', lambda: state.update({'cmap': cmap_select.value}))
+                    ui.label('Max px:')
+                    disp_w = ui.number(value=state.get('_display_max_w', 900), min=200, max=4000,
+                                       format='%d').classes('w-18')
+                    def _on_disp_change():
+                        v = disp_w.value
+                        if v:
+                            state['_display_max_w'] = v
+                            state['_display_max_h'] = int(v * 0.85)
+                    disp_w.on('blur', _on_disp_change)
+            with ui.tab_panel(anal_tab):
+                with ui.row().classes('items-center gap-3'):
+                    ui.label('Analysis px:')
+                    anal_w = ui.number(value=state.get('max_analysis_width', 512),
+                                       min=128, max=2048, format='%d').classes('w-18')
+                    ui.label('Pixel size (µm):')
+                    pixel_size_input = ui.number(value=state['pixel_size_um'],
+                                                 min=0.1, max=100.0, format='%.2f').classes('w-24')
+                    pixel_size_input.on('blur', lambda: state.update({'pixel_size_um': pixel_size_input.value}))
+                    ui.label('Threshold:')
+                    threshold_input = ui.number(value=state.setdefault('threshold', 0.0),
+                                                min=0, max=255, format='%.1f').classes('w-20')
+                    threshold_input.on('blur', lambda: state.update({'threshold': threshold_input.value}))
+                    ui.label('Delta font:')
+                    delta_font_input = ui.number(value=state.setdefault('delta_font', 84),
+                                                 min=12, max=200, format='%d').classes('w-18')
+                    delta_font_input.on('blur', lambda: state.update({'delta_font': int(delta_font_input.value)}))
+                    ui.label('Method:')
+                    method_btn = ui.button('D4σ' if not state['do_gaussian'] else 'Gauss fit',
+                                            on_click=lambda: toggle_method()).props('flat dense')
+
+    _settings_visible = False
+    def _toggle_settings():
+        nonlocal _settings_visible
+        _settings_visible = not _settings_visible
+        settings_panel.set_visibility(_settings_visible)
+    state['_toggle_settings'] = _toggle_settings
 
     # ====== Main content: left-right splitter ======
     with ui.splitter(value=state.get('_splitter_pct', 65)).classes('w-full') as splitter:
@@ -406,10 +522,6 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                                                       on_click=auto_expose).props('flat dense')
 
                         ui.label(f'{exp_min:.0f} – {exp_max:.0f} us').classes('text-grey text-caption')
-
-                        gain_input = ui.number('Gain (dB)', value=state['gain_db'],
-                                               min=0, max=30, format='%.1f').classes('w-28')
-                        ui.label('0.0 – 30.0 dB').classes('text-grey text-caption')
 
                         method_label = ui.label('D4σ').classes('text-bold text-positive')
 
@@ -506,117 +618,9 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 with ui.expansion('Histogram', icon='bar_chart', value=True).classes('w-full'):
                     hist_plot = ui.pyplot(close=False, figsize=(6, 2.2)).style('max-height: 180px').classes('w-full')
 
-    # ====== Collapsible settings ======
-    with ui.expansion('Settings', icon='settings', value=False).classes('w-full'):
-        with ui.row().classes('items-center gap-2'):
-            # Camera selector — multi-backend
-            if not state['demo']:
-                devs = enumerate_all_devices()
-                device_map = {}  # label → DeviceInfo
-                dev_opts = []
-                for d in devs:
-                    label = f"[{d.backend}] {d.model} (S/N:{d.serial})"
-                    device_map[label] = d
-                    dev_opts.append(label)
-            else:
-                dev_opts = ['Demo (no camera)']
-                device_map = {}
-            device_select = ui.select(options=dev_opts,
-                                      value=dev_opts[0] if dev_opts else None,
-                                      ).classes('w-64')
-            if not state['demo'] and state['camera_index'] < len(dev_opts):
-                device_select.value = dev_opts[state['camera_index']]
-            ui.button('Reconnect', icon='refresh', on_click=lambda: reconnect())
-
-            # Pixel format
-            ui.label('Pixel fmt:')
-            pf_select = ui.select(options={'Mono8': 'Mono8'}, value='Mono8').classes('w-36')
-
-            # ROI
-            roi_x = ui.number('CX (px)', value=0, min=0, format='%d').classes('w-20')
-            roi_y = ui.number('CY (px)', value=0, min=0, format='%d').classes('w-20')
-            roi_w = ui.number('W (px)', value=0, min=0, format='%d').classes('w-20')
-            roi_h = ui.number('H (px)', value=0, min=0, format='%d').classes('w-20')
-            ui.label('(center)').classes('text-caption text-grey')
-            ui.button('Set ROI', on_click=lambda: apply_roi())
-            ui.button('Full', on_click=lambda: reset_roi())
-
-        with ui.row().classes('items-center gap-2'):
-            # Colormap
-            ui.label('Colormap:')
-            cmap_select = ui.select(options=COLORMAPS, value=state['cmap']).classes('w-28')
-            cmap_select.on('update:model-value',
-                           lambda: state.update({'cmap': cmap_select.value}))
-
-            # Display max dimension (set both w/h; tighter constraint wins)
-            ui.label('Max px:')
-            disp_w = ui.number(value=state.get('_display_max_w', 900), min=200, max=4000,
-                               format='%d').classes('w-18')
-            def _on_disp_change():
-                v = disp_w.value
-                if v:
-                    state['_display_max_w'] = v
-                    state['_display_max_h'] = int(v * 0.85)  # assume panel ~15% shorter than wide
-            disp_w.on('blur', _on_disp_change)
-
-            ui.label('Analysis px:')
-            anal_w = ui.number(value=state.get('max_analysis_width', 512),
-                               min=128, max=2048, format='%d').classes('w-18')
-            ui.label('Pixel size (µm):')
-            pixel_size_input = ui.number(value=state['pixel_size_um'],
-                                         min=0.1, max=100.0,
-                                         format='%.2f').classes('w-24')
-            pixel_size_input.on('blur', lambda: state.update(
-                {'pixel_size_um': pixel_size_input.value}))
-
-            ui.label('Threshold:')
-            threshold_input = ui.number(value=state.setdefault('threshold', 0.0),
-                                        min=0, max=255,
-                                        format='%.1f').classes('w-20')
-            threshold_input.on('blur', lambda: state.update(
-                {'threshold': threshold_input.value}))
-
-            ui.label('Delta font:')
-            delta_font_input = ui.number(value=state.setdefault('delta_font', 84),
-                                         min=12, max=200,
-                                         format='%d').classes('w-18')
-            delta_font_input.on('blur', lambda: state.update(
-                {'delta_font': int(delta_font_input.value)}))
-
-            # Method toggle
-            ui.label('Method:')
-            method_btn = ui.button('D4σ' if not state['do_gaussian'] else 'Gauss fit',
-                                    on_click=toggle_method).props('flat dense')
-
     # Status bar
     with ui.row().classes('w-full text-grey text-caption'):
         status_label = ui.label(state['status_text'])
-
-    # ====== Sync exposure/gain to camera ======
-    # Input blur → apply immediately.  Timer catches any stragglers.
-
-    def on_exp_input():
-        v = exp_input.value
-        if v is None:
-            return
-        state['exposure_us'] = v
-        _apply_settings()
-
-    def on_gain_input():
-        v = gain_input.value
-        if v is None:
-            return
-        state['gain_db'] = v
-        _apply_settings()
-
-    def _apply_settings():
-        mgr = state.get('mgr')
-        if mgr:
-            mgr.set_exposure(float(state['exposure_us']))
-            mgr.set_gain(float(state['gain_db']))
-
-    exp_input.on('blur', on_exp_input)
-    gain_input.on('blur', on_gain_input)
 
     # Keyboard shortcuts — use buttons in the UI instead
 
@@ -700,14 +704,12 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             return
 
         # Look up device info from the device map
-        info = device_map.get(label) if 'device_map' in dir() else None
+        info = device_map.get(label)
         if info is None:
-            # Fallback: parse old-format label "[N] model..."
-            idx = int(label.split(']')[0][1:])
-            backend = 'hikvision'
-        else:
-            idx = info.index
-            backend = info.backend
+            ui.notify(f'Device not found: {label}', type='negative')
+            return
+        idx = info.index
+        backend = info.backend
 
         state['camera_index'] = idx
         state['backend'] = backend
@@ -764,42 +766,28 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         fmts = _mgr.get_supported_pixel_formats()
         pf_select.set_options({f['symbolic']: f['symbolic'] for f in fmts})
         pf_select.value = st.pixel_format
-        # PVCAM: pixel format is fixed by readout config, not user-selectable
         if st.backend == 'photometrics':
             pf_select.disable()
         else:
             pf_select.enable()
 
-        # Readout config dropdown (sCMOS: port/speed/gain)
+        # Readout config (PVCAM: populate the settings panel control)
         readout_cfgs = _mgr.get_supported_readout_configs()
         if readout_cfgs:
-            rc_opts = {}
+            rc_labels = []
+            state['_rc_map'] = {}
             for c in readout_cfgs:
                 label = f"{c['speed_name']} | {c['gain_name']} | {c['bit_depth']}-bit"
-                rc_opts[label] = c
+                rc_labels.append(label)
+                state['_rc_map'][label] = c
             cur_rc = _mgr.get_readout_config()
             cur_label = f"{cur_rc.get('speed_name','')} | {cur_rc.get('gain_name','')} | {cur_rc.get('bit_depth','')}-bit"
-            readout_select = ui.select(options=list(rc_opts.keys()),
-                                       value=cur_label if cur_label in rc_opts else list(rc_opts.keys())[0]
-                                       ).classes('w-48')
-            ui.label('Readout:')
-            def _on_readout_change():
-                cfg = rc_opts.get(readout_select.value)
-                if cfg:
-                    _mgr = state.get('mgr')
-                    if _mgr:
-                        _mgr.stop_streaming()
-                        _mgr.set_readout_config(port=cfg['port'],
-                                                speed_index=cfg['speed_index'],
-                                                gain_index=cfg['gain_index'])
-                        _mgr.start_streaming()
-                        # Update pf display (bit depth may have changed)
-                        new_pf = _mgr.get_pixel_format()
-                        if new_pf:
-                            pf_select.set_options({new_pf['symbolic']: new_pf['symbolic']})
-                            pf_select.value = new_pf['symbolic']
-                        ui.notify(f'Readout: {readout_select.value}')
-            readout_select.on('update:model-value', lambda _: _on_readout_change())
+            readout_select.set_options(rc_labels, value=cur_label if cur_label in rc_labels else rc_labels[0])
+            readout_label.set_visibility(True)
+            readout_select.set_visibility(True)
+        else:
+            readout_label.set_visibility(False)
+            readout_select.set_visibility(False)
 
         # Adapt gain UI to backend
         try:
@@ -812,7 +800,45 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         state['gain_max'] = gain_info['max']
         state['gain_label'] = f"{gain_info['label']} ({gain_info['unit']})" if gain_info['unit'] else gain_info['label']
         state['gain_value'] = gain_info['value']
-        ui.notify(f'Connected: [{st.backend}] {st.device_model}')
+        ui.notify(f'Connected: [{st.backend}] {st.device_model} (S/N:{st.device_serial})')
+    state['_reconnect'] = reconnect
+
+    # ====== Sync exposure/gain to camera ======
+
+    def on_exp_input():
+        v = exp_input.value
+        if v is None:
+            return
+        state['exposure_us'] = v
+        _apply_settings()
+
+    def on_gain_input():
+        v = gain_input.value
+        if v is None:
+            return
+        state['gain_db'] = v
+        _apply_settings()
+
+    def _apply_settings():
+        mgr = state.get('mgr')
+        if mgr:
+            mgr.set_exposure(float(state['exposure_us']))
+            mgr.set_gain(float(state['gain_db']))
+
+    def _save_config():
+        mgr = state.get('mgr')
+        if mgr:
+            mgr.save_config('camera_config.cfg')
+            ui.notify('Config saved to camera_config.cfg', type='positive')
+
+    def _load_config():
+        mgr = state.get('mgr')
+        if mgr:
+            mgr.load_config('camera_config.cfg')
+            ui.notify('Config loaded from camera_config.cfg', type='positive')
+
+    exp_input.on('blur', on_exp_input)
+    gain_input.on('blur', on_gain_input)
 
     # ==================================================================
     # Main update loop
