@@ -150,7 +150,7 @@ def capture_from_camera(args) -> np.ndarray | None:
         print()
 
         mgr = CameraManager()
-        mgr.open(args.index, exposure_us=args.exposure, gain_db=args.gain)
+        mgr.open(args.index, exposure_us=args.exposure, gain=args.gain)
         s = mgr.get_status()
         print(s.summary())
         print()

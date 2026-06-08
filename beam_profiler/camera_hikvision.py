@@ -253,13 +253,14 @@ class HikvisionCamera(BaseCamera):
     # ==================================================================
 
     def open(self, device_index: int = 0,
-             exposure_us: float = 5000.0, gain: float = 0.0):
-        """Connect to a camera by enumeration index."""
+             exposure_us: float | None = None, gain: float | None = None):
+        """Connect to a camera by enumeration index.
+
+        If *exposure_us* / *gain* are None (default), the camera's current
+        hardware values are read and kept.  Pass explicit values to override.
+        """
         if self._opened:
             return
-
-        self._exposure_us = exposure_us
-        self._gain_db = gain
 
         device_list = MV_CC_DEVICE_INFO_LIST()
         tlayer = (
@@ -305,6 +306,19 @@ class HikvisionCamera(BaseCamera):
                 self._cam.MV_CC_SetIntValue("GevSCPSPacketSize", pkt)
 
         self._cam.MV_CC_SetEnumValue("TriggerMode", MV_TRIGGER_MODE_OFF)
+
+        # Read current hardware values for parameters not explicitly provided
+        if exposure_us is None:
+            cur = self.get_float_param("ExposureTime")
+            self._exposure_us = cur if cur else 5000.0
+        else:
+            self._exposure_us = exposure_us
+        if gain is None:
+            cur = self.get_float_param("Gain")
+            self._gain_db = cur if cur else 0.0
+        else:
+            self._gain_db = gain
+
         self._set_exposure_gain()
         self._opened = True
 

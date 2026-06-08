@@ -215,8 +215,12 @@ class BaseCamera:
     # ---- open / close -----------------------------------------------
 
     def open(self, device_index: int = 0,
-             exposure_us: float = 5000.0, gain: float = 0.0):
-        """Connect to a camera by enumeration index."""
+             exposure_us: float | None = None, gain: float | None = None):
+        """Connect to a camera by enumeration index.
+
+        If *exposure_us* / *gain* are None, the camera keeps its current
+        hardware values. Pass explicit values to override.
+        """
         raise NotImplementedError
 
     def close(self):

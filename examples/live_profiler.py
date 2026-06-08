@@ -79,7 +79,7 @@ def main():
 
         # Connect + status
         mgr = CameraManager()
-        mgr.open(device_index=idx, exposure_us=5000, gain_db=0)
+        mgr.open(device_index=idx, exposure_us=5000, gain=0)
 
         status = mgr.get_status()
         print("\n" + status.summary() + "\n")

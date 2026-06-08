@@ -209,13 +209,14 @@ class PhotometricsCamera(BaseCamera):
     # ==================================================================
 
     def open(self, device_index: int = 0,
-             exposure_us: float = 5000.0, gain: float = 1.0):
-        """Connect to a camera by enumeration index."""
+             exposure_us: float | None = None, gain: float | None = None):
+        """Connect to a camera by enumeration index.
+
+        If *exposure_us* / *gain* are None (default), the camera's current
+        hardware values are read and kept.  Pass explicit values to override.
+        """
         if self._opened:
             return
-
-        self._exposure_us = exposure_us
-        self._gain_index = int(gain) if gain >= 1 else 1
 
         names = _PyVCAMCamera.get_available_camera_names()
         if device_index >= len(names):
@@ -236,7 +237,32 @@ class PhotometricsCamera(BaseCamera):
             ) from e
 
         self._opened = True
-        self._apply_exposure()
+
+        # Read current hardware values for parameters not explicitly provided
+        if exposure_us is None:
+            try:
+                self._exposure_us = self._cam.exp_time * 1000.0  # type: ignore  # ms → µs
+            except Exception:
+                self._exposure_us = 5000.0
+        else:
+            self._exposure_us = exposure_us
+
+        if gain is None:
+            try:
+                self._gain_index = self._cam.gain  # type: ignore
+            except Exception:
+                self._gain_index = 1
+        else:
+            self._gain_index = int(gain) if gain >= 1 else 1
+
+        # Only apply if user passed explicit values (otherwise keep hardware state)
+        if exposure_us is not None:
+            self._apply_exposure()
+        if gain is not None:
+            try:
+                self._cam.gain = self._gain_index  # type: ignore
+            except Exception:
+                pass
 
     def close(self):
         """Disconnect from the camera."""

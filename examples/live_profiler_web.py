@@ -345,6 +345,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 device_select = ui.select(options=dev_opts,
                                           value=dev_opts[0] if dev_opts else None,
                                           ).classes('w-96').props('dense dark')
+                if not state['demo'] and state['camera_index'] < len(dev_opts):
+                    device_select.value = dev_opts[state['camera_index']]
                 ui.button('Reconnect', icon='refresh',
                            on_click=lambda: state.get('_reconnect', lambda: None)()
                            ).props('dense')
@@ -436,9 +438,17 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                     delta_font_input = ui.number(value=state.setdefault('delta_font', 84),
                                                  min=12, max=200, format='%d').classes('w-18')
                     delta_font_input.on('blur', lambda: state.update({'delta_font': int(delta_font_input.value)}))
-                    ui.label('Method:')
-                    method_btn = ui.button('D4σ' if not state['do_gaussian'] else 'Gauss fit',
-                                            on_click=lambda: toggle_method()).props('flat dense')
+                    ui.label('Compute:')
+                    with ui.row().classes('gap-1'):
+                        d4_check = ui.checkbox('D4σ', value=state.get('compute_d4sigma', True))
+                        fwhm_check = ui.checkbox('FWHM', value=state.get('compute_fwhm', True))
+                        gauss_check = ui.checkbox('Gauss', value=state.get('do_gaussian', False))
+                        gauss_check.on('update:model-value',
+                                       lambda: state.update({'do_gaussian': gauss_check.value}) or _update_metric())
+                    d4_check.on('update:model-value',
+                                lambda: state.update({'compute_d4sigma': d4_check.value}) or _update_metric())
+                    fwhm_check.on('update:model-value',
+                                 lambda: state.update({'compute_fwhm': fwhm_check.value}) or _update_metric())
 
     _settings_visible = False
     def _toggle_settings():
@@ -458,165 +468,192 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                     '', cross=True,
                 ).style('max-width: 100%; max-height: 100%')
 
-        # RIGHT: camera controls, results, profiles
+        # --- callback functions (must be defined before UI that references them) ---
+        def snap_overlay():
+            r = state.get('_latest_result')
+            ref_x = ref_x_input.value
+            ref_y = ref_y_input.value
+            if ref_x is not None and ref_y is not None:
+                state['_snap'] = {'centroid_x': ref_x, 'centroid_y': ref_y,
+                    'gauss_wx': 0, 'gauss_wy': 0, 'gauss_theta': 0, 'gauss_r2': 0,
+                    'd4sigma_wx': 0, 'd4sigma_wy': 0, 'd4sigma_theta': 0,
+                    'fwhm_x': 0, 'fwhm_y': 0, 'peak_fluence': 0,
+                    '_manual': True}
+            elif r is not None:
+                state['_snap'] = {'centroid_x': r.centroid_x, 'centroid_y': r.centroid_y,
+                    'gauss_wx': r.gauss_wx, 'gauss_wy': r.gauss_wy,
+                    'gauss_theta': r.gauss_theta, 'gauss_r2': r.gauss_r2,
+                    'd4sigma_wx': r.d4sigma_wx, 'd4sigma_wy': r.d4sigma_wy,
+                    'd4sigma_theta': r.d4sigma_theta,
+                    'fwhm_x': r.fwhm_x, 'fwhm_y': r.fwhm_y,
+                    'peak_fluence': r.peak_fluence}
+            else:
+                return
+            ref_btn.props('color=secondary')
+
+        def clear_snap():
+            state['_snap'] = None
+            ref_btn.props(remove='color=secondary')
+            ref_x_input.value = None
+            ref_y_input.value = None
+
+        def auto_expose():
+            mgr = state.get('mgr')
+            if mgr is None: return
+            auto_exp_btn.props('loading'); auto_exp_btn.disable()
+            def _run():
+                try:
+                    r = mgr.auto_exposure(target_pct=0.9)
+                    if r > 0:
+                        state['exposure_us'] = r; exp_input.value = r
+                        state['_ae_done'] = f'Auto exposure: {r:.0f} us'
+                    else:
+                        state['_ae_done'] = 'Auto exposure: no signal detected'
+                except Exception as e:
+                    state['_ae_done'] = f'Auto exposure failed: {e}'
+                finally:
+                    auto_exp_btn.props(remove='loading'); auto_exp_btn.enable()
+            _thr.Thread(target=_run, daemon=True).start()
+
+        def capture_bg():
+            mgr = state.get('mgr')
+            if mgr is None or state['demo']: return
+            bg_cap_btn.props('loading')
+            def _run():
+                try:
+                    time.sleep(0.5)
+                    df = mgr.capture_dark_frame(n_frames=10)
+                    if df is not None:
+                        state['dark_frame'] = df
+                        bg_status.set_text(f'Bg: ON ({df.mean():.0f})')
+                    else:
+                        ui.notify('Background capture failed', type='negative')
+                finally:
+                    bg_cap_btn.props(remove='loading')
+            _thr.Thread(target=_run, daemon=True).start()
+
+        def clear_bg():
+            state['dark_frame'] = None; bg_status.set_text('Bg: OFF')
+
+        def toggle_method():
+            state['do_gaussian'] = not state['do_gaussian']
+            _update_metric()
+
+        # RIGHT: results, alignment, camera, tools, fps
         with splitter.after:
             with ui.column().classes('gap-1 q-pa-sm'):
-                # --- top row: results (left) + camera controls (right) ---
-                with ui.row().classes('items-start w-full'):
-                    with ui.column().classes('gap-1 col').style('white-space: nowrap'):
-                        with ui.row().classes('items-center gap-2'):
-                            ui.label('Results').classes('text-h6 text-bold')
-                            unit_select = ui.select(
-                                options=['px', 'µm', 'mm'],
-                                value='µm' if state['display_unit'] == 'um' else state['display_unit'],
-                            ).classes('w-20').props('dense')
-                            unit_select.on('update:model-value',
-                                           lambda: state.update({'display_unit':
-                                               'um' if unit_select.value == 'µm' else unit_select.value}))
-                        results_labels = {}
-                        for key, label in [('centroid', 'Centroid'),
-                                           ('d4sigma_wx', 'D4σ major'),
-                                           ('d4sigma_wy', 'D4σ minor'),
-                                           ('gauss_wx', '1/e² major'),
-                                           ('gauss_wy', '1/e² minor'),
-                                           ('fwhm_x', 'FWHM X'),
-                                           ('fwhm_y', 'FWHM Y'),
-                                           ('ellipticity', 'Ellipticity'),
-                                           ('peak', 'Peak'),
-                                           ('power', 'Power'),
-                                           ('r2', 'R²')]:
-                            results_labels[key] = ui.label(f'{label}: --').classes('text-body1')
+                # ====================== Results (2-column) ===============
+                state.setdefault('display_metric', 'D4σ')
+                state.setdefault('compute_fwhm', True)
+                with ui.row().classes('items-center gap-2'):
+                    ui.label('Results').classes('text-subtitle2 text-bold')
+                    metric_select = ui.select(
+                        options=['D4σ', 'FWHM'],
+                        value=state['display_metric'],
+                    ).classes('w-20').props('dense')
+                    metric_select.on('update:model-value', lambda: _update_metric())
+                    unit_select = ui.select(
+                        options=['px', 'µm', 'mm'],
+                        value='µm' if state['display_unit'] == 'um' else state['display_unit'],
+                    ).classes('w-20').props('dense')
+                    unit_select.on('update:model-value',
+                                   lambda: state.update({'display_unit':
+                                       'um' if unit_select.value == 'µm' else unit_select.value}))
+                results_labels = {}
+                with ui.row().classes('gap-4'):
+                    with ui.column().classes('gap-0'):
+                        for _key in ['centroid', 'major', 'minor']:
+                            results_labels[_key] = ui.label('--').classes('text-body1')
+                    with ui.column().classes('gap-0'):
+                        for _key in ['theta', 'ellipt', 'peak']:
+                            results_labels[_key] = ui.label('--').classes('text-body1')
+                    with ui.column().classes('gap-0'):
+                        for _key in ['power', 'r2']:
+                            results_labels[_key] = ui.label('--').classes('text-body1')
 
-                    ui.space()
-                    with ui.column().classes('gap-1 items-end'):
+                def _update_metric():
+                    metric = metric_select.value
+                    state['display_metric'] = metric
+                    opts = []
+                    if state.get('compute_d4sigma', True): opts.append('D4σ')
+                    if state.get('compute_fwhm', True): opts.append('FWHM')
+                    if state.get('do_gaussian', False): opts.append('1/e²')
+                    metric_select.options = opts
+                    metric_select.value = metric if metric in opts else opts[0]
+                    metric_select.update()
+
+                ui.separator()
+
+                # ====================== Alignment ========================
+                with ui.row().classes('items-center gap-1'):
+                    ui.label('Alignment').classes('text-subtitle2 text-bold')
+                align_labels = {}
+                with ui.row().classes('gap-2 items-start'):
+                    with ui.column().classes('gap-0').style('min-width: 170px'):
+                        align_labels['ref_centroid'] = ui.label('').classes('text-caption')
+                        align_labels['ref_width'] = ui.label('').classes('text-caption')
+                        align_labels['ref_peak'] = ui.label('').classes('text-caption')
+                    with ui.column().classes('gap-0').style('min-width: 120px'):
+                        align_labels['dx'] = ui.label('').classes('text-body1')
+                        align_labels['dy'] = ui.label('').classes('text-body1')
+                    with ui.column().classes('gap-0').style('min-width: 140px'):
+                        align_labels['dsz_maj'] = ui.label('').classes('text-body1')
+                        align_labels['dsz_min'] = ui.label('').classes('text-body1')
+                    with ui.column().classes('gap-0').style('min-width: 80px'):
+                        align_labels['dtheta'] = ui.label('').classes('text-body1')
+                with ui.row().classes('gap-1 items-center'):
+                    ref_btn = ui.button('Set Ref', icon='push_pin',
+                                          on_click=snap_overlay).props('flat dense')
+                    ui.button('Clear', icon='clear',
+                              on_click=clear_snap).props('flat dense')
+                    ui.label('Target:').classes('text-caption text-grey')
+                    ref_x_input = ui.number('X', value=None, min=0,
+                                            format='%.0f').classes('w-16')
+                    ref_y_input = ui.number('Y', value=None, min=0,
+                                            format='%.0f').classes('w-16')
+
+                ui.separator()
+
+                # ====================== Camera + Background (side by side) ===
+                with ui.row().classes('items-start'):
+                    with ui.column().classes('gap-1'):
+                        ui.label('Camera').classes('text-subtitle2 text-bold')
                         exp_min = state.get('exp_min', 10)
                         exp_max = state.get('exp_max', 500000)
-
-                        def auto_expose():
-                            mgr = state.get('mgr')
-                            if mgr is None:
-                                return
-                            auto_exp_btn.props('loading')
-                            auto_exp_btn.disable()
-                            def _run():
-                                try:
-                                    result = mgr.auto_exposure(target_pct=0.9)
-                                    if result > 0:
-                                        state['exposure_us'] = result
-                                        exp_input.value = result
-                                        state['_ae_done'] = f'Auto exposure: {result:.0f} us'
-                                    else:
-                                        state['_ae_done'] = 'Auto exposure: no signal detected'
-                                except Exception as e:
-                                    state['_ae_done'] = f'Auto exposure failed: {e}'
-                                finally:
-                                    auto_exp_btn.props(remove='loading')
-                                    auto_exp_btn.enable()
-                            _thr.Thread(target=_run, daemon=True).start()
-
                         with ui.row().classes('gap-1 items-center'):
                             exp_input = ui.number('Exp (us)', value=state['exposure_us'],
                                                   min=exp_min, max=exp_max,
-                                                  format='%.0f').classes('w-28')
+                                                  format='%.0f').classes('w-24')
+                            exp_range_label = ui.label(
+                                f'{exp_min:.0f}–{exp_max:.0f}').classes('text-grey text-caption')
                             auto_exp_btn = ui.button('Auto Exp', icon='tune',
                                                       on_click=auto_expose).props('flat dense')
-
-                        ui.label(f'{exp_min:.0f} – {exp_max:.0f} us').classes('text-grey text-caption')
-
-                        method_label = ui.label('D4σ').classes('text-bold text-positive')
-
-                        # FPS row — three compact values
-                        with ui.row().classes('gap-2'):
-                            fps_label = ui.label('Cam FPS: --').classes('text-bold')
-                            ui_fps_label = ui.label('UI FPS: --').classes('text-bold text-grey')
-                            plot_fps_label = ui.label('Plot FPS: --').classes('text-grey')
-
-                        # Snapshot / background buttons
-                        def snap_overlay():
-                            r = state.get('_latest_result')
-                            ref_x = ref_x_input.value
-                            ref_y = ref_y_input.value
-                            if ref_x is not None and ref_y is not None:
-                                # Manual reference — centroid only, no beam shape
-                                state['_snap'] = {
-                                    'centroid_x': ref_x, 'centroid_y': ref_y,
-                                    'gauss_wx': 0, 'gauss_wy': 0,
-                                    'gauss_theta': 0, 'gauss_r2': 0,
-                                    'd4sigma_wx': 0, 'd4sigma_wy': 0,
-                                    'd4sigma_theta': 0,
-                                    'fwhm_x': 0, 'fwhm_y': 0,
-                                }
-                            elif r is not None:
-                                state['_snap'] = {
-                                    'centroid_x': r.centroid_x,
-                                    'centroid_y': r.centroid_y,
-                                    'gauss_wx': r.gauss_wx, 'gauss_wy': r.gauss_wy,
-                                    'gauss_theta': r.gauss_theta, 'gauss_r2': r.gauss_r2,
-                                    'd4sigma_wx': r.d4sigma_wx, 'd4sigma_wy': r.d4sigma_wy,
-                                    'd4sigma_theta': r.d4sigma_theta,
-                                    'fwhm_x': r.fwhm_x, 'fwhm_y': r.fwhm_y,
-                                }
-                            else:
-                                return
-                            ref_btn.props('color=secondary')
-                        def clear_snap():
-                            state['_snap'] = None
-                            ref_btn.props(remove='color=secondary')
-
-                        def capture_bg():
-                            mgr = state.get('mgr')
-                            if mgr is None or state['demo']:
-                                return
-                            bg_cap_btn.props('loading')
-                            def _run():
-                                try:
-                                    time.sleep(0.5)
-                                    df = mgr.capture_dark_frame(n_frames=10)
-                                    if df is not None:
-                                        state['dark_frame'] = df
-                                        bg_status.set_text(f'Bg: ON ({df.mean():.0f})')
-                                    else:
-                                        ui.notify('Background capture failed', type='negative')
-                                finally:
-                                    bg_cap_btn.props(remove='loading')
-                            _thr.Thread(target=_run, daemon=True).start()
-                        def clear_bg():
-                            state['dark_frame'] = None
-                            bg_status.set_text('Bg: OFF')
-                        def toggle_method():
-                            state['do_gaussian'] = not state['do_gaussian']
-                            method = 'Gauss fit' if state['do_gaussian'] else 'D4σ'
-                            method_label.set_text(method)
-                            mcolor = 'text-warning' if state['do_gaussian'] else 'text-positive'
-                            method_label.classes(replace='text-warning text-positive')
-                            method_label.classes(add=mcolor)
-                            method_btn.set_text(method)
-
-                        with ui.row().classes('gap-1 items-center'):
-                            ref_btn = ui.button('Ref', icon='push_pin',
-                                                  on_click=snap_overlay).props('flat dense')
-                            ui.button('Clr', icon='clear',
-                                      on_click=clear_snap).props('flat dense')
-                            ref_x_input = ui.number('X (px)', value=None,
-                                                    min=0, format='%.0f').classes('w-24')
-                            ref_y_input = ui.number('Y (px)', value=None,
-                                                    min=0, format='%.0f').classes('w-24')
+                    ui.separator().props('vertical')
+                    with ui.column().classes('gap-1'):
+                        ui.label('Background').classes('text-subtitle2 text-bold')
                         with ui.row().classes('gap-1 items-center'):
                             bg_status = ui.label('Bg: OFF').classes('text-caption text-grey')
                             bg_cap_btn = ui.button('Bg', icon='dark_mode',
                                                     on_click=capture_bg).props('flat dense')
-                            ui.button('BgOff', icon='light_mode',
+                            ui.button('Clr', icon='light_mode',
                                       on_click=clear_bg).props('flat dense')
+
+                # ====================== FPS =============================
+                ui.separator()
+                with ui.row().classes('gap-2'):
+                    fps_label = ui.label('Cam: --').classes('text-bold')
+                    ui_fps_label = ui.label('UI: --').classes('text-grey')
+                    plot_fps_label = ui.label('Plot: --').classes('text-grey')
 
                 ui.separator()
 
                 # X/Y slice profiles (collapsible)
-                with ui.expansion('X / Y Profiles', icon='analytics', value=True).classes('w-full'):
-                    xy_profile_plot = ui.pyplot(close=False, figsize=(6, 2.2)).style('max-height: 180px').classes('w-full')
+                with ui.expansion('X / Y Profiles', icon='analytics', value=True).classes('w-full q-pa-none'):
+                    xy_profile_plot = ui.pyplot(close=False, figsize=(6, 1.8)).classes('w-full')
 
                 # Histogram (collapsible)
-                with ui.expansion('Histogram', icon='bar_chart', value=True).classes('w-full'):
-                    hist_plot = ui.pyplot(close=False, figsize=(6, 2.2)).style('max-height: 180px').classes('w-full')
+                with ui.expansion('Histogram', icon='bar_chart', value=True).classes('w-full q-pa-none'):
+                    hist_plot = ui.pyplot(close=False, figsize=(6, 1.8)).classes('w-full')
 
     # Status bar
     with ui.row().classes('w-full text-grey text-caption'):
@@ -721,13 +758,10 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             _mgr.stop_streaming()
             _mgr.close()
 
-        # Create new camera via factory
+        # Create new camera via factory (don't force old exposure/gain)
         cls = get_camera_class(backend)
-        gain_val = state.get('gain_value', state.get('gain_db', 0))
         _mgr = cls()
-        _mgr.open(device_index=idx,
-                   exposure_us=state['exposure_us'],
-                   gain=gain_val)
+        _mgr.open(device_index=idx)
         _mgr.reset_roi()
         _mgr.start_streaming()
         state['mgr'] = _mgr
@@ -737,6 +771,14 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
 
         st = _mgr.get_status()
         state['_roi'] = (st.offset_x, st.offset_y, st.width, st.height)
+        state['sensor_label'] = f'Sensor: {st.sensor_width}×{st.sensor_height}'
+        state['exposure_us'] = st.exposure_us or 10000
+        exp_input.value = state['exposure_us']
+        exp_min, exp_max = _mgr.get_exposure_limits()
+        state['exp_min'] = exp_min; state['exp_max'] = exp_max
+        exp_range_label.set_text(f'{exp_min:.0f}–{exp_max:.0f}')
+        state['gain_db'] = float(st.gain_db if st.gain_db else _mgr.get_gain() or 0)
+        gain_input.value = state['gain_db']
         print(f'Camera ready: {st.device_model}  S/N:{st.device_serial}  {st.width}x{st.height}  {st.pixel_format}  {st.transport}')
         state['status_text'] = (
             f"[{st.backend}] {st.device_model} | {st.width}x{st.height} | "
@@ -867,9 +909,9 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         if result is None:
             return
 
-        fps_label.set_text(f'Cam FPS: {state["fps"]:.1f}')
-        ui_fps_label.set_text(f'UI FPS: {state.get("_ui_fps", 0):.1f}')
-        plot_fps_label.set_text(f'Plot FPS: {state.get("_plot_fps", 0):.1f}')
+        fps_label.set_text(f'Cam: {state["fps"]:.1f} fps')
+        ui_fps_label.set_text(f'UI: {state.get("_ui_fps", 0):.1f}')
+        plot_fps_label.set_text(f'Plot: {state.get("_plot_fps", 0):.1f}')
         # Auto-exposure notification (set by background thread)
         ae_msg = state.pop('_ae_done', None)
         if ae_msg:
@@ -887,7 +929,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         if max_w is None or max_h is None:
             return  # measurement not done yet — show nothing
         h, w = frame.shape
-        scale = min(max_w / w, max_h / h, 1.0)  # 1.0 = don't upscale
+        scale = min(max_w / w, max_h / h)
         target_w = max(int(w * scale), 1)
         target_h = max(int(h * scale), 1)
         if (target_w, target_h) != (w, h):
@@ -976,35 +1018,99 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             svg = make_svg_overlay(scaled, ds_w, ds_h)
         beam_image.set_content(svg)
 
-        # Update results
+        # Update results — metric-driven 2-column format
         r = result
         unit = state.get('display_unit', 'px')
         factor = state.get('pixel_size_um', 2.4)
         unit_label = 'µm' if unit == 'um' else unit
         def _conv(val_px):
-            if unit == 'px':
-                return val_px
-            um = val_px * factor
-            return um if unit == 'um' else um / 1000.0
+            if unit == 'px': return val_px
+            return (val_px * factor) if unit == 'um' else (val_px * factor / 1000.0)
 
-        method_tag = '' if state['do_gaussian'] else ' [D4σ]'
+        metric = state.get('display_metric', 'D4σ')
+        show_gauss = state.get('do_gaussian', False)
+
+        # Centroid
         results_labels['centroid'].set_text(
-            f'Centroid: ({_conv(r.centroid_x):.2f}, {_conv(r.centroid_y):.2f}) {unit_label}')
-        results_labels['d4sigma_wx'].set_text(
-            f'D4σ major: {_conv(r.d4sigma_wx):.2f} {unit_label}{method_tag}')
-        results_labels['d4sigma_wy'].set_text(
-            f'D4σ minor: {_conv(r.d4sigma_wy):.2f} {unit_label}')
-        results_labels['gauss_wx'].set_text(
-            f'1/e² major: {_conv(r.gauss_wx):.2f} {unit_label}' if r.gauss_r2 > 0 else '1/e² major: --')
-        results_labels['gauss_wy'].set_text(
-            f'1/e² minor: {_conv(r.gauss_wy):.2f} {unit_label}' if r.gauss_r2 > 0 else '1/e² minor: --')
-        results_labels['fwhm_x'].set_text(f'FWHM X: {_conv(r.fwhm_x):.2f} {unit_label}')
-        results_labels['fwhm_y'].set_text(f'FWHM Y: {_conv(r.fwhm_y):.2f} {unit_label}')
-        results_labels['ellipticity'].set_text(f'Ellipticity: {r.ellipticity:.4f}')
-        results_labels['peak'].set_text(f'Peak: {r.peak_fluence:.0f}')
-        results_labels['power'].set_text(f'Power: {r.total_power:.0f}')
-        results_labels['r2'].set_text(
-            f'R²: {r.gauss_r2:.4f}' if r.gauss_r2 > 0 else 'R²: N/A')
+            f'Centroid ({_conv(r.centroid_x):.1f}, {_conv(r.centroid_y):.1f}) {unit_label}')
+
+        # Major/Minor/Theta — format depends on metric
+        if metric == 'FWHM':
+            results_labels['major'].set_text(f'FWHM X {_conv(r.fwhm_x):.2f} {unit_label}')
+            results_labels['minor'].set_text(f'FWHM Y {_conv(r.fwhm_y):.2f} {unit_label}')
+            results_labels['theta'].set_text('')
+        elif metric == '1/e²' and show_gauss and r.gauss_r2 > 0:
+            results_labels['major'].set_text(f'Major {_conv(r.gauss_wx):.2f} {unit_label}')
+            results_labels['minor'].set_text(f'Minor {_conv(r.gauss_wy):.2f} {unit_label}')
+            results_labels['theta'].set_text(f'θ {r.gauss_theta:.1f}°')
+        else:  # D4σ
+            results_labels['major'].set_text(f'Major {_conv(r.d4sigma_wx):.2f} {unit_label}')
+            results_labels['minor'].set_text(f'Minor {_conv(r.d4sigma_wy):.2f} {unit_label}')
+            theta_val = r.gauss_theta if (show_gauss and r.gauss_r2 > 0) else r.d4sigma_theta
+            results_labels['theta'].set_text(f'θ {theta_val:.1f}°')
+
+        # Ellipticity + Peak + Power
+        results_labels['ellipt'].set_text(f'Ellipt {r.ellipticity:.4f}')
+        results_labels['peak'].set_text(f'Peak {r.peak_fluence:.0f}')
+        results_labels['power'].set_text(f'Power {r.total_power:.0f}')
+
+        # R² (only Gaussian fit)
+        if show_gauss:
+            results_labels['r2'].set_text(f'R² {r.gauss_r2:.4f}' if r.gauss_r2 > 0 else 'R² N/A')
+        else:
+            results_labels['r2'].set_text('')
+
+        # Update alignment info
+        snap = state.get('_snap')
+        if snap is not None:
+            a = align_labels
+            if metric == 'FWHM':
+                a['ref_centroid'].set_text(
+                    f'Ref  ({_conv(snap["centroid_x"]):.1f}, {_conv(snap["centroid_y"]):.1f})')
+                a['ref_width'].set_text(
+                    f'FWHM {_conv(snap["fwhm_x"]):.1f}×{_conv(snap["fwhm_y"]):.1f}')
+            elif metric == '1/e²' and show_gauss:
+                a['ref_centroid'].set_text(
+                    f'Ref  ({_conv(snap["centroid_x"]):.1f}, {_conv(snap["centroid_y"]):.1f})')
+                a['ref_width'].set_text(
+                    f'1/e² {_conv(snap["gauss_wx"]):.1f}×{_conv(snap["gauss_wy"]):.1f}  '
+                    f'θ {snap["gauss_theta"]:.1f}°')
+            else:
+                a['ref_centroid'].set_text(
+                    f'Ref  ({_conv(snap["centroid_x"]):.1f}, {_conv(snap["centroid_y"]):.1f})')
+                a['ref_width'].set_text(
+                    f'D4σ {_conv(snap["d4sigma_wx"]):.1f}×{_conv(snap["d4sigma_wy"]):.1f}  '
+                    f'θ {snap["d4sigma_theta"]:.1f}°')
+            a['ref_peak'].set_text(f'Peak {snap["peak_fluence"]:.0f}')
+            # Delta
+            import math as _math
+            dx = r.centroid_x - snap['centroid_x']
+            dy = r.centroid_y - snap['centroid_y']
+            a['dx'].set_text(f'Δx {_conv(dx):+.1f} {unit_label}')
+            a['dy'].set_text(f'Δy {_conv(dy):+.1f} {unit_label}')
+            if snap.get('_manual'):
+                a['dsz_maj'].set_text(''); a['dsz_min'].set_text('')
+                a['dtheta'].set_text('')
+            elif metric == 'FWHM':
+                dsz_x = r.fwhm_x - snap['fwhm_x']
+                dsz_y = r.fwhm_y - snap['fwhm_y']
+                a['dsz_maj'].set_text(f'ΔFWHM X {_conv(dsz_x):+.1f} {unit_label}')
+                a['dsz_min'].set_text(f'ΔFWHM Y {_conv(dsz_y):+.1f} {unit_label}')
+                a['dtheta'].set_text('')
+            else:
+                dsz_maj = (r.d4sigma_wx if metric == 'D4σ' else r.gauss_wx) - (
+                    snap['d4sigma_wx'] if metric == 'D4σ' else snap['gauss_wx'])
+                dsz_min = (r.d4sigma_wy if metric == 'D4σ' else r.gauss_wy) - (
+                    snap['d4sigma_wy'] if metric == 'D4σ' else snap['gauss_wy'])
+                t_cur = (r.d4sigma_theta if metric == 'D4σ' else r.gauss_theta)
+                t_ref = (snap['d4sigma_theta'] if metric == 'D4σ' else snap['gauss_theta'])
+                dt = min(abs(t_cur - t_ref), _math.pi - abs(t_cur - t_ref))
+                a['dsz_maj'].set_text(f'ΔMaj {_conv(dsz_maj):+.1f} {unit_label}')
+                a['dsz_min'].set_text(f'ΔMin {_conv(dsz_min):+.1f} {unit_label}')
+                a['dtheta'].set_text(f'Δθ {_math.degrees(dt):.1f}°')
+        else:
+            for k in align_labels:
+                align_labels[k].set_text('')
 
     # Start timer — main loop updates display + results only (fast)
     timer = ui.timer(0.05, update_loop)  # 50ms → ~20fps target
@@ -1094,7 +1200,7 @@ def _update_histogram(result, hist_plot):
             ax.set_title('Intensity Histogram', fontsize=13, fontweight='bold')
             ax.set_xlabel('Pixel value', fontsize=11)
             ax.tick_params(labelsize=10, width=1)
-            fig.tight_layout(pad=0.8)
+            fig.tight_layout(pad=0.3)
     except Exception as e:
         print(f'[histogram] {e}')
 
@@ -1141,7 +1247,7 @@ def _update_profiles(result, xy_plot, factor=1.0, plabel='px'):
             ax2.set_ylabel('Intensity', fontsize=10)
             ax2.tick_params(labelsize=10, width=1)
 
-            fig.tight_layout(pad=0.8)
+            fig.tight_layout(pad=0.3)
     except Exception as e:
         print(f'[profiles] {e}')
 

@@ -83,37 +83,45 @@ python examples\m2_measurement.py images/*.bmp --positions z_positions.txt --wav
 
 ## Features (`live_profiler_web.py`)
 
-| Control | Action |
-|---------|--------|
-| Exp + Auto Exp | Manual exposure or auto-exposure to ~90% of dynamic range |
-| Gain | Sensor gain in dB |
-| Ref / Clr + X(px)/Y(px) | Record beam position overlay, or manually enter reference coordinates for alignment |
-| Bg / BgOff | Capture or clear background (dark frame) for subtraction |
-| Method (in Settings) | Toggle between D4σ and 2D Gaussian fit |
-| Unit dropdown (px/µm/mm) | Convert all spatial results to physical units |
-| X/Y Profiles / Histogram | Collapsible panels for slice profiles and intensity histogram |
-| Settings | Camera selection, ROI (center CX/CY + W/H in px, validated against sensor), pixel format, colormap, display/pixel size, threshold, delta font |
+**Header bar:** Camera selector (brand, index, serial) + Reconnect · Settings toggle · Quit
+
+**Right panel sections:**
+
+| Section | Controls |
+|---------|----------|
+| **Results** | Metric dropdown (D4σ / FWHM / 1/e²) + unit selector. Displays Centroid, Major/Minor, rotation angle θ, ellipticity, peak, power, and R² (Gaussian fit only). |
+| **Alignment** | Set Ref records current beam centroid + widths + peak. Delta (Δ) shows real-time displacement from reference — position, size, and angle — useful for two-beam alignment and focus finding. Target X/Y places a manual crosshair. |
+| **Camera** | Exp (us) + Auto Exp — exposure control with auto-exposure to ~90% of dynamic range |
+| **Tools** | Bg Capture / Clear — dark frame subtraction |
+| **FPS** | Cam / UI / Plot frame rates |
+| **Profiles / Histogram** | Collapsible X/Y slice profiles and intensity histogram |
+
+**Settings panel** (toggle via header ⚙ button, 4 tabs):
+- **Camera:** pixel format, readout config (sCMOS), gain, exposure limits, config save/load
+- **ROI:** center CX/CY + W/H in px, validated against sensor
+- **Display:** colormap, max px
+- **Analysis:** compute checkboxes (D4σ, FWHM, Gaussian fit), analysis resolution, pixel size, threshold, delta font
 
 ## Usage guide
 
 ### Daily beam profiling workflow
 
-1. Start the app: `python examples\live_profiler_web.py --camera 3` (omit `--camera` to pick from a list at runtime via Settings)
+1. Start the app: `python examples\live_profiler_web.py --camera 3` (omit `--camera` to pick from a list at runtime from the header bar)
 2. Click **Auto Exp** — exposure converges to ~90% of the sensor's dynamic range
-3. Block the laser, click **Bg** to capture a background frame at the same exposure, then unblock. Background subtraction is now active
-4. If D4σ is noisy, set **Threshold** (in Settings) to suppress residual background noise — e.g. 3–5 counts. This zeroes out low-level pixels after subtraction and improves D4σ accuracy
-5. The unit defaults to µm (pixel size auto-detected from camera model). Switch to px or mm with the dropdown as needed
-6. Read beam widths from the Results panel. Toggle **Method** (in Settings) to compare D4σ and Gaussian 1/e² widths
+3. Block the laser, click **Capture** in Tools to capture a background frame at the same exposure, then unblock. Background subtraction is now active
+4. If D4σ is noisy, set **Threshold** (in Settings → Analysis) to suppress residual background noise — e.g. 3–5 counts. This zeroes out low-level pixels after subtraction and improves D4σ accuracy
+5. The unit defaults to µm (pixel size auto-detected from camera model). Switch to px or mm with the dropdown next to Results
+6. Read beam widths from the Results panel. Switch the **metric dropdown** (D4σ / FWHM / 1/e²) to compare different width measures. Enable Gaussian fit in Settings → Analysis to see 1/e² and R²
 
 ### Beam alignment with the reference overlay
 
-The **Ref** button records a reference beam position for alignment:
+The **Alignment** section records a reference beam for alignment and focus:
 
-- **Live reference:** With the first beam visible, click **Ref** to record its shape (magenta ellipse + axes). Switch to the second beam — a large delta readout (Δ) shows the displacement from the reference in real time. Align until both centroids match.
-- **Manual reference:** Enter coordinates in **X(px)** / **Y(px)** to place a full-screen magenta crosshair at a fixed location. Use this as an alignment target or aperture reference.
-- Click **Clr** to remove the reference when done.
-
-The delta font size is adjustable in **Settings** → _Delta font_.
+- **Set Ref:** With the first beam visible, click **Set Ref** to record its position, size, and angle. The Ref info line shows the recorded values.
+- **Alignment by position:** Switch to the second beam — the Delta (Δ) line shows real-time displacement (Δx, Δy) and size difference (ΔMaj, ΔMin, Δθ). Adjust until all deltas approach zero.
+- **Focus finding:** Set Ref on a well-focused beam, then adjust focus — watch ΔMaj/ΔMin to minimize beam size.
+- **Manual target:** Enter Target X/Y coordinates to place a fixed crosshair.
+- Click **Clear** to remove the reference. The delta font size is adjustable in **Settings → Analysis** → _Delta font_.
 
 ### Physical unit measurement
 

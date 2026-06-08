@@ -100,7 +100,7 @@ def run_interactive(args) -> tuple[list, list, list]:
             return [], [], []
 
         mgr = CameraManager()
-        mgr.open(device_index=0, exposure_us=5000, gain_db=0)
+        mgr.open(device_index=0, exposure_us=5000, gain=0)
         mgr.start_streaming()
 
         display = DisplayManager(window_name="M² Measurement",
