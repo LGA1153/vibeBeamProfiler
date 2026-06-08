@@ -394,8 +394,12 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                                     pf_select.value = new_pf['symbolic']
                                 ui.notify(f'Readout: {cfg["speed_name"]} {cfg["gain_name"]} {cfg["bit_depth"]}-bit')
                     readout_select.on('update:model-value', lambda _: _on_readout_change())
+                    gain_step = state.get('gain_step', 0.1)
                     gain_input = ui.number('Gain', value=state['gain_db'],
-                                           min=0, max=30, format='%.1f' if state.get('gain_step', 0.1) < 1 else '%d').classes('w-28')
+                                           min=state.get('gain_min', 0),
+                                           max=state.get('gain_max', 30),
+                                           step=gain_step,
+                                           format='%d' if gain_step >= 1 else '%.1f').classes('w-28')
                     exp_label = ui.label(f'{state.get("exp_min", 10):.0f} – '
                                          f'{state.get("exp_max", 500000):.0f} us').classes('text-grey text-caption')
                     ui.button('Save', icon='save', on_click=lambda: _save_config()).props('flat dense')
@@ -849,6 +853,16 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         state['gain_max'] = gain_info['max']
         state['gain_label'] = f"{gain_info['label']} ({gain_info['unit']})" if gain_info['unit'] else gain_info['label']
         state['gain_value'] = gain_info['value']
+
+        # Update gain input widget for new camera backend (format, step, limits)
+        step = state['gain_step']
+        gain_input.min = state['gain_min']
+        gain_input.max = state['gain_max']
+        gain_input.precision = 0 if step >= 1 else 1
+        gain_input.format = '%d' if step >= 1 else '%.1f'
+        gain_input._props['step'] = step
+        gain_input.update()
+
         ui.notify(f'Connected: [{st.backend}] {st.device_model} (S/N:{st.device_serial})')
     state['_reconnect'] = reconnect
 
