@@ -771,6 +771,10 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         state['dark_frame'] = None
         bg_status.set_text('Bg: OFF')
         state['_latest_result'] = None
+        state['_snap'] = None
+        ref_x_input.value = None
+        ref_y_input.value = None
+        ref_btn.props(remove='color=secondary')
 
         st = _mgr.get_status()
         state['_roi'] = (st.offset_x, st.offset_y, st.width, st.height)
