@@ -92,7 +92,7 @@ python m2_measurement.py images/*.bmp --positions z_positions.txt --wavelength 6
 | **Results** | Metric dropdown (D4σ / FWHM / 1/e²) + unit selector. Displays Centroid, Major/Minor, rotation angle θ, ellipticity, peak, power, and R² (Gaussian fit only). |
 | **Alignment** | Set Ref records current beam centroid + widths + peak. Delta (Δ) shows real-time displacement from reference — position, size, and angle — useful for two-beam alignment and focus finding. Target X/Y places a manual crosshair. |
 | **Camera** | Exp (us) + Auto Exp — exposure control with auto-exposure to ~90% of dynamic range |
-| **Tools** | Bg Capture / Clear — dark frame subtraction |
+| **Background** | Bg Capture / Clear for dark-frame subtraction. Thr (threshold) zeroes pixels below the given value *after* dark-frame subtraction — suppresses residual noise for cleaner D4σ and centroid. |
 | **FPS** | Cam / UI / Plot frame rates |
 | **Profiles / Histogram** | Collapsible X/Y slice profiles and intensity histogram |
 
@@ -100,7 +100,7 @@ python m2_measurement.py images/*.bmp --positions z_positions.txt --wavelength 6
 - **Camera:** pixel format, readout config (sCMOS), gain, exposure limits, config save/load
 - **ROI:** center CX/CY + W/H in px, validated against sensor
 - **Display:** colormap, max px
-- **Analysis:** compute checkboxes (D4σ, FWHM, Gaussian fit), analysis resolution, pixel size, threshold, delta font
+- **Analysis:** compute checkboxes (D4σ, FWHM, Gaussian fit), analysis resolution, pixel size, delta font
 
 ## Usage guide
 
@@ -109,7 +109,7 @@ python m2_measurement.py images/*.bmp --positions z_positions.txt --wavelength 6
 1. Start the app: `python live_profiler_web.py --camera 3` (omit `--camera` to pick from a list at runtime from the header bar)
 2. Click **Auto Exp** — exposure converges to ~90% of the sensor's dynamic range
 3. Block the laser, click **Capture** in Tools to capture a background frame at the same exposure, then unblock. Background subtraction is now active
-4. If D4σ is noisy, set **Threshold** (in Settings → Analysis) to suppress residual background noise — e.g. 3–5 counts. This zeroes out low-level pixels after subtraction and improves D4σ accuracy
+4. If D4σ is noisy, set **Thr** (threshold, next to Background controls) to suppress residual background noise — e.g. 3–5 counts. This zeroes out low-level pixels *after* dark-frame subtraction and improves D4σ accuracy. Threshold max auto-adjusts to the camera's bit depth (255 @ 8-bit, 4095 @ 12-bit, 65535 @ 16-bit)
 5. The unit defaults to µm (pixel size auto-detected from camera model). Switch to px or mm with the dropdown next to Results
 6. Read beam widths from the Results panel. Switch the **metric dropdown** (D4σ / FWHM / 1/e²) to compare different width measures. Enable Gaussian fit in Settings → Analysis to see 1/e² and R²
 

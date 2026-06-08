@@ -155,6 +155,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 'status_text': '',
                 'pixel_size_um': 2.4,
                 'display_unit': 'px',
+                'threshold': 0.0,
+                '_thresh_max': 255,
                 '_latest_result': None,  # thread-safe analysis cache
                 '_latest_frame': None,
             })
@@ -164,6 +166,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             state['exposure_us'] = st.exposure_us or 10000
             state['gain_db'] = st.gain_db or 0
             state['frame_rate'] = st.frame_rate or 0
+            from beam_profiler.utils import max_value_for_bit_depth
+            state['_thresh_max'] = max_value_for_bit_depth(st.bit_depth or 8)
             state['status_text'] = (
                 f"{st.device_model} | {st.width}x{st.height} | "
                 f"{st.pixel_format} | {st.transport}"
@@ -389,6 +393,12 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                                 if new_pf:
                                     pf_select.set_options({new_pf['symbolic']: new_pf['symbolic']})
                                     pf_select.value = new_pf['symbolic']
+                                # Update threshold max for new bit depth
+                                bd = cfg.get('bit_depth', 8)
+                                from beam_profiler.utils import max_value_for_bit_depth
+                                state['_thresh_max'] = max_value_for_bit_depth(bd)
+                                if threshold_input.max != state['_thresh_max']:
+                                    threshold_input.max = state['_thresh_max']
                                 ui.notify(f'Readout: {cfg["speed_name"]} {cfg["gain_name"]} {cfg["bit_depth"]}-bit')
                     readout_select.on('update:model-value', lambda _: _on_readout_change())
                     gain_step = state.get('gain_step', 0.1)
@@ -434,10 +444,6 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                     pixel_size_input = ui.number(value=state['pixel_size_um'],
                                                  min=0.1, max=100.0, format='%.2f').classes('w-24')
                     pixel_size_input.on('blur', lambda: state.update({'pixel_size_um': pixel_size_input.value}))
-                    ui.label('Threshold:')
-                    threshold_input = ui.number(value=state.setdefault('threshold', 0.0),
-                                                min=0, max=255, format='%.1f').classes('w-20')
-                    threshold_input.on('blur', lambda: state.update({'threshold': threshold_input.value}))
                     ui.label('Delta font:')
                     delta_font_input = ui.number(value=state.setdefault('delta_font', 84),
                                                  min=12, max=200, format='%d').classes('w-18')
@@ -654,6 +660,13 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                                                     on_click=capture_bg).props('flat dense')
                             ui.button('Clr', icon='light_mode',
                                       on_click=clear_bg).props('flat dense')
+                            ui.label('Thr:').classes('text-caption text-grey')
+                            thresh_max = state.setdefault('_thresh_max', 255)
+                            threshold_input = ui.number(value=state.setdefault('threshold', 0.0),
+                                                        min=0, max=thresh_max, format='%.1f').classes('w-18')
+                            def _on_thresh():
+                                state['threshold'] = threshold_input.value
+                            threshold_input.on('blur', _on_thresh)
 
                 # ====================== FPS =============================
                 ui.separator()
@@ -793,6 +806,14 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         st = _mgr.get_status()
         state['_roi'] = (st.offset_x, st.offset_y, st.width, st.height)
         state['sensor_label'] = f'Sensor: {st.sensor_width}×{st.sensor_height}'
+
+        # Update threshold max for current bit depth
+        from beam_profiler.utils import max_value_for_bit_depth
+        bd = st.bit_depth or 8
+        state['_thresh_max'] = max_value_for_bit_depth(bd)
+        if threshold_input.max != state['_thresh_max']:
+            threshold_input.max = state['_thresh_max']
+
         state['exposure_us'] = st.exposure_us or 10000
         exp_input.value = state['exposure_us']
         exp_min, exp_max = _mgr.get_exposure_limits()
