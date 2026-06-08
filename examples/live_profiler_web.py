@@ -33,8 +33,8 @@ PIXEL_SIZE_UM = {
     # Hikvision
     'MV-CS200-10UM': 2.4,
     # Teledyne Photometrics
-    'Prime95B': 11.0,
-    'PrimeBSI': 6.5,
+    'Prime 95B': 11.0,
+    'Prime BSI': 6.5,
 }
 import matplotlib
 matplotlib.use('Agg')
@@ -136,7 +136,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
     # If shared state provided, use it; otherwise create local (for standalone test)
     if shared is not None:
         state = shared
-        state.setdefault('max_display_width', 2500)
+        # _display_max_w/h set by on_connect JS measurement;
+        # before it fires: show image 1:1 (no resize)
         if 'dark_frame' not in state:
             state.update({
                 'dark_frame': None,
@@ -187,7 +188,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             'camera_index': camera_index, 'demo': demo, 'mgr': None,
             'dark_frame': None, 'do_gaussian': True,
             'exposure_us': 10000.0, 'gain_db': 0.0, 'frame_rate': 0.0,
-            'cmap': 'inferno', 'max_display_width': 800,
+            'cmap': 'inferno',
             'fps': 0.0, 'fps_samples': [], 'last_fps_update': time.time(),
             'frame_times': [], 'status_text': '',
         }
@@ -544,10 +545,17 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             cmap_select.on('update:model-value',
                            lambda: state.update({'cmap': cmap_select.value}))
 
-            # Display / analysis width
-            ui.label('Display px:')
-            disp_w = ui.number(value=state['max_display_width'], min=200, max=4000,
+            # Display max dimension (set both w/h; tighter constraint wins)
+            ui.label('Max px:')
+            disp_w = ui.number(value=state.get('_display_max_w', 900), min=200, max=4000,
                                format='%d').classes('w-18')
+            def _on_disp_change():
+                v = disp_w.value
+                if v:
+                    state['_display_max_w'] = v
+                    state['_display_max_h'] = int(v * 0.85)  # assume panel ~15% shorter than wide
+            disp_w.on('blur', _on_disp_change)
+
             ui.label('Analysis px:')
             anal_w = ui.number(value=state.get('max_analysis_width', 512),
                                min=128, max=2048, format='%d').classes('w-18')
@@ -610,17 +618,6 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
     # Keyboard shortcuts — use buttons in the UI instead
 
     # ====== Settings helper functions ======
-    def _fit_display():
-        """Recompute max_display_width for current ROI aspect ratio."""
-        pw = state.get('_panel_w', 0)
-        ph = state.get('_panel_h', 0)
-        if pw <= 0 or ph <= 0:
-            return
-        st = state['mgr'].get_status()
-        aspect = st.width / max(st.height, 1)
-        w_limit = min(pw, int(ph * aspect))
-        state['max_display_width'] = max(400, min(int(w_limit * 0.92), 3000))
-
     def _xform_ref(old_ox, old_oy, new_w, new_h):
         """Transform Ref coordinates from old ROI origin to new ROI origin."""
         snap = state.get('_snap')
@@ -658,7 +655,6 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         state['mgr'].stop_streaming()
         ox, oy, w, h = state['mgr'].set_roi(ox, oy, w, h)
         state['mgr'].start_streaming()
-        _fit_display()
         _xform_ref(old_ox, old_oy, w, h)
         state['_roi'] = (ox, oy, w, h)
         state['max_analysis_width'] = min(512, w)
@@ -684,7 +680,6 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         roi_y.value = st.height // 2
         roi_w.value = st.width
         roi_h.value = st.height
-        _fit_display()
         _xform_ref(old_ox, old_oy, st.width, st.height)
         state['_roi'] = (0, 0, st.width, st.height)
         state['max_analysis_width'] = 512
@@ -766,6 +761,42 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         fmts = _mgr.get_supported_pixel_formats()
         pf_select.set_options({f['symbolic']: f['symbolic'] for f in fmts})
         pf_select.value = st.pixel_format
+        # PVCAM: pixel format is fixed by readout config, not user-selectable
+        if st.backend == 'photometrics':
+            pf_select.disable()
+        else:
+            pf_select.enable()
+
+        # Readout config dropdown (sCMOS: port/speed/gain)
+        readout_cfgs = _mgr.get_supported_readout_configs()
+        if readout_cfgs:
+            rc_opts = {}
+            for c in readout_cfgs:
+                label = f"{c['speed_name']} | {c['gain_name']} | {c['bit_depth']}-bit"
+                rc_opts[label] = c
+            cur_rc = _mgr.get_readout_config()
+            cur_label = f"{cur_rc.get('speed_name','')} | {cur_rc.get('gain_name','')} | {cur_rc.get('bit_depth','')}-bit"
+            readout_select = ui.select(options=list(rc_opts.keys()),
+                                       value=cur_label if cur_label in rc_opts else list(rc_opts.keys())[0]
+                                       ).classes('w-48')
+            ui.label('Readout:')
+            def _on_readout_change():
+                cfg = rc_opts.get(readout_select.value)
+                if cfg:
+                    _mgr = state.get('mgr')
+                    if _mgr:
+                        _mgr.stop_streaming()
+                        _mgr.set_readout_config(port=cfg['port'],
+                                                speed_index=cfg['speed_index'],
+                                                gain_index=cfg['gain_index'])
+                        _mgr.start_streaming()
+                        # Update pf display (bit depth may have changed)
+                        new_pf = _mgr.get_pixel_format()
+                        if new_pf:
+                            pf_select.set_options({new_pf['symbolic']: new_pf['symbolic']})
+                            pf_select.value = new_pf['symbolic']
+                        ui.notify(f'Readout: {readout_select.value}')
+            readout_select.on('update:model-value', lambda _: _on_readout_change())
 
         # Adapt gain UI to backend
         try:
@@ -820,13 +851,18 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         frame = result.frame
         if frame is None:
             return
-        # Fit within panel: downscale large images, upscale small ones
-        target_w = max(state['max_display_width'], 1)
+        # Fit within both width and height limits — choose the tighter constraint
+        import cv2
+        max_w = state.get('_display_max_w')
+        max_h = state.get('_display_max_h')
+        if max_w is None or max_h is None:
+            return  # measurement not done yet — show nothing
         h, w = frame.shape
-        if w != target_w:
-            import cv2
-            target_h = int(h * target_w / w)
-            interp = cv2.INTER_NEAREST if w < target_w else cv2.INTER_AREA
+        scale = min(max_w / w, max_h / h, 1.0)  # 1.0 = don't upscale
+        target_w = max(int(w * scale), 1)
+        target_h = max(int(h * scale), 1)
+        if (target_w, target_h) != (w, h):
+            interp = cv2.INTER_NEAREST if scale > 1.0 else cv2.INTER_AREA
             ds = cv2.resize(frame, (target_w, target_h), interpolation=interp)
         else:
             ds = frame
@@ -986,7 +1022,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
 
     plot_timer = ui.timer(0.35, update_plots)  # fire often, _plot_running skips overlap
 
-    # Auto-scale: max_display_width set by on_connect in main()
+    # Auto-scale: _display_max_w/h set by on_connect JS measurement
 
 
 def _update_histogram(result, hist_plot):
@@ -1103,6 +1139,7 @@ def main():
         'mgr': None,
         'demo': demo,
         'camera_index': camera_index,
+        '_panel_measured': False,
     }
 
     @app.on_startup
@@ -1148,21 +1185,41 @@ def main():
 
     @app.on_connect
     async def on_connect(client):
+        if shared.get('_panel_measured'):
+            return  # already measured — skip (NiceGUI fires twice: HTTP + WS)
         # Wait for page to render, then measure the actual image container
-        await asyncio.sleep(0.8)
+        await asyncio.sleep(1.5)  # wait for page layout to settle
+        # QSplitter reports correct width; height from viewport minus header/status
         js = ('const el = document.querySelector(".q-splitter__before");'
-              'const r = el ? el.getBoundingClientRect() : null;'
-              'JSON.stringify(r ? {w:r.width, h:r.height} : null)')
-        result = await client.run_javascript(js, timeout=5.0)
-        if result and result != 'null':
-            import json
-            rect = json.loads(result)
-            pw, ph = int(rect['w']), int(rect['h'])
-            if pw > 0 and ph > 0:
-                shared['_panel_w'] = pw
-                shared['_panel_h'] = ph
-                # Limit display width so image fits within the available panel
-                shared['max_display_width'] = max(400, min(pw, int(ph * 1.5), 3000))
+              'const w = (el ? el.getBoundingClientRect().width : 800) * 0.95;'
+              'const h = window.innerHeight - 100;'
+              'JSON.stringify({w:w, h:h})')
+        try:
+            result = await client.run_javascript(js, timeout=8.0)
+            if result and result != 'null':
+                import json
+                rect = json.loads(result)
+                pw, ph = int(rect['w']), int(rect['h'])
+                if pw > 0 and ph > 0:
+                    shared['_panel_w'] = pw
+                    shared['_panel_h'] = ph
+                    shared['_display_max_w'] = max(400, min(pw, 3000))
+                    shared['_display_max_h'] = max(300, min(ph, 3000))
+                    print(f'Panel: {pw}x{ph} → '
+                          f'display max {shared["_display_max_w"]}x{shared["_display_max_h"]}')
+                else:
+                    _set_fallback()
+            else:
+                _set_fallback()
+        except Exception as e:
+            print(f'Panel measurement failed: {e} — using fallback')
+            _set_fallback()
+        shared['_panel_measured'] = True
+
+    def _set_fallback():
+        shared['_display_max_w'] = 900
+        shared['_display_max_h'] = 700
+        print(f'Panel: using fallback {shared["_display_max_w"]}x{shared["_display_max_h"]}')
 
     @ui.page('/')
     def index():

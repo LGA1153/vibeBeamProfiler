@@ -139,7 +139,11 @@ class PhotometricsCamera(BaseCamera):
 
     @staticmethod
     def enumerate_devices() -> list[DeviceInfo]:
-        """Enumerate all connected PVCAM cameras."""
+        """Enumerate all connected PVCAM cameras.
+
+        Briefly opens each camera to read the real product name,
+        serial, and firmware, then closes immediately.
+        """
         if not _PVCAM_AVAILABLE:
             return []
 
@@ -147,20 +151,51 @@ class PhotometricsCamera(BaseCamera):
         names = _PyVCAMCamera.get_available_camera_names()
         devices = []
         for i, name in enumerate(names):
+            model = name
+            serial = ""
+            fw = ""
+            manufacturer = "Teledyne Photometrics"
+            transport_name = "PCIe"
+            # Briefly open to read real identity
+            try:
+                tmp = _PyVCAMCamera.select_camera(name)
+                tmp.open()
+                try:
+                    model = tmp.get_param(_const.PARAM_PRODUCT_NAME)
+                except Exception:
+                    pass
+                try:
+                    serial = tmp.serial_no
+                except Exception:
+                    pass
+                try:
+                    fw = tmp.cam_fw
+                except Exception:
+                    pass
+                try:
+                    if tmp.check_param(_const.PARAM_CAM_INTERFACE_TYPE):
+                        itype = tmp.get_param(_const.PARAM_CAM_INTERFACE_TYPE)
+                        transport_name = {0: "PCIe", 1: "USB"}.get(itype, transport_name)
+                except Exception:
+                    pass
+                tmp.close()
+            except Exception:
+                pass
+
             d = DeviceInfo(
                 index=i,
                 transport=0,
-                transport_name="PCIe",
-                model=name,
-                serial="",
+                transport_name=transport_name,
+                model=model,
+                serial=serial,
                 user_id="",
                 ip="N/A",
                 subnet_mask="N/A",
                 gateway="N/A",
                 mac="N/A",
-                firmware_version="",
+                firmware_version=fw,
                 device_version="",
-                manufacturer="Teledyne Photometrics",
+                manufacturer=manufacturer,
                 backend="photometrics",
             )
             devices.append(d)
@@ -219,15 +254,17 @@ class PhotometricsCamera(BaseCamera):
     # ==================================================================
 
     def start_streaming(self):
-        """Begin continuous live-mode acquisition."""
+        """Begin continuous acquisition using sequence mode.
+
+        Uses ``start_seq`` (multi-frame sequence) instead of
+        ``start_live`` (circular buffer) because some PyVCAM /
+        PVCAM driver combinations hang on ``start_live`` for
+        sCMOS cameras.  Sequence mode with max frame count
+        provides equivalent functionality for beam profiling.
+        """
         if not self._opened or self._streaming:
             return
         self._exit = False
-        try:
-            self._cam.start_live(exp_time=self._to_pvcam_exp(),  # type: ignore
-                                 buffer_frame_count=16)
-        except Exception as e:
-            raise CameraError(f"start_live failed: {e}") from e
         self._streaming = True
         self._thread = threading.Thread(target=self._grab_loop, daemon=True)
         self._thread.start()
@@ -238,8 +275,7 @@ class PhotometricsCamera(BaseCamera):
             return
         self._exit = True
         if self._thread is not None and self._thread.is_alive():
-            self._force_stop_thread(self._thread)
-            self._thread.join(timeout=2.0)
+            self._thread.join(timeout=3.0)
         self._thread = None
         if self._cam is not None:
             try:
@@ -253,24 +289,38 @@ class PhotometricsCamera(BaseCamera):
     # ==================================================================
 
     def _grab_loop(self):
-        """Poll frames in a loop for continuous streaming."""
+        """Continuous acquisition via repeated ``start_seq`` / ``poll_frame``.
+
+        Uses sequence mode (not live mode) because ``start_live`` hangs
+        on some sCMOS + PyVCAM combinations.  Each iteration starts a
+        short sequence, polls frames until the exit flag is set or the
+        sequence is exhausted, then restarts.
+        """
         while not self._exit:
             try:
-                frame, _fps, fc = self._cam.poll_frame(timeout_ms=500,  # type: ignore
-                                                        oldestFrame=True)
-                if frame is not None:
-                    data = frame['pixel_data']
-                    # data may be list (multi-ROI) — take first ROI
-                    if isinstance(data, list):
-                        data = data[0]
-                    with self._lock:
-                        self._latest_frame = data.astype(np.float32)
-                        self._latest_frame_info = {
-                            "frame_num": fc,
-                        }
-                        self._frame_count = fc
-                    self._new_frame_event.set()
+                # Start a sequence — 1000 frames per batch, then restart
+                self._cam.start_seq(exp_time=self._to_pvcam_exp(),  # type: ignore
+                                    num_frames=1000)
+                # timeout = exposure_ms + 2000ms margin for readout
+                poll_timeout = max(1000, self._to_pvcam_exp() + 2000)
+                while not self._exit:
+                    frame, _fps, fc = self._cam.poll_frame(  # type: ignore
+                        timeout_ms=poll_timeout, oldestFrame=True)
+                    if frame is not None:
+                        data = frame['pixel_data']
+                        if isinstance(data, list):
+                            data = data[0]
+                        with self._lock:
+                            self._latest_frame = data.astype(np.float32)
+                            self._latest_frame_info = {"frame_num": fc}
+                            self._frame_count = fc
+                        self._new_frame_event.set()
+                self._cam.finish()  # type: ignore
             except Exception:
+                try:
+                    self._cam.finish()  # type: ignore
+                except Exception:
+                    pass
                 time.sleep(0.01)
 
     # ==================================================================
@@ -339,37 +389,16 @@ class PhotometricsCamera(BaseCamera):
     def _to_pvcam_exp(self) -> int:
         """Convert float microseconds to PVCAM integer exposure.
 
-        Default resolution is milliseconds, so divide by 1000.
-        If camera supports EXP_RES_ONE_MICROSEC and value is small,
-        switch resolution.
+        PVCAM exposure is an integer whose unit depends on ``exp_res``
+        (default: milliseconds).  We keep the default resolution to
+        avoid touching EXP_RES which can trigger C-extension edge cases
+        in some PyVCAM versions.
         """
-        us = self._exposure_us
-        if self._cam is not None and self._opened:
-            try:
-                # Use microsecond resolution if available and value fits
-                if self._cam.check_param(_const.PARAM_EXP_RES):  # type: ignore
-                    self._cam.exp_res = _const.EXP_RES_ONE_MICROSEC  # type: ignore
-                    return int(us)
-            except Exception:
-                pass
-        # Default: milliseconds
-        return max(1, int(us / 1000.0))
+        return max(1, int(self._exposure_us / 1000.0))
 
     def _pvcam_to_us(self, value: int) -> float:
-        """Convert PVCAM integer exposure value to microseconds."""
-        if self._cam is not None and self._opened:
-            try:
-                res = self._cam.exp_res  # type: ignore
-            except Exception:
-                res = _const.EXP_RES_ONE_MILLISEC  # type: ignore
-        else:
-            res = _const.EXP_RES_ONE_MILLISEC  # type: ignore
-        if res == _const.EXP_RES_ONE_MICROSEC:  # type: ignore
-            return float(value)
-        elif res == _const.EXP_RES_ONE_SEC:  # type: ignore
-            return float(value) * 1_000_000.0
-        else:  # milliseconds
-            return float(value) * 1000.0
+        """Convert PVCAM integer exposure value (milliseconds) to microseconds."""
+        return float(value) * 1000.0
 
     def _apply_exposure(self):
         """Set the PVCAM exposure from the cached microsecond value."""
@@ -606,7 +635,10 @@ class PhotometricsCamera(BaseCamera):
         s.is_streaming = self._streaming
 
         # Device identity
-        s.device_model = self._camera_name
+        try:
+            s.device_model = self._cam.get_param(_const.PARAM_PRODUCT_NAME)  # type: ignore
+        except Exception:
+            s.device_model = self._camera_name
         try:
             s.device_serial = self._cam.serial_no  # type: ignore
         except Exception:
