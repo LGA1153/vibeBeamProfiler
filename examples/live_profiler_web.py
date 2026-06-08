@@ -326,7 +326,10 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
 
     # ---- UI construction (single-page, no tabs) ----
     with ui.header(elevated=True).classes('bg-primary text-white'):
-        ui.label('Laser Beam Profiler').classes('text-h5')
+        with ui.row().classes('w-full items-center justify-between'):
+            ui.label('Laser Beam Profiler').classes('text-h5')
+            ui.button('Quit', icon='power_settings_new', color='negative',
+                       on_click=lambda: os._exit(0)).props('flat')
 
     # ====== Main content: left-right splitter ======
     with ui.splitter(value=state.get('_splitter_pct', 65)).classes('w-full') as splitter:
