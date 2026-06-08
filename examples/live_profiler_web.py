@@ -354,7 +354,16 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                            on_click=lambda: state.get('_toggle_settings', lambda: None)()
                            ).props('dense').tooltip('Settings')
                 def _quit():
-                    ui.run_javascript('window.close();')
+                    ui.run_javascript('''
+                        try { window.open("about:blank","_self").close(); } catch(e) {}
+                        if (!window.closed) {
+                            document.body.innerHTML =
+                                '<div style="text-align:center;margin-top:40vh;' +
+                                'font-family:sans-serif;color:#888;font-size:18px">' +
+                                'Server stopped.<br>' +
+                                '<small>You may close this tab.</small></div>';
+                        }
+                    ''')
                     app.shutdown()
                 ui.button('Quit', icon='power_settings_new', color='negative',
                            on_click=_quit).props('dense')
