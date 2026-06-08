@@ -572,10 +572,10 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                         for _key in ['centroid', 'major', 'minor']:
                             results_labels[_key] = ui.label('--').classes('text-body1')
                     with ui.column().classes('gap-0'):
-                        for _key in ['theta', 'ellipt', 'peak']:
+                        for _key in ['theta', 'ellipt']:
                             results_labels[_key] = ui.label('--').classes('text-body1')
                     with ui.column().classes('gap-0'):
-                        for _key in ['power', 'r2']:
+                        for _key in ['peak', 'power', 'r2']:
                             results_labels[_key] = ui.label('--').classes('text-body1')
 
                 def _update_metric():
