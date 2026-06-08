@@ -131,7 +131,7 @@ def make_svg_overlay(result, img_w: int, img_h: int,
 def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = None):
     """Build UI widgets. Camera must be already opened via on_startup."""
 
-    from nicegui import ui
+    from nicegui import app, ui
 
     # If shared state provided, use it; otherwise create local (for standalone test)
     if shared is not None:
@@ -353,8 +353,11 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 ui.button(icon='settings',
                            on_click=lambda: state.get('_toggle_settings', lambda: None)()
                            ).props('dense').tooltip('Settings')
+                def _quit():
+                    ui.run_javascript('window.close();')
+                    app.shutdown()
                 ui.button('Quit', icon='power_settings_new', color='negative',
-                           on_click=lambda: os._exit(0)).props('dense')
+                           on_click=_quit).props('dense')
 
     # ====== Settings panel (hidden by default, toggled from header) ======
     settings_panel = ui.card().classes('w-full q-px-md q-py-sm')
