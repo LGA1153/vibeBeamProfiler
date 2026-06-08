@@ -155,7 +155,7 @@ class PhotometricsCamera(BaseCamera):
             serial = ""
             fw = ""
             manufacturer = "Teledyne Photometrics"
-            transport_name = "PCIe"
+            transport_name = "Unknown"
             # Briefly open to read real identity
             try:
                 tmp = _PyVCAMCamera.select_camera(name)
@@ -174,8 +174,11 @@ class PhotometricsCamera(BaseCamera):
                     pass
                 try:
                     if tmp.check_param(_const.PARAM_CAM_INTERFACE_TYPE):
+                        enums = tmp.read_enum(_const.PARAM_CAM_INTERFACE_TYPE)
                         itype = tmp.get_param(_const.PARAM_CAM_INTERFACE_TYPE)
-                        transport_name = {0: "PCIe", 1: "USB"}.get(itype, transport_name)
+                        # read_enum returns {name: value}; reverse to look up
+                        rev = {v: k for k, v in enums.items()}
+                        transport_name = rev.get(itype, f"Unknown({itype})")
                 except Exception:
                     pass
                 tmp.close()
@@ -618,7 +621,7 @@ class PhotometricsCamera(BaseCamera):
     # ==================================================================
 
     def get_network_info(self) -> dict:
-        """PVCAM cameras are typically PCIe — no network info."""
+        """PVCAM cameras use local interfaces — no network info."""
         return {}
 
     # ==================================================================
@@ -678,7 +681,13 @@ class PhotometricsCamera(BaseCamera):
         s.trigger_source = "N/A"
 
         # Transport
-        s.transport = "PCIe"
+        try:
+            enums = self._cam.read_enum(_const.PARAM_CAM_INTERFACE_TYPE)  # type: ignore
+            itype = self._cam.get_param(_const.PARAM_CAM_INTERFACE_TYPE)  # type: ignore
+            rev = {v: k for k, v in enums.items()}
+            s.transport = rev.get(itype, f"Unknown({itype})")
+        except Exception:
+            s.transport = "Unknown"
         s.ip = ""
         s.packet_size = 0
 
