@@ -474,26 +474,37 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
 
         # --- callback functions (must be defined before UI that references them) ---
         def snap_overlay():
+            """Set Ref — always records current beam measurement."""
             r = state.get('_latest_result')
-            ref_x = ref_x_input.value
-            ref_y = ref_y_input.value
-            if ref_x is not None and ref_y is not None:
-                state['_snap'] = {'centroid_x': ref_x, 'centroid_y': ref_y,
+            if r is None:
+                return
+            state['_snap'] = {'centroid_x': r.centroid_x, 'centroid_y': r.centroid_y,
+                'gauss_wx': r.gauss_wx, 'gauss_wy': r.gauss_wy,
+                'gauss_theta': r.gauss_theta, 'gauss_r2': r.gauss_r2,
+                'd4sigma_wx': r.d4sigma_wx, 'd4sigma_wy': r.d4sigma_wy,
+                'd4sigma_theta': r.d4sigma_theta,
+                'fwhm_x': r.fwhm_x, 'fwhm_y': r.fwhm_y,
+                'peak_fluence': r.peak_fluence,
+                '_manual': False}
+            # Clear manual target fields so they don't interfere
+            ref_x_input.value = None
+            ref_y_input.value = None
+            ref_btn.props('color=secondary')
+
+        def _set_manual_target():
+            """Create/clear manual target crosshair from X/Y inputs."""
+            rx = ref_x_input.value
+            ry = ref_y_input.value
+            if rx is not None and ry is not None:
+                state['_snap'] = {'centroid_x': rx, 'centroid_y': ry,
                     'gauss_wx': 0, 'gauss_wy': 0, 'gauss_theta': 0, 'gauss_r2': 0,
                     'd4sigma_wx': 0, 'd4sigma_wy': 0, 'd4sigma_theta': 0,
                     'fwhm_x': 0, 'fwhm_y': 0, 'peak_fluence': 0,
                     '_manual': True}
-            elif r is not None:
-                state['_snap'] = {'centroid_x': r.centroid_x, 'centroid_y': r.centroid_y,
-                    'gauss_wx': r.gauss_wx, 'gauss_wy': r.gauss_wy,
-                    'gauss_theta': r.gauss_theta, 'gauss_r2': r.gauss_r2,
-                    'd4sigma_wx': r.d4sigma_wx, 'd4sigma_wy': r.d4sigma_wy,
-                    'd4sigma_theta': r.d4sigma_theta,
-                    'fwhm_x': r.fwhm_x, 'fwhm_y': r.fwhm_y,
-                    'peak_fluence': r.peak_fluence}
+                ref_btn.props('color=secondary')
             else:
-                return
-            ref_btn.props('color=secondary')
+                state['_snap'] = None
+                ref_btn.props(remove='color=secondary')
 
         def clear_snap():
             state['_snap'] = None
@@ -615,6 +626,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                                             format='%.0f').classes('w-16')
                     ref_y_input = ui.number('Y', value=None, min=0,
                                             format='%.0f').classes('w-16')
+                    ref_x_input.on('update:model-value', lambda: _set_manual_target())
+                    ref_y_input.on('update:model-value', lambda: _set_manual_target())
 
                 ui.separator()
 
