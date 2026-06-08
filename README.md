@@ -18,7 +18,7 @@ uv sync
 ```
 
 All dependencies are locked in `uv.lock` for reproducible installs across lab members.
-Run the app with `.venv\Scripts\python examples\live_profiler_web.py`.
+Run the app with `.venv\Scripts\python live_profiler_web.py`.
 
 ### Camera SDKs (install only what you need)
 
@@ -44,29 +44,29 @@ The PVCAM runtime DLLs are bundled with the driver; no environment variable need
 
 ```
 # Browser-based GUI (recommended) — second camera
-python examples\live_profiler_web.py --camera 1
+python live_profiler_web.py --camera 1
 
 # Use synthetic data (no camera)
-python examples\live_profiler_web.py --demo
+python live_profiler_web.py --demo
 
 # Desktop OpenCV GUI
-python examples\live_profiler.py
+python live_profiler.py
 
 # Single-shot analysis
-python examples\single_shot.py --camera --exposure 5000 --csv results.csv
+python single_shot.py --camera --exposure 5000 --csv results.csv
 
 # List connected cameras
-python examples\single_shot.py --list
+python single_shot.py --list
 ```
 
 ## M² beam quality measurement
 
 ```
 # Interactive mode (move z-stage, press SPACE at each position)
-python examples\m2_measurement.py --camera --wavelength 1064
+python m2_measurement.py --camera --wavelength 1064
 
 # From saved images with a positions file
-python examples\m2_measurement.py images/*.bmp --positions z_positions.txt --wavelength 632.8
+python m2_measurement.py images/*.bmp --positions z_positions.txt --wavelength 632.8
 ```
 
 ## Beam metrics
@@ -106,7 +106,7 @@ python examples\m2_measurement.py images/*.bmp --positions z_positions.txt --wav
 
 ### Daily beam profiling workflow
 
-1. Start the app: `python examples\live_profiler_web.py --camera 3` (omit `--camera` to pick from a list at runtime from the header bar)
+1. Start the app: `python live_profiler_web.py --camera 3` (omit `--camera` to pick from a list at runtime from the header bar)
 2. Click **Auto Exp** — exposure converges to ~90% of the sensor's dynamic range
 3. Block the laser, click **Capture** in Tools to capture a background frame at the same exposure, then unblock. Background subtraction is now active
 4. If D4σ is noisy, set **Threshold** (in Settings → Analysis) to suppress residual background noise — e.g. 3–5 counts. This zeroes out low-level pixels after subtraction and improves D4σ accuracy
@@ -135,18 +135,18 @@ For recorded measurements or batch processing:
 
 ```
 # Capture one frame and save an annotated image
-python examples\single_shot.py --camera --exposure 5000
+python single_shot.py --camera --exposure 5000
 
 # Append results to a CSV log
-python examples\single_shot.py --camera --csv beam_log.csv
+python single_shot.py --camera --csv beam_log.csv
 
 # Analyze a saved image
-python examples\single_shot.py beam.bmp --dark dark_frame.bmp
+python single_shot.py beam.bmp --dark dark_frame.bmp
 ```
 
 ### M² measurement
 
-See `python examples\m2_measurement.py --help` for the full workflow.
+See `python m2_measurement.py --help` for the full workflow.
 
 ## Controls (`live_profiler.py`)
 
@@ -177,11 +177,10 @@ beam_profiler/               # Core library
     ├── gaussian.py
     ├── general.py
     └── top_hat.py
-examples/
-├── live_profiler_web.py     # NiceGUI browser-based profiler (primary UI)
-├── live_profiler.py         # OpenCV desktop profiler
-├── single_shot.py           # Single-frame analysis + report
-└── m2_measurement.py        # M² beam quality via z-scan
+live_profiler_web.py         # NiceGUI browser-based profiler (primary UI)
+live_profiler.py             # OpenCV desktop profiler
+single_shot.py               # Single-frame analysis + report
+m2_measurement.py            # M² beam quality via z-scan
 camera_sdk_ref/              # Third-party SDK samples (git-ignored)
 ```
 

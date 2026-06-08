@@ -35,7 +35,7 @@ import numpy as np
 from scipy.optimize import curve_fit
 import cv2
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+sys.path.insert(0, os.path.dirname(__file__))
 
 from beam_profiler.beam_analysis import analyze_frame
 

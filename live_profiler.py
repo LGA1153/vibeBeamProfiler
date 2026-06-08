@@ -28,7 +28,7 @@ import time
 import numpy as np
 import cv2
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+sys.path.insert(0, os.path.dirname(__file__))
 
 from beam_profiler.camera import CameraManager
 from beam_profiler.gui import BeamProfilerGUI

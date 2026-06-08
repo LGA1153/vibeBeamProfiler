@@ -14,7 +14,7 @@ import sys, os, time, math, asyncio
 
 import numpy as np
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+sys.path.insert(0, os.path.dirname(__file__))
 
 from beam_profiler.camera import (CameraManager, enumerate_all_devices,
                                    get_camera_class, available_backends)
