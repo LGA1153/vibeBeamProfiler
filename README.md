@@ -1,11 +1,17 @@
 # VibeBeamProfiler
 
-Multi-camera laser beam quality profiler. Real-time 2D elliptical Gaussian
-fitting, D4σ (ISO 11146), centroid, FWHM, dark-frame subtraction, and M²
-beam quality measurement.
+Low-cost laser beam profiler using industrial cameras. Real-time 2D Gaussian
+fit, D4σ width, alignment overlay, and dark-frame subtraction — all in a
+browser. Handy optics lab companion, not a metrology instrument.
+
+> **Note:** The beam metrics (D4σ, Gaussian fit, FWHM) have not been validated
+> against ISO 11146 or calibrated against a reference. Use them for alignment
+> and relative comparisons, not for certified measurements.
 
 Supported cameras: Hikvision USB3/GigE (MVS SDK) · Teledyne Photometrics
-PCIe sCMOS (PVCAM/PyVCAM) · Hamamatsu (planned)
+PCIe sCMOS (PVCAM/PyVCAM)
+
+[中文说明](README_zh.md)
 
 ## Prerequisites
 
@@ -26,7 +32,7 @@ At least one camera SDK is required. The app auto-detects installed SDKs.
 
 #### Hikvision (MVS SDK)
 
-Download and install [Hikvision MVS](https://www.hikrobotics.com/en/machinevision) for Windows.
+Download and install [Hikvision MVS](https://www.hikrobotics.com/en/machinevision/service/download/?module=0) for Windows.
 Set the environment variable:
 ```
 MVCAM_COMMON_RUNENV=C:\Program Files (x86)\MVS\Development
@@ -43,43 +49,28 @@ The PVCAM runtime DLLs are bundled with the driver; no environment variable need
 ## Quick start
 
 ```
-# Browser-based GUI (recommended) — second camera
+# Browser-based GUI (recommended) — select camera from header bar
 python live_profiler_web.py --camera 1
 
-# Use synthetic data (no camera)
+# Use synthetic data (no camera needed)
 python live_profiler_web.py --demo
 
-# Desktop OpenCV GUI
-python live_profiler.py
-
-# Single-shot analysis
-python single_shot.py --camera --exposure 5000 --csv results.csv
-
-# List connected cameras
-python single_shot.py --list
+# Native desktop window instead of browser
+python live_profiler_web.py --native
 ```
 
-## M² beam quality measurement
-
-```
-# Interactive mode (move z-stage, press SPACE at each position)
-python m2_measurement.py --camera --wavelength 1064
-
-# From saved images with a positions file
-python m2_measurement.py images/*.bmp --positions z_positions.txt --wavelength 632.8
-```
+Open the URL printed in the terminal (typically `http://localhost:8080`).
 
 ## Beam metrics
 
 | Metric | Method |
 |--------|--------|
 | **Centroid** | Center-of-mass of the intensity distribution |
-| **D4σ width** | ISO 11146 second-moment (4σ) — model-free |
+| **D4σ width** | Second-moment (4σ) beam width |
 | **Gaussian fit** | 2D elliptical Gaussian via Levenberg-Marquardt — most robust for near-Gaussian beams |
 | **1/e² width** | Elliptical Gaussian half-widths on major/minor axes |
 | **FWHM** | Horizontal and vertical slice through centroid |
 | **Ellipticity** | Minor / major axis ratio (always ≤ 1) |
-| **M² factor** | Hyperbolic fit of beam width vs. z-position |
 
 ## Features (`live_profiler_web.py`)
 
@@ -108,7 +99,7 @@ python m2_measurement.py images/*.bmp --positions z_positions.txt --wavelength 6
 
 1. Start the app: `python live_profiler_web.py --camera 3` (omit `--camera` to pick from a list at runtime from the header bar)
 2. Click **Auto Exp** — exposure converges to ~90% of the sensor's dynamic range
-3. Block the laser, click **Capture** in Tools to capture a background frame at the same exposure, then unblock. Background subtraction is now active
+3. Block the laser, click **Bg** in Background to capture a background frame at the same exposure, then unblock. Background subtraction is now active
 4. If D4σ is noisy, set **Thr** (threshold, next to Background controls) to suppress residual background noise — e.g. 3–5 counts. This zeroes out low-level pixels *after* dark-frame subtraction and improves D4σ accuracy. Threshold max auto-adjusts to the camera's bit depth (255 @ 8-bit, 4095 @ 12-bit, 65535 @ 16-bit)
 5. The unit defaults to µm (pixel size auto-detected from camera model). Switch to px or mm with the dropdown next to Results
 6. Read beam widths from the Results panel. Switch the **metric dropdown** (D4σ / FWHM / 1/e²) to compare different width measures. Enable Gaussian fit in Settings → Analysis to see 1/e² and R²
@@ -129,38 +120,6 @@ The **Alignment** section records a reference beam for alignment and focus:
 - Pixel size is set in **Settings** → _Pixel size (µm)_
 - Known camera models (e.g. MV-CS200-10UM → 2.4 µm) are auto-detected; unknown models default to px units — set the pixel size manually in Settings
 
-### Single-shot analysis and CSV export
-
-For recorded measurements or batch processing:
-
-```
-# Capture one frame and save an annotated image
-python single_shot.py --camera --exposure 5000
-
-# Append results to a CSV log
-python single_shot.py --camera --csv beam_log.csv
-
-# Analyze a saved image
-python single_shot.py beam.bmp --dark dark_frame.bmp
-```
-
-### M² measurement
-
-See `python m2_measurement.py --help` for the full workflow.
-
-## Controls (`live_profiler.py`)
-
-| Key | Action |
-|-----|--------|
-| `q` / `Esc` | Quit |
-| `g` | Toggle Gaussian fitting |
-| `d` | Capture dark frame |
-| `s` | Save current frame as PNG |
-| `h` | Toggle help bar |
-| `i` | Print camera status |
-| Mouse drag | Select ROI |
-| Right-click | Reset ROI to full sensor |
-
 ## Project structure
 
 ```
@@ -170,18 +129,8 @@ beam_profiler/               # Core library
 ├── camera_hikvision.py      # Hikvision MVS backend
 ├── camera_photometrics.py   # Teledyne PVCAM backend
 ├── beam_analysis.py         # Centroid, Gaussian fit, D4σ, FWHM
-├── display.py               # OpenCV display rendering with overlays
-├── gui.py                   # OpenCV desktop GUI
-├── utils.py                 # Pixel format conversion utilities
-└── profiles/                # Reusable beam model functions
-    ├── gaussian.py
-    ├── general.py
-    └── top_hat.py
+└── utils.py                 # Pixel format conversion utilities
 live_profiler_web.py         # NiceGUI browser-based profiler (primary UI)
-live_profiler.py             # OpenCV desktop profiler
-single_shot.py               # Single-frame analysis + report
-m2_measurement.py            # M² beam quality via z-scan
-camera_sdk_ref/              # Third-party SDK samples (git-ignored)
 ```
 
 ## License

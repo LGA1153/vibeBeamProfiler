@@ -16,8 +16,8 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(__file__))
 
-from beam_profiler.camera import (CameraManager, enumerate_all_devices,
-                                   get_camera_class, available_backends)
+from beam_profiler.camera import (enumerate_all_devices, get_camera_class,
+                                   available_backends)
 from beam_profiler.beam_analysis import analyze_frame
 
 # ---------------------------------------------------------------------------

@@ -1,7 +1,7 @@
 [project]
 name = "vibebeamprofiler"
 version = "0.1.0"
-description = "Laser Beam Quality Profiler — multi-camera beam analysis tool"
+description = "Low-cost laser beam profiler using industrial cameras. 低成本工业相机光束分析仪. Browser GUI, D4σ, Gaussian fit, alignment tools. Supports Hikvision & Teledyne sCMOS."
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.22",
