@@ -254,17 +254,24 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             else:
                 small = frame
 
-            # Match dark frame: crop to ROI then resize to analysis size
+            # Match dark frame to the current camera frame before analysis.
+            # Most SDKs already return ROI-sized frames; only crop when the
+            # saved background is still a full-sensor image.
             dark = state['dark_frame']
             if dark is not None:
-                roi = state.get('_roi')
-                if roi is not None:
-                    ox, oy, rw, rh = roi
-                    h_dark, w_dark = dark.shape
-                    if ox + rw <= w_dark and oy + rh <= h_dark:
-                        dark = dark[oy:oy+rh, ox:ox+rw]
-                    else:
-                        # Dark frame smaller than current ROI — invalid
+                if dark.shape[:2] != frame.shape[:2]:
+                    roi = state.get('_roi')
+                    cropped = False
+                    if roi is not None:
+                        ox, oy, rw, rh = roi
+                        h_dark, w_dark = dark.shape[:2]
+                        frame_h, frame_w = frame.shape[:2]
+                        roi_matches_frame = (rw, rh) == (frame_w, frame_h)
+                        roi_fits_dark = ox + rw <= w_dark and oy + rh <= h_dark
+                        if roi_matches_frame and roi_fits_dark:
+                            dark = dark[oy:oy+rh, ox:ox+rw]
+                            cropped = True
+                    if not cropped and dark.shape[:2] != frame.shape[:2]:
                         state['dark_frame'] = None
                         bg_status.set_text('Bg: OFF')
                         dark = None
