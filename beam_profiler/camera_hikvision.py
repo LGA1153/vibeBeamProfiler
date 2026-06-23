@@ -359,12 +359,17 @@ class HikvisionCamera(BaseCamera):
         if not self._streaming:
             return
         self._exit = True
-        if self._thread and self._thread.is_alive():
-            self._force_stop_thread(self._thread)
-            self._thread.join(timeout=2.0)
-        self._thread = None
         if self._cam:
-            self._cam.MV_CC_StopGrabbing()
+            try:
+                self._cam.MV_CC_StopGrabbing()
+            except Exception:
+                pass
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+            if self._thread.is_alive():
+                self._force_stop_thread(self._thread)
+                self._thread.join(timeout=1.0)
+        self._thread = None
         self._streaming = False
 
     # ==================================================================

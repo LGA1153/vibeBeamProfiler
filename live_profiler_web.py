@@ -10,7 +10,7 @@ Usage:
   python live_profiler_web.py --native     # desktop window instead of browser
 """
 
-import sys, os, time, math, asyncio
+import sys, os, time, math, asyncio, atexit
 
 import numpy as np
 
@@ -365,7 +365,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                            on_click=lambda: state.get('_toggle_settings', lambda: None)()
                            ).props('dense').tooltip('Settings')
                 ui.button('Quit', icon='power_settings_new', color='negative',
-                           on_click=lambda: os._exit(0)).props('dense')
+                           on_click=lambda: state.get('_quit', lambda: None)()
+                           ).props('dense')
 
     # ====== Settings panel (hidden by default, toggled from header) ======
     settings_panel = ui.card().classes('w-full q-px-md q-py-sm')
@@ -1334,7 +1335,36 @@ def main():
         'demo': demo,
         'camera_index': camera_index,
         '_panel_measured': False,
+        '_cleanup_done': False,
     }
+
+    def cleanup_camera():
+        if shared.get('_cleanup_done'):
+            return
+        shared['_cleanup_done'] = True
+        mgr = shared.get('mgr')
+        if mgr:
+            try:
+                mgr.stop_streaming()
+            except Exception as e:
+                print(f'Camera stop failed during shutdown: {e}')
+            try:
+                mgr.close()
+            except Exception as e:
+                print(f'Camera close failed during shutdown: {e}')
+            shared['mgr'] = None
+        for name in available_backends():
+            try:
+                get_camera_class(name).finalize_sdk()
+            except Exception:
+                pass
+
+    atexit.register(cleanup_camera)
+
+    def quit_app():
+        app.shutdown()
+
+    shared['_quit'] = quit_app
 
     @app.on_startup
     def init_camera():
@@ -1367,15 +1397,7 @@ def main():
 
     @app.on_shutdown
     def shutdown():
-        mgr = shared.get('mgr')
-        if mgr:
-            mgr.stop_streaming()
-            mgr.close()
-        for name in available_backends():
-            try:
-                get_camera_class(name).finalize_sdk()
-            except Exception:
-                pass
+        cleanup_camera()
 
     @app.on_connect
     async def on_connect(client):
