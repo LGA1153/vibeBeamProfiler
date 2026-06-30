@@ -79,7 +79,7 @@ python live_profiler_web.py --native
 | 区域 | 控制项 |
 |------|--------|
 | **Results** | 指标下拉 (D4σ / FWHM / 1/e²) + 单位选择。显示质心、长/短轴、旋转角 θ、椭圆率、峰值、总功率、R²（仅高斯拟合）。 |
-| **Alignment** | Set Ref 记录当前光束的质心 + 宽度 + 峰值。Delta (Δ) 实时显示与参考的偏差——位置、尺寸、角度——适用于双光束对准和焦点寻找。Target X/Y 可放置手动十字准线。 |
+| **Alignment** | Set Ref 记录当前光束的质心 + 宽度 + 峰值。Delta (Δ) 实时显示与参考的偏差——位置、尺寸、角度——适用于双光束对准和焦点寻找。Overlay 下拉菜单可切换大字显示 ΔXY、ΔSize 或 Δθ。Target X/Y 可放置手动十字准线。 |
 | **Camera** | Exp (us) + Auto Exp — 曝光控制，自动曝光至约 90% 动态范围 |
 | **Background** | Bg 采集 / Clr 清除本底。Thr（阈值）在本底扣除*之后*将低于阈值的像素归零——抑制残余噪声，提升 D4σ 和质心精度。 |
 | **FPS** | 相机 / UI / 绘图帧率 |
@@ -110,6 +110,7 @@ python live_profiler_web.py --native
 - **位置对准：** 切换到第二个光束——Delta (Δ) 行实时显示位移 (Δx, Δy) 和尺寸差异 (ΔMaj, ΔMin, Δθ)。调整直到所有 delta 趋近于零。
 - **焦点寻找：** 在调好焦的光束上 Set Ref，然后调节焦点——观察 ΔMaj/ΔMin 以最小化光斑尺寸。
 - **手动目标：** 输入 Target X/Y 坐标放置固定十字准线。
+- **Overlay 模式：** 在 Alignment 区使用 overlay 下拉菜单选择图像上的大字内容：ΔXY、ΔSize 或 Δθ。手动目标只定义位置，因此 ΔSize 和 Δθ 会显示 N/A。
 - 点击 **Clear** 移除参考。Delta 字体大小可在 **Settings → Analysis** → _Delta font_ 中调整。
 
 ### 物理单位测量

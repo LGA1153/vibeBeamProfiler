@@ -155,6 +155,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 'status_text': '',
                 'pixel_size_um': 2.4,
                 'display_unit': 'px',
+                'delta_overlay_mode': 'position',
                 'threshold': 0.0,
                 '_thresh_max': 255,
                 '_latest_result': None,  # thread-safe analysis cache
@@ -195,7 +196,9 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             'cmap': 'inferno',
             'fps': 0.0, 'fps_samples': [], 'last_fps_update': time.time(),
             'frame_times': [], 'status_text': '',
+            'delta_overlay_mode': 'position',
         }
+    state.setdefault('delta_overlay_mode', 'position')
 
     # ---- FPS tracker (real camera frames, not display refresh) ----
     state['_frame_count'] = 0
@@ -614,6 +617,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 ui.separator()
 
                 # ====================== Alignment ========================
+                state.setdefault('delta_overlay_mode', 'position')
                 with ui.row().classes('items-center gap-1'):
                     ui.label('Alignment').classes('text-subtitle2 text-bold')
                 align_labels = {}
@@ -635,6 +639,15 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                                           on_click=snap_overlay).props('flat dense')
                     ui.button('Clear', icon='clear',
                               on_click=clear_snap).props('flat dense')
+                    ui.label('Overlay:').classes('text-caption text-grey')
+                    delta_overlay_select = ui.select(
+                        options={'position': 'ΔXY', 'size': 'ΔSize', 'theta': 'Δθ'},
+                        value=state['delta_overlay_mode'],
+                    ).classes('w-24').props('dense options-dense')
+                    delta_overlay_select.on('update:model-value',
+                                            lambda: state.update({
+                                                'delta_overlay_mode': delta_overlay_select.value
+                                            }))
                     ui.label('Target:').classes('text-caption text-grey')
                     ref_x_input = ui.number('X', value=None, min=0,
                                             format='%.0f').classes('w-16')
@@ -927,6 +940,52 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             mgr.set_exposure(float(state['exposure_us']))
             mgr.set_gain(float(state['gain_db']))
 
+    def _format_delta_overlay_text(result, snap):
+        unit = state.get('display_unit', 'px')
+        factor = state.get('pixel_size_um', 2.4)
+        unit_label = 'µm' if unit == 'um' else unit
+
+        def _conv(val_px):
+            if unit == 'px':
+                return val_px
+            return val_px * (factor if unit == 'um' else factor / 1000.0)
+
+        mode = state.get('delta_overlay_mode', 'position')
+        metric = state.get('display_metric', 'D4σ')
+        show_gauss = state.get('do_gaussian', False)
+
+        if mode == 'size':
+            if snap.get('_manual'):
+                return 'ΔSize N/A'
+            if metric == 'FWHM':
+                dx = result.fwhm_x - snap['fwhm_x']
+                dy = result.fwhm_y - snap['fwhm_y']
+                return f'ΔFWHM X/Y {_conv(dx):+.1f}, {_conv(dy):+.1f} {unit_label}'
+            if metric == '1/e²' and show_gauss:
+                dmaj = result.gauss_wx - snap['gauss_wx']
+                dmin = result.gauss_wy - snap['gauss_wy']
+            else:
+                dmaj = result.d4sigma_wx - snap['d4sigma_wx']
+                dmin = result.d4sigma_wy - snap['d4sigma_wy']
+            return f'ΔMaj/Min {_conv(dmaj):+.1f}, {_conv(dmin):+.1f} {unit_label}'
+
+        if mode == 'theta':
+            if snap.get('_manual'):
+                return 'Δθ N/A'
+            if metric == '1/e²' and show_gauss:
+                t_cur = result.gauss_theta
+                t_ref = snap['gauss_theta']
+            else:
+                t_cur = result.d4sigma_theta
+                t_ref = snap['d4sigma_theta']
+            diff = abs((t_cur - t_ref) % math.pi)
+            dt = min(diff, math.pi - diff)
+            return f'Δθ {math.degrees(dt):.1f}°'
+
+        dx = result.centroid_x - snap['centroid_x']
+        dy = result.centroid_y - snap['centroid_y']
+        return f'ΔXY {_conv(dx):+.1f}, {_conv(dy):+.1f} {unit_label}'
+
     def _save_config():
         mgr = state.get('mgr')
         if mgr:
@@ -1059,17 +1118,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                                    cross='magenta', ellipse_c='magenta',
                                    axis_c='magenta', width='1.5')
             svg += make_svg_overlay(scaled, ds_w, ds_h)
-            # Displacement from snap centroid (in current unit)
-            dx = result.centroid_x - snap['centroid_x']
-            dy = result.centroid_y - snap['centroid_y']
-            unit = state.get('display_unit', 'px')
-            factor = state.get('pixel_size_um', 2.4)
-            ulabel = 'µm' if unit == 'um' else unit
-            dx_c, dy_c = dx, dy
-            if unit != 'px':
-                dx_c = dx * (factor if unit == 'um' else factor / 1000.0)
-                dy_c = dy * (factor if unit == 'um' else factor / 1000.0)
-            delta_text = (f'Δ {dx_c:+.1f} , {dy_c:+.1f} {ulabel}')
+            delta_text = _format_delta_overlay_text(result, snap)
             fs = state.get('delta_font', 84)
             svg += (f'<text x="12" y="{fs * 1.2}" font-size="{fs}" font-weight="bold" '
                     f'fill="white" stroke="black" stroke-width="3" '
