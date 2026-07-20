@@ -12,6 +12,7 @@ Usage:
 """
 
 import sys, os, time, math, asyncio, atexit, argparse, socket
+from pathlib import Path
 
 import numpy as np
 
@@ -28,6 +29,10 @@ from beam_profiler.beam_analysis import analyze_frame
 COLORMAPS = ['inferno', 'viridis', 'plasma', 'magma', 'gray', 'hot', 'jet']
 _CM_CACHE = {}
 
+PROJECT_ROOT = Path(__file__).resolve().parent
+RUNTIME_DIR = PROJECT_ROOT / 'runtime'
+CAMERA_CONFIG_FILENAME = 'camera_config.cfg'
+
 # Camera model → pixel size (µm).  Models not listed here default to 2.4 µm
 # and the user must set the correct value in Settings.
 PIXEL_SIZE_UM = {
@@ -41,6 +46,45 @@ PIXEL_SIZE_UM = {
 RECONNECT_ATTEMPT_DELAYS = (0.0, 5.0, 15.0, 30.0, 60.0)
 _DEFAULT_WEB_PORT = 8080
 _WEB_PORT_SCAN_LIMIT = 100
+
+
+def _camera_config_path(create_parent: bool = False) -> Path:
+    """Return the local camera-config path, creating runtime/ on request."""
+    if create_parent:
+        RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    return RUNTIME_DIR / CAMERA_CONFIG_FILENAME
+
+
+def _save_camera_config(manager) -> Path:
+    """Save the SDK feature file under runtime/ or raise on failure."""
+    path = _camera_config_path(create_parent=True)
+    was_streaming = bool(getattr(manager, 'is_streaming', False))
+    if was_streaming:
+        manager.stop_streaming()
+    try:
+        if manager.save_config(str(path)) is False:
+            raise RuntimeError('camera SDK rejected the config save')
+    finally:
+        if was_streaming:
+            manager.start_streaming()
+    return path
+
+
+def _load_camera_config(manager) -> Path:
+    """Load the runtime SDK feature file or raise with a precise reason."""
+    path = _camera_config_path()
+    if not path.is_file():
+        raise FileNotFoundError(f'camera config not found: {path}')
+    was_streaming = bool(getattr(manager, 'is_streaming', False))
+    if was_streaming:
+        manager.stop_streaming()
+    try:
+        if manager.load_config(str(path)) is False:
+            raise RuntimeError('camera SDK rejected the config load')
+    finally:
+        if was_streaming:
+            manager.start_streaming()
+    return path
 
 
 def _camera_log(message: str):
@@ -1581,15 +1625,31 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
 
     def _save_config():
         mgr = state.get('mgr')
-        if mgr:
-            mgr.save_config('camera_config.cfg')
-            ui.notify('Config saved to camera_config.cfg', type='positive')
+        if not mgr:
+            return
+        try:
+            path = _save_camera_config(mgr)
+        except Exception as exc:
+            print(f'[config] save failed: {exc}', flush=True)
+            ui.notify('Config save failed; see terminal for details',
+                      type='negative')
+            return
+        ui.notify(f'Config saved to {path.relative_to(PROJECT_ROOT)}',
+                  type='positive')
 
     def _load_config():
         mgr = state.get('mgr')
-        if mgr:
-            mgr.load_config('camera_config.cfg')
-            ui.notify('Config loaded from camera_config.cfg', type='positive')
+        if not mgr:
+            return
+        try:
+            path = _load_camera_config(mgr)
+        except Exception as exc:
+            print(f'[config] load failed: {exc}', flush=True)
+            ui.notify('Config load failed; see terminal for details',
+                      type='negative')
+            return
+        ui.notify(f'Config loaded from {path.relative_to(PROJECT_ROOT)}',
+                  type='positive')
 
     exp_input.on('blur', on_exp_input)
     gain_input.on('blur', on_gain_input)

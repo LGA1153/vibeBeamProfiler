@@ -79,6 +79,131 @@ automatically unless `--port` is specified.
 | **FWHM** | Horizontal and vertical slice through centroid |
 | **Ellipticity** | Minor / major axis ratio (always ≤ 1) |
 
+## Calculation definitions and processing pipeline
+
+This section distinguishes the intended measurement contract from the current
+implementation. Known deviations are tracked in [KNOWN_ISSUES.md](KNOWN_ISSUES.md)
+and are not hidden by the documentation.
+
+### Data, coordinates, and units
+
+- A camera frame is a 2D array of ADC counts. Supported MVS monochrome formats
+  preserve their native count values and enter the application as `float32`.
+- Non-monochrome MVS formats use a best-effort SDK conversion to Mono8. Bayer
+  sampling and wavelength-dependent color response are not calibrated; see
+  `WARN-001`.
+- `x` is the image column, `y` is the image row, and the top-left pixel of the
+  active ROI is local coordinate `(0, 0)`.
+- Core positions and widths are in pixels. The UI multiplies them by pixel pitch
+  for µm and by pixel pitch / 1000 for mm. These physical units describe the
+  **camera sensor plane only**; no imaging magnification is included.
+- Known camera models use the `PIXEL_SIZE_UM` table. Unknown models initially
+  display px; the current hidden 2.4 µm fallback is tracked as `CAL-001`.
+
+### Per-frame processing order
+
+For each new camera frame, the live analysis worker performs these steps:
+
+1. Read the newest raw frame and its frame number. A frame number already
+   analyzed is skipped.
+2. If the frame is wider than **Analysis resolution** (512 px by default), resize
+   it with OpenCV `INTER_AREA` while preserving aspect ratio.
+3. Match the saved dark frame to the acquisition: use it directly when shapes
+   match, crop a full-sensor dark frame to the current ROI when possible, then
+   resize it to the analysis shape with `INTER_AREA`. An incompatible dark frame
+   is cleared.
+4. Convert the analysis image to `float64`, replace NaN and ±Inf with zero, and
+   clamp negative input values to zero.
+5. If a dark frame is active, subtract it pixel by pixel and clamp negative
+   residuals to zero.
+6. Apply the user threshold in absolute ADC counts: values below the threshold
+   become zero.
+7. Calculate centroid, D4σ, horizontal/vertical FWHM, profiles, Peak, Power, and
+   optionally the 2D Gaussian fit from this processed analysis image.
+8. When live analysis was resized, multiply positions and widths by the spatial
+   scale to map them back to raw-frame/ROI pixel coordinates.
+9. Display the raw full-resolution frame and build the histogram from that raw
+   frame. X/Y profile source currently changes depending on whether analysis was
+   resized; see `DATA-001`.
+
+Dark capture averages up to 10 acquired frames. It is physically comparable only
+while exposure, gain, readout mode, pixel format, ROI, and relevant camera state
+remain compatible. The current missing warning for ordinary setting changes is
+tracked as `WARN-002`.
+
+### Mathematical definitions
+
+Let the processed analysis image be `I(x, y)` and let
+`P = Σx,y I(x, y)`.
+
+**Centroid.** For nonzero `P`, the first-moment centroid is
+
+```text
+cx = Σ(x I) / P
+cy = Σ(y I) / P
+```
+
+If `P` is zero, the implementation returns the geometric image center.
+
+**D4σ.** The implementation forms the intensity-weighted central covariance
+matrix
+
+```text
+C = [[Σ((x-cx)² I)/P, Σ((x-cx)(y-cy) I)/P],
+     [Σ((x-cx)(y-cy) I)/P, Σ((y-cy)² I)/P]]
+```
+
+The intended major/minor diameters are `4√λmajor` and `4√λminor`, where the
+λ values are the eigenvalues of `C`. The current return order does not satisfy
+that major-first contract; see `CALC-001`.
+
+**FWHM.** The algorithm rounds the centroid to a pixel, takes the horizontal row
+and vertical column through that pixel, and defines half height as
+`(slice_max + slice_min) / 2`. It uses the first and last samples at or above
+half height and linearly interpolates both outer crossings. FWHM is therefore
+reported as X/Y slice width, not as ellipse major/minor width.
+
+**2D Gaussian.** The optional fit uses
+
+```text
+I_fit = A exp(-(a dx² + 2b dx dy + c dy²)) + offset
+```
+
+with a Levenberg-Marquardt fit initialized from centroid and second moments. If
+the long dimension exceeds 256 px, the fitter samples every
+`max_dimension // 256` pixels; dimensions from 257 through 511 therefore still
+use stride 1. It skips weak signals when peak `< 20` counts or peak `< 3 ×` the
+image median. Fit failure falls back to the moment estimate with `R² = 0`. The
+current Gaussian widths are `2σ`, i.e. 1/e² radii/half-widths; the target UI
+contract is an explicitly labelled full diameter (`CALC-004`).
+
+**Ellipticity.** The displayed value is the smaller D4σ width divided by the
+larger one, or 1 when both widths are zero.
+
+**Angle.** Internally, Gaussian and D4σ angles are radians. The target UI
+convention is degrees, 0° horizontal to the right, positive clockwise in image
+coordinates, normalized to `[0°, 180°)`. Current absolute-angle labels are not
+fully converted or normalized; see `CALC-002`.
+
+### Peak, Power, display, and limitations
+
+- The intended `Peak` is the maximum raw full-resolution ADC count, suitable for
+  saturation awareness. The current value is taken from the processed,
+  potentially resized analysis image (`CALC-003`).
+- `Power` is an arbitrary-unit integrated image signal, not watts or joules. It
+  is not normalized for exposure, gain, quantum efficiency, wavelength, or
+  repetition rate. The current value is the thresholded analysis-image sum and
+  is not corrected for resize area, so it can change with Threshold and Analysis
+  resolution (`CALC-003`).
+- The main image and histogram show raw counts even when background subtraction
+  and thresholding affect the reported measurements.
+- Saturation and beam clipping at an ROI/sensor edge can bias every metric,
+  especially D4σ. Automatic warnings are not implemented yet (`WARN-003`).
+- For pulsed beams, the user is responsible for trigger synchronization,
+  repetition rate, and choosing an exposure that integrates an appropriate
+  number of pulses. The program does not align exposure to pulse periods.
+- Compare Peak and Power only under compatible camera and analysis settings.
+
 ## Features (`live_profiler_web.py`)
 
 **Header bar:** Camera selector (brand, index, serial) + Refresh · Reconnect · connection status · Settings toggle · Quit
@@ -100,7 +225,7 @@ automatically unless `--port` is specified.
 | **Profiles / Histogram** | Collapsible X/Y slice profiles and intensity histogram |
 
 **Settings panel** (toggle via header ⚙ button, 4 tabs):
-- **Camera:** pixel format, readout config (sCMOS), gain, exposure limits, config save/load
+- **Camera:** pixel format, readout config (sCMOS), gain, exposure limits, config save/load (`runtime/camera_config.cfg`; acquisition pauses briefly during the SDK operation; see `STATE-001` for the current post-load UI synchronization limitation)
 - **ROI:** center CX/CY + W/H in px, validated against sensor
 - **Display:** colormap, max px
 - **Analysis:** compute checkboxes (D4σ, FWHM, Gaussian fit), analysis resolution, pixel size, delta font
@@ -143,7 +268,11 @@ beam_profiler/               # Core library
 ├── camera_photometrics.py   # Teledyne PVCAM backend
 ├── beam_analysis.py         # Centroid, Gaussian fit, D4σ, FWHM
 └── utils.py                 # Pixel format conversion utilities
+tests/                       # Standard-library unittest suite
 live_profiler_web.py         # NiceGUI browser-based profiler (primary UI)
+AGENTS.md                    # Agent-only repository contract
+KNOWN_ISSUES.md              # Confirmed gaps; not an autonomous backlog
+runtime/                     # Ignored local configs, captures, exports, logs
 ```
 
 ## License
