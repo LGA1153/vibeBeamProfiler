@@ -7,10 +7,11 @@ Usage:
   python live_profiler_web.py              # connect first camera
   python live_profiler_web.py --camera 3   # specific camera index
   python live_profiler_web.py --demo       # synthetic data, no camera needed
+  python live_profiler_web.py --port 8090  # use a specific server port
   python live_profiler_web.py --native     # desktop window instead of browser
 """
 
-import sys, os, time, math, asyncio, atexit
+import sys, os, time, math, asyncio, atexit, argparse, socket
 
 import numpy as np
 
@@ -38,6 +39,8 @@ PIXEL_SIZE_UM = {
 }
 
 RECONNECT_ATTEMPT_DELAYS = (0.0, 5.0, 15.0, 30.0, 60.0)
+_DEFAULT_WEB_PORT = 8080
+_WEB_PORT_SCAN_LIMIT = 100
 
 
 def _camera_log(message: str):
@@ -1957,13 +1960,82 @@ def _update_profiles(result, xy_plot, factor=1.0, plabel='px'):
 # Entry point
 # ---------------------------------------------------------------------------
 
-def main():
-    import argparse
+class _PortSelectionError(RuntimeError):
+    """Raised when no acceptable server port can be selected."""
+
+
+def _parse_port(value: str) -> int:
+    """Parse and validate a TCP port for argparse."""
+    try:
+        port = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError('port must be an integer') from exc
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError('port must be between 1 and 65535')
+    return port
+
+
+def _port_is_available(host: str, port: int) -> bool:
+    """Return whether *host:port* can be bound exclusively."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            # On Windows a wildcard bind can otherwise coexist with a listener
+            # bound specifically to 127.0.0.1, causing the browser to open the
+            # other service even though Uvicorn appears to start successfully.
+            if os.name == 'nt' and hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+                probe.setsockopt(
+                    socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            probe.bind((host, port))
+    except OSError:
+        return False
+    return True
+
+
+def _select_server_port(requested_port: int | None, native: bool) -> int | None:
+    """Choose a server port according to the command-line conflict policy."""
+    if requested_port is None and native:
+        return None  # keep NiceGUI's automatic native-mode port selection
+
+    host = '127.0.0.1' if native else '0.0.0.0'
+    if requested_port is not None:
+        if _port_is_available(host, requested_port):
+            return requested_port
+        raise _PortSelectionError(
+            f'port {requested_port} is already in use; stop the other service '
+            'or choose a different --port')
+
+    for port in range(_DEFAULT_WEB_PORT,
+                      _DEFAULT_WEB_PORT + _WEB_PORT_SCAN_LIMIT):
+        if _port_is_available(host, port):
+            return port
+    last_port = _DEFAULT_WEB_PORT + _WEB_PORT_SCAN_LIMIT - 1
+    raise _PortSelectionError(
+        f'no free port found in {_DEFAULT_WEB_PORT}-{last_port}; '
+        'choose a port with --port')
+
+
+def _build_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description='Laser Beam Profiler — NiceGUI')
     parser.add_argument('--demo', action='store_true', help='Synthetic data (no camera)')
     parser.add_argument('--camera', type=int, default=0, help='Camera index (default: 0)')
     parser.add_argument('--native', action='store_true', help='Desktop window mode')
+    parser.add_argument(
+        '--port', type=_parse_port, default=None,
+        help='Server port (default: first available port from 8080 to 8179)')
+    return parser
+
+
+def main():
+    parser = _build_argument_parser()
     args = parser.parse_args()
+
+    try:
+        server_port = _select_server_port(args.port, args.native)
+    except _PortSelectionError as exc:
+        parser.error(str(exc))
+    if (not args.native and args.port is None
+            and server_port != _DEFAULT_WEB_PORT):
+        print(f'Port {_DEFAULT_WEB_PORT} is in use; using {server_port} instead.')
 
     camera_index = args.camera
     demo = args.demo
@@ -2117,6 +2189,7 @@ def main():
     ui.run(
         title='Laser Beam Profiler',
         native=args.native,
+        port=server_port,
         dark=False,
         reload=False,
         show=True,

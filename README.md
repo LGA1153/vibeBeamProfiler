@@ -55,11 +55,18 @@ python live_profiler_web.py --camera 1
 # Use synthetic data (no camera needed)
 python live_profiler_web.py --demo
 
+# Use a specific server port
+python live_profiler_web.py --port 8090
+
 # Native desktop window instead of browser
 python live_profiler_web.py --native
 ```
 
-Open the URL printed in the terminal (typically `http://localhost:8080`).
+Open the URL printed in the terminal (typically `http://localhost:8080`). If
+port 8080 is busy, browser mode automatically tries ports 8081 through 8179.
+An explicitly specified `--port` is used strictly and reports an error if it
+is already occupied. Native mode continues to choose an available port
+automatically unless `--port` is specified.
 
 ## Beam metrics
 

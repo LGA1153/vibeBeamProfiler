@@ -53,11 +53,17 @@ python live_profiler_web.py --camera 1
 # 使用合成数据（无需相机）
 python live_profiler_web.py --demo
 
+# 使用指定的服务器端口
+python live_profiler_web.py --port 8090
+
 # 原生桌面窗口（而非浏览器）
 python live_profiler_web.py --native
 ```
 
-打开终端中打印的 URL（通常为 `http://localhost:8080`）。
+打开终端中打印的 URL（通常为 `http://localhost:8080`）。如果 8080 已被
+占用，浏览器模式会自动依次尝试 8081 至 8179。显式指定的 `--port` 会被
+严格使用，如果该端口已被占用，程序将直接报告错误。未指定 `--port` 时，
+原生模式仍会自动选择空闲端口。
 
 ## 光束指标
 
