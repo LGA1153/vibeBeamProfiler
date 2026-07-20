@@ -96,6 +96,7 @@ MV_GENTL_GIGE_DEVICE = 0x00000040
 MV_GENTL_CAMERALINK_DEVICE = 0x00000080
 MV_GENTL_CXP_DEVICE = 0x00000100
 MV_GENTL_XOF_DEVICE = 0x00000200
+MV_E_NODATA = 0x80000007
 
 _TRANSPORT_NAMES = {
     MV_GIGE_DEVICE: "GigE",
@@ -350,8 +351,11 @@ class HikvisionCamera(BaseCamera):
         self._exit = False
         ret = self._cam.MV_CC_StartGrabbing()
         if ret != 0:
+            self._record_acquisition_error(
+                f"StartGrabbing failed: 0x{ret:08X}")
             raise CameraError(f"StartGrabbing failed: 0x{ret:08X}")
         self._streaming = True
+        self._mark_stream_started()
         self._thread = threading.Thread(target=self._grab_loop, daemon=True)
         self._thread.start()
 
@@ -937,26 +941,27 @@ class HikvisionCamera(BaseCamera):
         while not self._exit:
             ret = self._cam.MV_CC_GetImageBuffer(st_frame, 500)
             if ret != 0 or st_frame.pBufAddr is None:
+                if ret not in (MV_OK, MV_E_NODATA):
+                    self._record_acquisition_error(
+                        f"GetImageBuffer failed: 0x{ret:08X}")
                 continue
             try:
                 fi = st_frame.stFrameInfo
                 np_frame = self._convert_frame_to_numpy(st_frame)
                 if np_frame is None:
                     continue
-                with self._lock:
-                    self._latest_frame = np_frame
-                    self._latest_frame_info = {
-                        "width": fi.nWidth,
-                        "height": fi.nHeight,
-                        "pixel_type": fi.enPixelType,
-                        "frame_num": fi.nFrameNum,
-                        "timestamp": fi.nDevTimeStampHigh * (2 ** 32) + fi.nDevTimeStampLow,
-                        "exposure": fi.fExposureTime,
-                        "gain": fi.fGain,
-                        "lost_packets": fi.nLostPacket,
-                    }
-                    self._frame_count += 1
-                self._new_frame_event.set()
+                self._publish_frame(np_frame, {
+                    "width": fi.nWidth,
+                    "height": fi.nHeight,
+                    "pixel_type": fi.enPixelType,
+                    "frame_num": fi.nFrameNum,
+                    "timestamp": fi.nDevTimeStampHigh * (2 ** 32) + fi.nDevTimeStampLow,
+                    "exposure": fi.fExposureTime,
+                    "gain": fi.fGain,
+                    "lost_packets": fi.nLostPacket,
+                })
+            except Exception as exc:
+                self._record_acquisition_error(exc)
             finally:
                 self._cam.MV_CC_FreeImageBuffer(st_frame)
 

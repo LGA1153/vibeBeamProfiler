@@ -16,8 +16,8 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(__file__))
 
-from beam_profiler.camera import (enumerate_all_devices, get_camera_class,
-                                   available_backends)
+from beam_profiler.camera import (enumerate_all_devices_with_errors,
+                                   get_camera_class, available_backends)
 from beam_profiler.beam_analysis import analyze_frame
 
 # ---------------------------------------------------------------------------
@@ -36,6 +36,69 @@ PIXEL_SIZE_UM = {
     'Prime 95B': 11.0,
     'Prime BSI': 6.5,
 }
+
+RECONNECT_ATTEMPT_DELAYS = (0.0, 5.0, 15.0, 30.0, 60.0)
+
+
+def _camera_log(message: str):
+    """Write a timestamped camera recovery message to the shell."""
+    timestamp = time.strftime('%Y-%m-%d %H:%M:%S')
+    print(f'{timestamp} [camera] {message}', flush=True)
+
+
+def camera_stale_timeout(exposure_us: float) -> float:
+    """Return a conservative no-frame timeout for the current exposure."""
+    return max(5.0, 2.0 * max(float(exposure_us), 0.0) / 1_000_000.0 + 2.0)
+
+
+def acquisition_fault_reason(health, exposure_us: float,
+                             now: float | None = None) -> str | None:
+    """Return a user-facing fault reason, or ``None`` while healthy."""
+    now = time.monotonic() if now is None else now
+    if not health.is_open:
+        return 'camera handle is closed'
+    if not health.is_streaming:
+        return 'acquisition is not running'
+    if not health.thread_alive:
+        return 'acquisition thread stopped'
+    if health.last_error and health.consecutive_errors >= 3:
+        return health.last_error
+    reference = health.last_frame_time or health.stream_started_time
+    if reference is not None and now - reference > camera_stale_timeout(exposure_us):
+        return f'no new frame for {now - reference:.1f} s'
+    return None
+
+
+def find_device_by_stable_id(devices, stable_id):
+    """Return the unique device matching *stable_id*, or ``None``."""
+    if not stable_id:
+        return None
+    matches = [device for device in devices if device.stable_id == stable_id]
+    return matches[0] if len(matches) == 1 else None
+
+
+def camera_snapshot_compatible(snapshot: dict, status) -> bool:
+    """Check whether saved image-dependent state is safe to reuse."""
+    roi = snapshot.get('roi')
+    if roi and tuple(roi) != (
+            status.offset_x, status.offset_y, status.width, status.height):
+        return False
+    pixel_format = snapshot.get('pixel_format')
+    if pixel_format and pixel_format != status.pixel_format:
+        return False
+    bit_depth = snapshot.get('bit_depth')
+    if bit_depth and status.bit_depth and bit_depth != status.bit_depth:
+        return False
+    dark_frame = snapshot.get('dark_frame')
+    if dark_frame is not None and dark_frame.shape[:2] != (status.height, status.width):
+        return False
+    return True
+
+
+def _device_label(device) -> str:
+    return (f"[{device.backend}] #{device.index}: {device.model} "
+            f"(S/N:{device.serial or 'unknown'})")
+
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
@@ -131,7 +194,18 @@ def make_svg_overlay(result, img_w: int, img_h: int,
 def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = None):
     """Build UI widgets. Camera must be already opened via on_startup."""
 
-    from nicegui import ui
+    from nicegui import context, run, ui
+
+    page_client = context.client
+
+    def _notify(message, *, type='info'):
+        """Send a notification safely from UI timers/background tasks."""
+        try:
+            with page_client:
+                ui.notify(message, type=type)
+        except Exception as exc:
+            # Notifications are advisory and must never abort camera recovery.
+            _camera_log(f'UI notification skipped: {exc}')
 
     # If shared state provided, use it; otherwise create local (for standalone test)
     if shared is not None:
@@ -152,7 +226,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 'fps': 0.0,
                 'last_fps_update': time.time(),
                 'frame_times': [],
-                'status_text': '',
+                'status_text': state.get('status_text', ''),
                 'pixel_size_um': 2.4,
                 'display_unit': 'px',
                 'delta_overlay_mode': 'position',
@@ -160,6 +234,11 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 '_thresh_max': 255,
                 '_latest_result': None,  # thread-safe analysis cache
                 '_latest_frame': None,
+                'connection_state': state.get(
+                    'connection_state',
+                    'demo' if state['demo'] else
+                    ('connected' if state.get('mgr') else 'disconnected')),
+                'connection_error': state.get('connection_error', ''),
             })
         mgr = state.get('mgr')
         if mgr and not state.get('_initialized'):
@@ -173,6 +252,13 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 f"{st.device_model} | {st.width}x{st.height} | "
                 f"{st.pixel_format} | {st.transport}"
             )
+            state['_roi'] = (st.offset_x, st.offset_y, st.width, st.height)
+            state['_pixel_format'] = st.pixel_format
+            state['_bit_depth'] = st.bit_depth or 8
+            try:
+                state['_readout_config'] = mgr.get_readout_config()
+            except Exception:
+                state['_readout_config'] = {}
             # Look up pixel size from camera model
             ps = PIXEL_SIZE_UM.get(st.device_model)
             if ps is not None:
@@ -199,6 +285,16 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             'delta_overlay_mode': 'position',
         }
     state.setdefault('delta_overlay_mode', 'position')
+    state.setdefault('_devices', [])
+    state.setdefault('_device_errors', {})
+    state.setdefault('connection_state', 'demo' if state['demo'] else
+                     ('connected' if state.get('mgr') else 'disconnected'))
+    state.setdefault('connection_error', '')
+    state.setdefault('_recovery_generation', 0)
+    operation_lock = state.get('_camera_operation_lock')
+    if operation_lock is None:
+        operation_lock = asyncio.Lock()
+        state['_camera_operation_lock'] = operation_lock
 
     # ---- FPS tracker (real camera frames, not display refresh) ----
     state['_frame_count'] = 0
@@ -276,7 +372,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                             cropped = True
                     if not cropped and dark.shape[:2] != frame.shape[:2]:
                         state['dark_frame'] = None
-                        bg_status.set_text('Bg: OFF')
+                        state['_bg_status_dirty'] = True
                         dark = None
                 if dark is not None and dark.shape[:2] != small.shape[:2]:
                     import cv2
@@ -340,30 +436,51 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
 
     # ---- UI construction ----
     device_map = {}
+    camera_controls = []
 
     with ui.header(elevated=True).classes('bg-primary text-white'):
         with ui.row().classes('w-full items-center justify-between'):
             ui.label('Laser Beam Profiler').classes('text-h5')
             with ui.row().classes('gap-2 items-center'):
                 ui.label('Camera:')
-                if not state['demo']:
-                    devs = enumerate_all_devices()
-                    dev_opts = []
-                    device_map.clear()
-                    for d in devs:
-                        label = f"[{d.backend}] #{d.index}: {d.model} (S/N:{d.serial})"
-                        device_map[label] = d
-                        dev_opts.append(label)
-                else:
-                    dev_opts = ['Demo (no camera)']
+                devs = [] if state['demo'] else state.get('_devices', [])
+                dev_opts = ['Demo (no camera)'] if state['demo'] else []
+                for d in devs:
+                    label = _device_label(d)
+                    device_map[label] = d
+                    dev_opts.append(label)
                 device_select = ui.select(options=dev_opts,
-                                          value=dev_opts[0] if dev_opts else None,
+                                          value=dev_opts[0] if state['demo'] else None,
                                           ).classes('w-96').props('dense dark')
-                if not state['demo'] and state['camera_index'] < len(dev_opts):
-                    device_select.value = dev_opts[state['camera_index']]
-                ui.button('Reconnect', icon='refresh',
-                           on_click=lambda: state.get('_reconnect', lambda: None)()
-                           ).props('dense')
+                current_id = state.get('_current_device_id')
+                selected = find_device_by_stable_id(devs, current_id)
+                if selected is not None:
+                    device_select.value = _device_label(selected)
+                refresh_button = ui.button(
+                    'Refresh', icon='refresh',
+                    on_click=lambda: state.get('_refresh_devices', lambda: None)(),
+                ).props('dense')
+                reconnect_button = ui.button(
+                    'Reconnect', icon='link',
+                    on_click=lambda: state.get('_reconnect', lambda: None)(),
+                ).props('dense')
+                badge_state = state['connection_state']
+                badge_text = {
+                    'demo': 'Demo', 'connected': 'Connected',
+                    'checking': 'Checking', 'reconnecting': 'Reconnecting',
+                    'disconnected': 'Disconnected',
+                }.get(badge_state, 'Disconnected')
+                badge_color = {
+                    'demo': 'info', 'connected': 'positive',
+                    'checking': 'warning', 'reconnecting': 'warning',
+                    'disconnected': 'negative',
+                }.get(badge_state, 'negative')
+                connection_badge = ui.badge(badge_text, color=badge_color)
+                if state['demo']:
+                    refresh_button.disable()
+                    reconnect_button.disable()
+                elif device_select.value is None:
+                    reconnect_button.disable()
                 ui.button(icon='settings',
                            on_click=lambda: state.get('_toggle_settings', lambda: None)()
                            ).props('dense').tooltip('Settings')
@@ -385,9 +502,11 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 with ui.row().classes('items-center gap-3'):
                     ui.label('Pixel fmt:')
                     pf_select = ui.select(options={'Mono8': 'Mono8'}, value='Mono8').classes('w-36')
+                    camera_controls.append(pf_select)
                     # Readout config (sCMOS — populated in reconnect)
                     readout_label = ui.label('Readout:')
                     readout_select = ui.select(options={}, value=None).classes('w-56')
+                    camera_controls.append(readout_select)
                     readout_label.set_visibility(False)
                     readout_select.set_visibility(False)
                     def _on_readout_change():
@@ -410,6 +529,16 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                                 state['_thresh_max'] = max_value_for_bit_depth(bd)
                                 if threshold_input.max != state['_thresh_max']:
                                     threshold_input.max = state['_thresh_max']
+                                st = mgr.get_status()
+                                state['_pixel_format'] = st.pixel_format
+                                state['_bit_depth'] = st.bit_depth or bd
+                                state['_readout_config'] = mgr.get_readout_config()
+                                state['_camera_profile'] = {
+                                    'roi': state.get('_roi'),
+                                    'pixel_format': state['_pixel_format'],
+                                    'bit_depth': state['_bit_depth'],
+                                    'readout_config': state['_readout_config'],
+                                }
                                 ui.notify(f'Readout: {cfg["speed_name"]} {cfg["gain_name"]} {cfg["bit_depth"]}-bit')
                     readout_select.on('update:model-value', lambda _: _on_readout_change())
                     gain_step = state.get('gain_step', 0.1)
@@ -418,19 +547,23 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                                            max=state.get('gain_max', 30),
                                            step=gain_step,
                                            format='%d' if gain_step >= 1 else '%.1f').classes('w-28')
+                    camera_controls.append(gain_input)
                     exp_label = ui.label(f'{state.get("exp_min", 10):.0f} – '
                                          f'{state.get("exp_max", 500000):.0f} us').classes('text-grey text-caption')
-                    ui.button('Save', icon='save', on_click=lambda: _save_config()).props('flat dense')
-                    ui.button('Load', icon='folder_open', on_click=lambda: _load_config()).props('flat dense')
+                    save_cfg_btn = ui.button('Save', icon='save', on_click=lambda: _save_config()).props('flat dense')
+                    load_cfg_btn = ui.button('Load', icon='folder_open', on_click=lambda: _load_config()).props('flat dense')
+                    camera_controls.extend([save_cfg_btn, load_cfg_btn])
             with ui.tab_panel(roi_tab):
                 with ui.row().classes('items-center gap-2'):
                     roi_x = ui.number('CX (px)', value=0, min=0, format='%d').classes('w-20')
                     roi_y = ui.number('CY (px)', value=0, min=0, format='%d').classes('w-20')
                     roi_w = ui.number('W (px)', value=0, min=0, format='%d').classes('w-20')
                     roi_h = ui.number('H (px)', value=0, min=0, format='%d').classes('w-20')
+                    camera_controls.extend([roi_x, roi_y, roi_w, roi_h])
                     ui.label('(center)').classes('text-caption text-grey')
-                    ui.button('Set ROI', on_click=lambda: apply_roi())
-                    ui.button('Full', on_click=lambda: reset_roi())
+                    set_roi_btn = ui.button('Set ROI', on_click=lambda: apply_roi())
+                    full_roi_btn = ui.button('Full', on_click=lambda: reset_roi())
+                    camera_controls.extend([set_roi_btn, full_roi_btn])
                     ui.label('').bind_text_from(state, 'sensor_label').classes('text-grey text-caption')
             with ui.tab_panel(disp_tab):
                 with ui.row().classes('items-center gap-3'):
@@ -668,10 +801,12 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                             exp_input = ui.number('Exp (us)', value=state['exposure_us'],
                                                   min=exp_min, max=exp_max,
                                                   format='%.0f').classes('w-24')
+                            camera_controls.append(exp_input)
                             exp_range_label = ui.label(
                                 f'{exp_min:.0f}–{exp_max:.0f}').classes('text-grey text-caption')
                             auto_exp_btn = ui.button('Auto Exp', icon='tune',
                                                       on_click=auto_expose).props('flat dense')
+                            camera_controls.append(auto_exp_btn)
                     ui.separator().props('vertical')
                     with ui.column().classes('gap-1'):
                         ui.label('Background').classes('text-subtitle2 text-bold')
@@ -679,6 +814,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                             bg_status = ui.label('Bg: OFF').classes('text-caption text-grey')
                             bg_cap_btn = ui.button('Bg', icon='dark_mode',
                                                     on_click=capture_bg).props('flat dense')
+                            camera_controls.append(bg_cap_btn)
                             ui.button('Clr', icon='light_mode',
                                       on_click=clear_bg).props('flat dense')
                             ui.label('Thr:').classes('text-caption text-grey')
@@ -752,6 +888,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         state['mgr'].start_streaming()
         _xform_ref(old_ox, old_oy, w, h)
         state['_roi'] = (ox, oy, w, h)
+        state.setdefault('_camera_profile', {})['roi'] = state['_roi']
         state['max_analysis_width'] = min(512, w)
         anal_w.value = state['max_analysis_width']
         actual_cx = ox + w // 2
@@ -777,146 +914,599 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         roi_h.value = st.height
         _xform_ref(old_ox, old_oy, st.width, st.height)
         state['_roi'] = (0, 0, st.width, st.height)
+        state.setdefault('_camera_profile', {})['roi'] = state['_roi']
         state['max_analysis_width'] = 512
         anal_w.value = 512
         ui.notify('ROI reset to full sensor')
 
-    def reconnect():
+    def _set_camera_controls_enabled(enabled: bool):
+        for control in camera_controls:
+            if enabled:
+                control.enable()
+            else:
+                control.disable()
+        if enabled and state.get('backend') == 'photometrics':
+            pf_select.disable()
+        if enabled and not state.get('_readout_configs'):
+            readout_select.disable()
+
+    def _set_connection_state(new_state: str, detail: str = '',
+                              notify_message: str | None = None,
+                              notify_type: str = 'info'):
+        old_state = state.get('connection_state')
+        state['connection_state'] = new_state
+        state['connection_error'] = detail if new_state != 'connected' else ''
+        text = {
+            'demo': 'Demo', 'connected': 'Connected', 'checking': 'Checking',
+            'reconnecting': 'Reconnecting', 'disconnected': 'Disconnected',
+        }.get(new_state, new_state.title())
+        badge_text = text
+        if new_state == 'reconnecting' and detail:
+            badge_text = f"Reconnecting {detail.split(' —', 1)[0]}"
+        color = {
+            'demo': 'info', 'connected': 'positive', 'checking': 'warning',
+            'reconnecting': 'warning', 'disconnected': 'negative',
+        }.get(new_state, 'grey')
+        connection_badge.set_text(badge_text)
+        connection_badge._props['color'] = color
+        connection_badge.update()
+        if new_state != 'connected':
+            state['fps'] = 0.0
+            state['_frame_count'] = 0
+            state['_fps_start'] = time.time()
+            state['status_text'] = f'{text}: {detail}' if detail else text
+        elif detail:
+            state['status_text'] = detail
+        status_label.set_text(state['status_text'])
+        _set_camera_controls_enabled(new_state == 'connected')
+        if old_state != new_state:
+            suffix = f': {detail}' if detail else ''
+            _camera_log(f'state {old_state or "unknown"} -> {new_state}{suffix}')
+        if notify_message and old_state != new_state:
+            _notify(notify_message, type=notify_type)
+
+    def _update_device_options(devices, preserve_id=None):
+        device_map.clear()
+        labels = []
+        for device in devices:
+            label = _device_label(device)
+            device_map[label] = device
+            labels.append(label)
+        selected = find_device_by_stable_id(devices, preserve_id)
+        selected_label = _device_label(selected) if selected else None
+        device_select.set_options(labels, value=selected_label)
+        if selected_label is None:
+            reconnect_button.disable()
+        else:
+            reconnect_button.enable()
+
+    def _on_device_selection():
+        if device_select.value in device_map:
+            reconnect_button.enable()
+        else:
+            reconnect_button.disable()
+
+    device_select.on('update:model-value', lambda _: _on_device_selection())
+
+    async def _refresh_devices(notify_user=True, preserve_id=None):
         if state['demo']:
+            return [], {}
+        if notify_user:
+            refresh_button.props('loading')
+            refresh_button.disable()
+        _camera_log('device scan started')
+        try:
+            async with operation_lock:
+                devices, errors = await run.io_bound(
+                    enumerate_all_devices_with_errors)
+            state['_devices'] = devices
+            state['_device_errors'] = errors
+            error_text = ('; '.join(f'{name}: {error}'
+                                    for name, error in errors.items())
+                          if errors else 'none')
+            _camera_log(
+                f'device scan finished: {len(devices)} found; '
+                f'errors={error_text}')
+            keep_id = preserve_id
+            if keep_id is None:
+                selected_info = device_map.get(device_select.value)
+                keep_id = (selected_info.stable_id if selected_info else
+                           state.get('_current_device_id'))
+            _update_device_options(devices, keep_id)
+            if notify_user:
+                if errors:
+                    message = '; '.join(f'{name}: {error}'
+                                        for name, error in errors.items())
+                    _notify(f'Camera scan warning: {message}', type='warning')
+                elif devices:
+                    _notify(f'Found {len(devices)} camera(s)', type='positive')
+                else:
+                    _notify('No cameras found', type='warning')
+            return devices, errors
+        finally:
+            if notify_user:
+                refresh_button.props(remove='loading')
+                refresh_button.enable()
+
+    state['_refresh_devices'] = _refresh_devices
+
+    def _make_reconnect_snapshot():
+        profile = dict(state.get('_camera_profile', {}))
+        profile.update({
+            'stable_id': state.get('_current_device_id'),
+            'exposure_us': state.get('exposure_us'),
+            'gain': state.get('gain_db'),
+            'roi': state.get('_roi'),
+            'pixel_format': state.get('_pixel_format'),
+            'bit_depth': state.get('_bit_depth'),
+            'readout_config': state.get('_readout_config'),
+            'dark_frame': state.get('dark_frame'),
+            'snap': dict(state['_snap']) if state.get('_snap') else None,
+        })
+        return profile
+
+    def _safe_close(manager):
+        if manager is None:
             return
-        label = device_select.value
-        if label is None:
-            return
-        if label.startswith('Demo'):
-            state['demo'] = True
-            return
+        try:
+            manager.stop_streaming()
+        except Exception as exc:
+            print(f'Camera stop failed during reconnect: {exc}')
+        try:
+            manager.close()
+        except Exception as exc:
+            print(f'Camera close failed during reconnect: {exc}')
 
-        # Look up device info from the device map
-        info = device_map.get(label)
-        if info is None:
-            ui.notify(f'Device not found: {label}', type='negative')
-            return
-        idx = info.index
-        backend = info.backend
+    def _open_camera(device, snapshot=None):
+        """Blocking SDK work; called through ``run.io_bound``."""
+        manager = get_camera_class(device.backend)()
+        warnings = []
+        geometry_ok = True
+        photometric_ok = True
+        try:
+            manager.open(device_index=device.index)
+            if snapshot:
+                readout = snapshot.get('readout_config') or {}
+                if readout:
+                    try:
+                        manager.set_readout_config(
+                            port=readout.get('port'),
+                            speed_index=readout.get('speed_index'),
+                            gain_index=readout.get('gain_index'),
+                        )
+                    except Exception as exc:
+                        geometry_ok = False
+                        warnings.append(f'readout restore failed: {exc}')
+                pixel_format = snapshot.get('pixel_format')
+                if pixel_format and device.backend != 'photometrics':
+                    try:
+                        if manager.set_pixel_format(pixel_format) is False:
+                            raise RuntimeError('camera rejected the format')
+                    except Exception as exc:
+                        geometry_ok = False
+                        warnings.append(f'pixel format restore failed: {exc}')
+                roi = snapshot.get('roi')
+                if roi:
+                    try:
+                        manager.set_roi(*roi)
+                    except Exception as exc:
+                        geometry_ok = False
+                        warnings.append(f'ROI restore failed: {exc}')
+                try:
+                    if snapshot.get('exposure_us') is not None:
+                        manager.set_exposure(float(snapshot['exposure_us']))
+                except Exception as exc:
+                    photometric_ok = False
+                    warnings.append(f'exposure restore failed: {exc}')
+                try:
+                    if snapshot.get('gain') is not None:
+                        manager.set_gain(snapshot['gain'])
+                except Exception as exc:
+                    photometric_ok = False
+                    warnings.append(f'gain restore failed: {exc}')
+            else:
+                manager.reset_roi()
 
-        state['camera_index'] = idx
-        state['backend'] = backend
-        print(f'Switching to [{backend}] camera {idx}...')
+            manager.start_streaming()
+            camera_status = manager.get_status()
+            roi_data = manager.get_roi()
+            formats = manager.get_supported_pixel_formats()
+            readout_configs = manager.get_supported_readout_configs()
+            current_readout = manager.get_readout_config()
+            exposure_limits = manager.get_exposure_limits()
+            try:
+                gain_info = manager.get_gain_info()
+            except Exception:
+                gain_info = {'value': 0, 'min': 0, 'max': 30,
+                             'step': 0.1, 'label': 'Gain', 'unit': ''}
+            geometry_ok = (geometry_ok and
+                           (not snapshot or
+                            camera_snapshot_compatible(snapshot, camera_status)))
+            return {
+                'manager': manager,
+                'status': camera_status,
+                'roi': roi_data,
+                'formats': formats,
+                'readout_configs': readout_configs,
+                'current_readout': current_readout,
+                'exposure_limits': exposure_limits,
+                'gain_info': gain_info,
+                'geometry_compatible': geometry_ok,
+                'dark_compatible': geometry_ok and photometric_ok,
+                'warnings': warnings,
+            }
+        except Exception:
+            _safe_close(manager)
+            raise
 
-        # Close old camera
-        _mgr = state.get('mgr')
-        if _mgr:
-            _mgr.stop_streaming()
-            _mgr.close()
+    def _restore_reference_widgets(snapshot):
+        snap = state.get('_snap')
+        if snap:
+            ref_btn.props('color=secondary')
+            if snap.get('_manual'):
+                ref_x_input.value = snap['centroid_x']
+                ref_y_input.value = snap['centroid_y']
+            else:
+                ref_x_input.value = None
+                ref_y_input.value = None
+        else:
+            ref_btn.props(remove='color=secondary')
+            ref_x_input.value = None
+            ref_y_input.value = None
 
-        # Create new camera via factory (don't force old exposure/gain)
-        cls = get_camera_class(backend)
-        _mgr = cls()
-        _mgr.open(device_index=idx)
-        _mgr.reset_roi()
-        _mgr.start_streaming()
-        state['mgr'] = _mgr
-        state['dark_frame'] = None
-        bg_status.set_text('Bg: OFF')
-        state['_latest_result'] = None
-        state['_snap'] = None
-        ref_x_input.value = None
-        ref_y_input.value = None
-        ref_btn.props(remove='color=secondary')
-
-        st = _mgr.get_status()
+    def _apply_connected_camera(device, result, snapshot=None):
+        manager = result['manager']
+        st = result['status']
+        state['mgr'] = manager
+        state['camera_index'] = device.index
+        state['backend'] = device.backend
+        state['_current_device_id'] = device.stable_id
+        state['_current_device_info'] = device
         state['_roi'] = (st.offset_x, st.offset_y, st.width, st.height)
+        state['_pixel_format'] = st.pixel_format
+        state['_bit_depth'] = st.bit_depth or 8
+        state['_readout_config'] = result['current_readout']
+        state['_readout_configs'] = result['readout_configs']
         state['sensor_label'] = f'Sensor: {st.sensor_width}×{st.sensor_height}'
 
-        # Update threshold max for current bit depth
-        from beam_profiler.utils import max_value_for_bit_depth
-        bd = st.bit_depth or 8
-        state['_thresh_max'] = max_value_for_bit_depth(bd)
-        if threshold_input.max != state['_thresh_max']:
-            threshold_input.max = state['_thresh_max']
-
-        state['exposure_us'] = st.exposure_us or 10000
-        exp_input.value = state['exposure_us']
-        exp_min, exp_max = _mgr.get_exposure_limits()
-        state['exp_min'] = exp_min; state['exp_max'] = exp_max
-        exp_range_label.set_text(f'{exp_min:.0f}–{exp_max:.0f}')
-        state['gain_db'] = float(st.gain_db if st.gain_db else _mgr.get_gain() or 0)
-        gain_input.value = state['gain_db']
-        print(f'Camera ready: {st.device_model}  S/N:{st.device_serial}  {st.width}x{st.height}  {st.pixel_format}  {st.transport}')
-        state['status_text'] = (
-            f"[{st.backend}] {st.device_model} | {st.width}x{st.height} | "
-            f"{st.pixel_format} | {st.transport}"
-        )
-
-        # Look up pixel size from camera model
-        ps = PIXEL_SIZE_UM.get(st.device_model)
-        if ps is not None:
-            state['pixel_size_um'] = ps
-            state['display_unit'] = 'um'
-            pixel_size_input.value = ps
-            unit_select.value = 'µm'
+        cleared = []
+        if snapshot:
+            if result['dark_compatible']:
+                state['dark_frame'] = snapshot.get('dark_frame')
+            else:
+                state['dark_frame'] = None
+                if snapshot.get('dark_frame') is not None:
+                    cleared.append('background')
+            if result['geometry_compatible']:
+                state['_snap'] = snapshot.get('snap')
+            else:
+                state['_snap'] = None
+                if snapshot.get('snap') is not None:
+                    cleared.append('alignment reference')
         else:
-            state['pixel_size_um'] = 2.4
-            state['display_unit'] = 'px'
-            pixel_size_input.value = 2.4
-            unit_select.value = 'px'
-            print(f'  Note: pixel size unknown for {st.device_model}, set manually in Settings')
+            state['dark_frame'] = None
+            state['_snap'] = None
+            state['_latest_result'] = None
 
-        # Populate ROI + pixel format
-        roi_data = _mgr.get_roi()
+        dark = state.get('dark_frame')
+        bg_status.set_text(f'Bg: ON ({dark.mean():.0f})' if dark is not None else 'Bg: OFF')
+        _restore_reference_widgets(snapshot)
+
+        from beam_profiler.utils import max_value_for_bit_depth
+        state['_thresh_max'] = max_value_for_bit_depth(state['_bit_depth'])
+        threshold_input.max = state['_thresh_max']
+        threshold_input.update()
+
+        state['exposure_us'] = st.exposure_us or state.get('exposure_us', 10000)
+        exp_input.value = state['exposure_us']
+        exp_min, exp_max = result['exposure_limits']
+        state['exp_min'], state['exp_max'] = exp_min, exp_max
+        exp_input.min, exp_input.max = exp_min, exp_max
+        exp_input.update()
+        exp_range_label.set_text(f'{exp_min:.0f}–{exp_max:.0f}')
+
+        gain_info = result['gain_info']
+        state['gain_db'] = float(gain_info.get('value', 0))
+        state['gain_step'] = gain_info.get('step', 0.1)
+        state['gain_min'] = gain_info.get('min', 0)
+        state['gain_max'] = gain_info.get('max', 30)
+        gain_input.value = state['gain_db']
+        gain_input.min, gain_input.max = state['gain_min'], state['gain_max']
+        step = state['gain_step']
+        gain_input.precision = 0 if step >= 1 else 1
+        gain_input.format = '%d' if step >= 1 else '%.1f'
+        gain_input._props['step'] = step
+        gain_input.update()
+
+        roi_data = result['roi']
         roi_x.value = roi_data['offset_x'] + roi_data['width'] // 2
         roi_y.value = roi_data['offset_y'] + roi_data['height'] // 2
         roi_w.value = roi_data['width']
         roi_h.value = roi_data['height']
-        fmts = _mgr.get_supported_pixel_formats()
-        pf_select.set_options({f['symbolic']: f['symbolic'] for f in fmts})
-        pf_select.value = st.pixel_format
-        if st.backend == 'photometrics':
-            pf_select.disable()
-        else:
-            pf_select.enable()
+        formats = result['formats']
+        pf_select.set_options({item['symbolic']: item['symbolic'] for item in formats},
+                              value=st.pixel_format)
 
-        # Readout config (PVCAM: populate the settings panel control)
-        readout_cfgs = _mgr.get_supported_readout_configs()
+        readout_cfgs = result['readout_configs']
+        state['_rc_map'] = {}
         if readout_cfgs:
             rc_labels = []
-            state['_rc_map'] = {}
-            for c in readout_cfgs:
-                label = f"{c['speed_name']} | {c['gain_name']} | {c['bit_depth']}-bit"
+            for config in readout_cfgs:
+                label = (f"{config['speed_name']} | {config['gain_name']} | "
+                         f"{config['bit_depth']}-bit")
                 rc_labels.append(label)
-                state['_rc_map'][label] = c
-            cur_rc = _mgr.get_readout_config()
-            cur_label = f"{cur_rc.get('speed_name','')} | {cur_rc.get('gain_name','')} | {cur_rc.get('bit_depth','')}-bit"
-            readout_select.set_options(rc_labels, value=cur_label if cur_label in rc_labels else rc_labels[0])
+                state['_rc_map'][label] = config
+            current = result['current_readout']
+            current_label = (f"{current.get('speed_name', '')} | "
+                             f"{current.get('gain_name', '')} | "
+                             f"{current.get('bit_depth', '')}-bit")
+            readout_select.set_options(
+                rc_labels,
+                value=current_label if current_label in rc_labels else rc_labels[0],
+            )
             readout_label.set_visibility(True)
             readout_select.set_visibility(True)
         else:
             readout_label.set_visibility(False)
             readout_select.set_visibility(False)
 
-        # Adapt gain UI to backend
+        if not snapshot:
+            pixel_size = PIXEL_SIZE_UM.get(st.device_model)
+            if pixel_size is not None:
+                state['pixel_size_um'] = pixel_size
+                state['display_unit'] = 'um'
+                pixel_size_input.value = pixel_size
+                unit_select.value = 'µm'
+            else:
+                state['pixel_size_um'] = 2.4
+                state['display_unit'] = 'px'
+                pixel_size_input.value = 2.4
+                unit_select.value = 'px'
+
+        state['_camera_profile'] = {
+            'roi': state['_roi'], 'pixel_format': st.pixel_format,
+            'bit_depth': state['_bit_depth'],
+            'readout_config': result['current_readout'],
+        }
+        status_text = (f"[{st.backend}] {st.device_model} | {st.width}x{st.height} | "
+                       f"{st.pixel_format} | {st.transport}")
+        _set_connection_state('connected', status_text)
+        state['_frame_count'] = 0
+        state['_fps_start'] = time.time()
+        _update_device_options(state.get('_devices', []), device.stable_id)
+        if device.stable_id is None and _device_label(device) in device_map:
+            device_select.value = _device_label(device)
+            reconnect_button.enable()
+        print(f'Camera ready: {st.device_model}  S/N:{st.device_serial}  '
+              f'{st.width}x{st.height}  {st.pixel_format}  {st.transport}')
+        if result['warnings']:
+            _notify('Connected with restore warnings: ' + '; '.join(result['warnings']),
+                    type='warning')
+        if cleared:
+            _notify('Cleared incompatible ' + ' and '.join(cleared), type='warning')
+
+    async def reconnect():
+        if state['demo']:
+            return
+        device = device_map.get(device_select.value)
+        if device is None:
+            _notify('Select a camera first', type='warning')
+            return
+        state['_recovery_generation'] += 1
+        snapshot = (_make_reconnect_snapshot()
+                    if device.stable_id and
+                    device.stable_id == state.get('_current_device_id') else None)
+        _camera_log(
+            f'manual reconnect requested: backend={device.backend}, '
+            f'index={device.index}, '
+            f'stable_id={device.stable_id or "unavailable"}')
+        _set_connection_state('checking', 'opening selected camera')
+        reconnect_button.props('loading')
+        reconnect_button.disable()
+        result = None
         try:
-            gain_info = _mgr.get_gain_info()
-        except Exception:
-            gain_info = {'value': 0, 'min': 0, 'max': 30, 'step': 0.1,
-                         'label': 'Gain', 'unit': ''}
-        state['gain_step'] = gain_info['step']
-        state['gain_min'] = gain_info['min']
-        state['gain_max'] = gain_info['max']
-        state['gain_label'] = f"{gain_info['label']} ({gain_info['unit']})" if gain_info['unit'] else gain_info['label']
-        state['gain_value'] = gain_info['value']
+            async with operation_lock:
+                old_manager = state.get('mgr')
+                state['mgr'] = None
+                await run.io_bound(_safe_close, old_manager)
+                result = await run.io_bound(_open_camera, device, snapshot)
+            _apply_connected_camera(device, result, snapshot)
+            _camera_log(
+                f'manual reconnect succeeded: '
+                f'stable_id={device.stable_id or "unavailable"}')
+            _notify(f'Connected: [{device.backend}] {result["status"].device_model}',
+                    type='positive')
+        except Exception as exc:
+            failed_manager = result.get('manager') if result else state.get('mgr')
+            if failed_manager is not None:
+                state['mgr'] = None
+                await run.io_bound(_safe_close, failed_manager)
+            state['_current_device_id'] = device.stable_id
+            state['_current_device_info'] = device
+            _camera_log(f'manual reconnect failed: {exc}')
+            _set_connection_state(
+                'disconnected', str(exc),
+                f'Connection failed: {exc}', 'negative')
+        finally:
+            reconnect_button.props(remove='loading')
+            if device_select.value in device_map:
+                reconnect_button.enable()
 
-        # Update gain input widget for new camera backend (format, step, limits)
-        step = state['gain_step']
-        gain_input.min = state['gain_min']
-        gain_input.max = state['gain_max']
-        gain_input.precision = 0 if step >= 1 else 1
-        gain_input.format = '%d' if step >= 1 else '%.1f'
-        gain_input._props['step'] = step
-        gain_input.update()
-
-        ui.notify(f'Connected: [{st.backend}] {st.device_model} (S/N:{st.device_serial})')
     state['_reconnect'] = reconnect
+
+    async def _auto_recover(reason: str, generation: int):
+        snapshot = _make_reconnect_snapshot()
+        target_id = snapshot.get('stable_id')
+        if not target_id:
+            _camera_log(
+                f'automatic reconnect unavailable: {reason}; '
+                'device has no stable serial number or MAC')
+            async with operation_lock:
+                old_manager = state.get('mgr')
+                state['mgr'] = None
+                await run.io_bound(_safe_close, old_manager)
+            _set_connection_state(
+                'disconnected', 'camera has no stable serial number or MAC',
+                'Camera disconnected; automatic reconnect is unavailable for this device',
+                'negative')
+            if state.get('_recovery_task') is asyncio.current_task():
+                state['_recovery_task'] = None
+            return
+        _set_connection_state(
+            'checking', reason,
+            f'Camera fault detected: {reason}', 'warning')
+        _camera_log(
+            f'automatic recovery started: reason={reason}; target={target_id}; '
+            f'attempts={len(RECONNECT_ATTEMPT_DELAYS)}; '
+            f'window={RECONNECT_ATTEMPT_DELAYS[-1]:.0f}s')
+        try:
+            _camera_log('closing stale camera handle')
+            async with operation_lock:
+                old_manager = state.get('mgr')
+                state['mgr'] = None
+                await run.io_bound(_safe_close, old_manager)
+            _camera_log('stale camera handle closed')
+            previous_delay = 0.0
+            last_error = reason
+            total_attempts = len(RECONNECT_ATTEMPT_DELAYS)
+            for attempt, absolute_delay in enumerate(RECONNECT_ATTEMPT_DELAYS, 1):
+                delay = absolute_delay - previous_delay
+                previous_delay = absolute_delay
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                if generation != state.get('_recovery_generation'):
+                    _camera_log('automatic recovery cancelled by a newer operation')
+                    return
+                _set_connection_state(
+                    'reconnecting',
+                    f'{attempt}/{total_attempts} — {last_error}')
+                _camera_log(
+                    f'automatic reconnect attempt {attempt}/{total_attempts} '
+                    f'(t={absolute_delay:.0f}s): scanning for {target_id}')
+                devices, errors = await _refresh_devices(
+                    notify_user=False, preserve_id=target_id)
+                if generation != state.get('_recovery_generation'):
+                    _camera_log('automatic recovery cancelled after device scan')
+                    return
+                device = find_device_by_stable_id(devices, target_id)
+                if device is None:
+                    last_error = ('original camera not found' if not errors else
+                                  '; '.join(f'{name}: {error}'
+                                            for name, error in errors.items()))
+                    _camera_log(
+                        f'automatic reconnect attempt {attempt}/{total_attempts}: '
+                        f'{last_error}')
+                    continue
+                result = None
+                try:
+                    _camera_log(
+                        f'original camera found at [{device.backend}] index '
+                        f'{device.index}; opening')
+                    async with operation_lock:
+                        result = await run.io_bound(_open_camera, device, snapshot)
+                    if generation != state.get('_recovery_generation'):
+                        await run.io_bound(_safe_close, result['manager'])
+                        return
+                    _apply_connected_camera(device, result, snapshot)
+                    _camera_log(
+                        f'automatic reconnect succeeded on attempt '
+                        f'{attempt}/{total_attempts}: {target_id}')
+                    _notify('Camera reconnected automatically', type='positive')
+                    return
+                except Exception as exc:
+                    failed_manager = (result.get('manager') if result else
+                                      state.get('mgr'))
+                    if failed_manager is not None:
+                        state['mgr'] = None
+                        await run.io_bound(_safe_close, failed_manager)
+                    last_error = str(exc)
+                    _camera_log(
+                        f'automatic reconnect attempt {attempt}/{total_attempts} '
+                        f'failed while opening: {last_error}')
+            _camera_log(
+                f'automatic recovery exhausted after {total_attempts} attempts '
+                f'over {RECONNECT_ATTEMPT_DELAYS[-1]:.0f}s: {last_error}')
+            _set_connection_state(
+                'disconnected', f'automatic reconnect failed: {last_error}',
+                'Automatic reconnect failed. Replug the camera, then click Refresh and Reconnect.',
+                'negative')
+        finally:
+            if state.get('_recovery_task') is asyncio.current_task():
+                state['_recovery_task'] = None
+
+    def _check_camera_health():
+        if state['demo'] or state.get('connection_state') != 'connected':
+            return
+        if operation_lock.locked():
+            return
+        manager = state.get('mgr')
+        if manager is None:
+            return
+        health = manager.get_acquisition_health()
+        reason = acquisition_fault_reason(
+            health, state.get('exposure_us', 10000.0))
+        if reason is None:
+            return
+        task = state.get('_recovery_task')
+        if task is not None and not task.done():
+            return
+        state['_recovery_generation'] += 1
+        generation = state['_recovery_generation']
+        reference = health.last_frame_time or health.stream_started_time
+        frame_age = (time.monotonic() - reference
+                     if reference is not None else float('nan'))
+        _camera_log(
+            f'fault detected: {reason}; frame_age={frame_age:.1f}s; '
+            f'consecutive_errors={health.consecutive_errors}; '
+            f'thread_alive={health.thread_alive}')
+        task = asyncio.create_task(_auto_recover(reason, generation))
+        state['_recovery_task'] = task
+
+        def _recovery_done(completed_task):
+            try:
+                completed_task.result()
+            except asyncio.CancelledError:
+                _camera_log('automatic recovery task cancelled')
+            except Exception as exc:
+                _camera_log(
+                    f'automatic recovery task crashed: '
+                    f'{exc.__class__.__name__}: {exc}')
+                _set_connection_state(
+                    'disconnected', f'recovery task failed: {exc}',
+                    'Automatic reconnect stopped unexpectedly; click Refresh and Reconnect.',
+                    'negative')
+
+        task.add_done_callback(_recovery_done)
+
+    state['_check_camera_health'] = _check_camera_health
+    health_timer = ui.timer(1.0, _check_camera_health)
+
+    # Populate camera-specific controls for the manager opened at startup.
+    initial_manager = state.get('mgr')
+    initial_device = state.get('_current_device_info')
+    if initial_manager is not None and initial_device is not None:
+        try:
+            initial_status = initial_manager.get_status()
+            initial_result = {
+                'manager': initial_manager,
+                'status': initial_status,
+                'roi': initial_manager.get_roi(),
+                'formats': initial_manager.get_supported_pixel_formats(),
+                'readout_configs': initial_manager.get_supported_readout_configs(),
+                'current_readout': initial_manager.get_readout_config(),
+                'exposure_limits': initial_manager.get_exposure_limits(),
+                'gain_info': initial_manager.get_gain_info(),
+                'geometry_compatible': True,
+                'dark_compatible': True,
+                'warnings': [],
+            }
+            initial_snapshot = _make_reconnect_snapshot()
+            _apply_connected_camera(initial_device, initial_result, initial_snapshot)
+        except Exception as exc:
+            print(f'Failed to initialise camera controls: {exc}')
+            _set_connection_state('connected', state.get('status_text', 'Connected'))
+    else:
+        _set_camera_controls_enabled(False)
 
     # ====== Sync exposure/gain to camera ======
 
@@ -1025,9 +1615,6 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             result = state.get('_latest_result')
         update_fps()
 
-        if result is None:
-            return
-
         fps_label.set_text(f'Cam: {state["fps"]:.1f} fps')
         ui_fps_label.set_text(f'UI: {state.get("_ui_fps", 0):.1f}')
         plot_fps_label.set_text(f'Plot: {state.get("_plot_fps", 0):.1f}')
@@ -1035,7 +1622,12 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         ae_msg = state.pop('_ae_done', None)
         if ae_msg:
             ui.notify(ae_msg, type='positive' if 'failed' not in ae_msg else 'negative')
+        if state.pop('_bg_status_dirty', False):
+            bg_status.set_text('Bg: OFF')
         status_label.set_text(state['status_text'])
+
+        if result is None:
+            return
 
         # Downscale frame for display
         frame = result.frame
@@ -1391,6 +1983,11 @@ def main():
         if shared.get('_cleanup_done'):
             return
         shared['_cleanup_done'] = True
+        shared['_running'] = False
+        shared['_recovery_generation'] = shared.get('_recovery_generation', 0) + 1
+        recovery_task = shared.get('_recovery_task')
+        if recovery_task is not None and not recovery_task.done():
+            recovery_task.cancel()
         mgr = shared.get('mgr')
         if mgr:
             try:
@@ -1426,23 +2023,50 @@ def main():
                 get_camera_class(name).init_sdk()
             except Exception:
                 pass
-        all_devs = enumerate_all_devices()
+        all_devs, enum_errors = enumerate_all_devices_with_errors()
+        shared['_devices'] = all_devs
+        shared['_device_errors'] = enum_errors
         idx = camera_index
         if idx < 0 or idx >= len(all_devs):
             print(f'Camera {idx} not found (have {len(all_devs)} device(s))')
-            shared['demo'] = True
+            shared['connection_state'] = 'disconnected'
+            shared['connection_error'] = 'requested camera not found'
+            shared['status_text'] = (
+                f'Disconnected: camera {idx} not found '
+                f'({len(all_devs)} device(s) available)')
             return
         d = all_devs[idx]
-        cls = get_camera_class(d.backend)
-        mgr = cls()
-        mgr.open(device_index=d.index, exposure_us=10000, gain=0)
-        mgr.reset_roi()  # ensure full sensor
-        mgr.start_streaming()
-        shared['mgr'] = mgr
-        shared['backend'] = d.backend
-        shared['camera_index'] = idx
-        st = mgr.get_status()
-        print(f'Camera ready: {st.device_model}  S/N:{st.device_serial}  {st.width}x{st.height}  {st.pixel_format}  {st.transport}')
+        mgr = None
+        try:
+            cls = get_camera_class(d.backend)
+            mgr = cls()
+            mgr.open(device_index=d.index, exposure_us=10000, gain=0)
+            mgr.reset_roi()  # ensure full sensor
+            mgr.start_streaming()
+            shared['mgr'] = mgr
+            shared['backend'] = d.backend
+            shared['camera_index'] = d.index
+            shared['_current_device_id'] = d.stable_id
+            shared['_current_device_info'] = d
+            shared['connection_state'] = 'connected'
+            shared['connection_error'] = ''
+            st = mgr.get_status()
+            shared['status_text'] = (
+                f"[{st.backend}] {st.device_model} | {st.width}x{st.height} | "
+                f"{st.pixel_format} | {st.transport}")
+            print(f'Camera ready: {st.device_model}  S/N:{st.device_serial}  {st.width}x{st.height}  {st.pixel_format}  {st.transport}')
+        except Exception as exc:
+            print(f'Camera startup failed: {exc}')
+            try:
+                mgr.close()
+            except Exception:
+                pass
+            shared['mgr'] = None
+            shared['_current_device_id'] = d.stable_id
+            shared['_current_device_info'] = d
+            shared['connection_state'] = 'disconnected'
+            shared['connection_error'] = str(exc)
+            shared['status_text'] = f'Disconnected: {exc}'
 
     @app.on_shutdown
     def shutdown():

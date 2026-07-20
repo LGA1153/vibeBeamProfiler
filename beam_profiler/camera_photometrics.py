@@ -80,6 +80,8 @@ def _lookup_pvcam_version() -> str:
 class PhotometricsCamera(BaseCamera):
     """Manages a single Teledyne Photometrics camera for beam profiling."""
 
+    _identity_cache: dict[str, tuple[str, str, str, str]] = {}
+
     def __init__(self):
         if not _PVCAM_AVAILABLE:
             raise CameraNotAvailable(
@@ -151,11 +153,10 @@ class PhotometricsCamera(BaseCamera):
         names = _PyVCAMCamera.get_available_camera_names()
         devices = []
         for i, name in enumerate(names):
-            model = name
-            serial = ""
-            fw = ""
+            cached = PhotometricsCamera._identity_cache.get(name)
+            model, serial, fw, transport_name = cached or (
+                name, "", "", "Unknown")
             manufacturer = "Teledyne Photometrics"
-            transport_name = "Unknown"
             # Briefly open to read real identity
             try:
                 tmp = _PyVCAMCamera.select_camera(name)
@@ -182,6 +183,8 @@ class PhotometricsCamera(BaseCamera):
                 except Exception:
                     pass
                 tmp.close()
+                PhotometricsCamera._identity_cache[name] = (
+                    str(model), str(serial), str(fw), str(transport_name))
             except Exception:
                 pass
 
@@ -295,6 +298,7 @@ class PhotometricsCamera(BaseCamera):
             return
         self._exit = False
         self._streaming = True
+        self._mark_stream_started()
         self._thread = threading.Thread(target=self._grab_loop, daemon=True)
         self._thread.start()
 
@@ -339,13 +343,14 @@ class PhotometricsCamera(BaseCamera):
                         data = frame['pixel_data']
                         if isinstance(data, list):
                             data = data[0]
-                        with self._lock:
-                            self._latest_frame = data.astype(np.float32)
-                            self._latest_frame_info = {"frame_num": fc}
-                            self._frame_count = fc
-                        self._new_frame_event.set()
+                        self._publish_frame(
+                            data.astype(np.float32),
+                            {"frame_num": fc},
+                            frame_count=fc,
+                        )
                 self._cam.finish()  # type: ignore
-            except Exception:
+            except Exception as exc:
+                self._record_acquisition_error(exc)
                 try:
                     self._cam.finish()  # type: ignore
                 except Exception:

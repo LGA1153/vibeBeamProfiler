@@ -74,7 +74,12 @@ Open the URL printed in the terminal (typically `http://localhost:8080`).
 
 ## Features (`live_profiler_web.py`)
 
-**Header bar:** Camera selector (brand, index, serial) + Reconnect · Settings toggle · Quit
+**Header bar:** Camera selector (brand, index, serial) + Refresh · Reconnect · connection status · Settings toggle · Quit
+
+- **Refresh** rescans every installed camera backend without interrupting a healthy stream. Enumeration failures are reported separately from an empty device list.
+- If acquisition stops or repeated SDK errors occur, the app rescans and reconnects the same serial-number/MAC camera at 0, 5, 15, 30, and 60 seconds. It never silently switches to another camera. Detection and every recovery attempt are logged to the shell.
+- After five failures, the status remains **Disconnected** and manual Refresh/Reconnect stays available. Starting with no camera also remains recoverable; it no longer forces Demo mode.
+- Same-camera recovery restores exposure, gain, readout mode, pixel format, ROI, background, and alignment reference when compatible. Unsafe background/reference state is cleared with a warning.
 
 **Right panel sections:**
 

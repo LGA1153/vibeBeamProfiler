@@ -24,11 +24,13 @@ from ._camera_base import (  # noqa: E402, F401
     BaseCamera,
     DeviceInfo,
     CameraStatus,
+    AcquisitionHealth,
     CameraError,
     CameraNotAvailable,
     register_backend,
     get_camera_class,
     available_backends,
     enumerate_all_devices,
+    enumerate_all_devices_with_errors,
     create_camera,
 )

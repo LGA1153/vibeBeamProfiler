@@ -6,9 +6,9 @@ so backends only need to implement SDK-specific lifecycle and acquisition.
 
 Usage:
     from beam_profiler._camera_base import (BaseCamera, DeviceInfo,
-        CameraStatus, CameraError, CameraNotAvailable,
+        CameraStatus, AcquisitionHealth, CameraError, CameraNotAvailable,
         register_backend, get_camera_class, available_backends,
-        enumerate_all_devices)
+        enumerate_all_devices, enumerate_all_devices_with_errors)
 """
 
 import threading
@@ -46,6 +46,25 @@ class DeviceInfo:
     device_version: str
     manufacturer: str
     backend: str = ""
+
+    @property
+    def stable_id(self) -> Optional[str]:
+        """Return a stable physical-device identity when one is available.
+
+        Enumeration indices are intentionally excluded because they may change
+        after a USB/GigE device is unplugged and reconnected.  Serial numbers
+        are preferred; a non-placeholder MAC address is used as a fallback.
+        """
+        serial = self.serial.strip()
+        if serial and serial.upper() not in {"N/A", "UNKNOWN", "NONE"}:
+            return f"{self.backend}:serial:{serial}"
+
+        mac = self.mac.strip().lower().replace("-", ":")
+        if mac and mac.upper() not in {"N/A", "UNKNOWN", "NONE"}:
+            compact = mac.replace(":", "")
+            if compact and set(compact) != {"0"}:
+                return f"{self.backend}:mac:{mac}"
+        return None
 
     def summary(self) -> str:
         lines = [
@@ -137,6 +156,20 @@ class CameraStatus:
         return "\n".join(lines)
 
 
+@dataclass(frozen=True)
+class AcquisitionHealth:
+    """Thread-safe snapshot of a camera's acquisition health."""
+
+    is_open: bool
+    is_streaming: bool
+    thread_alive: bool
+    stream_started_time: Optional[float]
+    last_frame_time: Optional[float]
+    last_error: Optional[str]
+    last_error_time: Optional[float]
+    consecutive_errors: int
+
+
 # ============================================================================
 # Exceptions
 # ============================================================================
@@ -182,6 +215,11 @@ class BaseCamera:
         self._streaming: bool = False
         self._exit: bool = False
         self._roi_aligned: bool = False
+        self._stream_started_time: Optional[float] = None
+        self._last_frame_time: Optional[float] = None
+        self._last_acquisition_error: Optional[str] = None
+        self._last_acquisition_error_time: Optional[float] = None
+        self._consecutive_acquisition_errors: int = 0
 
     # ---- SDK lifecycle (static — override in subclass) --------------
 
@@ -273,6 +311,64 @@ class BaseCamera:
             if self._latest_frame_info is not None:
                 return dict(self._latest_frame_info)
             return None
+
+    def get_acquisition_health(self) -> AcquisitionHealth:
+        """Return current acquisition health without querying camera hardware."""
+        with self._lock:
+            return AcquisitionHealth(
+                is_open=self._opened,
+                is_streaming=self._streaming,
+                thread_alive=self._thread is not None and self._thread.is_alive(),
+                stream_started_time=self._stream_started_time,
+                last_frame_time=self._last_frame_time,
+                last_error=self._last_acquisition_error,
+                last_error_time=self._last_acquisition_error_time,
+                consecutive_errors=self._consecutive_acquisition_errors,
+            )
+
+    def _mark_stream_started(self):
+        """Reset frame/error health when a new acquisition starts."""
+        with self._lock:
+            self._stream_started_time = time.monotonic()
+            self._last_frame_time = None
+            self._last_acquisition_error = None
+            self._last_acquisition_error_time = None
+            self._consecutive_acquisition_errors = 0
+            self._latest_frame = None
+            self._latest_frame_info = None
+            self._frame_count = 0
+            self._new_frame_event.clear()
+
+    def _publish_frame(self, frame: np.ndarray, info: dict,
+                       frame_count: Optional[int] = None):
+        """Publish a frame and mark acquisition healthy in one operation."""
+        with self._lock:
+            self._latest_frame = frame
+            self._latest_frame_info = dict(info)
+            if frame_count is None:
+                self._frame_count += 1
+            else:
+                self._frame_count = frame_count
+            self._last_frame_time = time.monotonic()
+            self._last_acquisition_error = None
+            self._last_acquisition_error_time = None
+            self._consecutive_acquisition_errors = 0
+        self._new_frame_event.set()
+
+    def _record_acquisition_error(self, error):
+        """Record an SDK acquisition error for the UI health monitor."""
+        message = str(error).strip() or error.__class__.__name__
+        with self._lock:
+            self._last_acquisition_error = message
+            self._last_acquisition_error_time = time.monotonic()
+            self._consecutive_acquisition_errors += 1
+
+    def _clear_acquisition_error(self):
+        """Clear a transient error without publishing a frame."""
+        with self._lock:
+            self._last_acquisition_error = None
+            self._last_acquisition_error_time = None
+            self._consecutive_acquisition_errors = 0
 
     # ---- exposure / gain --------------------------------------------
 
@@ -524,22 +620,34 @@ def available_backends() -> list[str]:
     return result
 
 
+def enumerate_all_devices_with_errors() -> "tuple[list[DeviceInfo], dict[str, str]]":
+    """Enumerate installed backends and retain per-backend failures."""
+    all_devices: list[DeviceInfo] = []
+    errors: dict[str, str] = {}
+    for backend_name, cls in _BACKEND_REGISTRY.items():
+        try:
+            if not cls.is_sdk_available():
+                continue
+        except Exception as exc:
+            errors[backend_name] = str(exc) or exc.__class__.__name__
+            continue
+        try:
+            for device in cls.enumerate_devices():
+                device.backend = backend_name
+                all_devices.append(device)
+        except Exception as exc:
+            errors[backend_name] = str(exc) or exc.__class__.__name__
+    return all_devices, errors
+
+
 def enumerate_all_devices() -> list[DeviceInfo]:
     """Enumerate cameras across **all** installed backends.
 
     Each ``DeviceInfo`` has its ``.backend`` field set so the factory
     can construct the correct class.
     """
-    all_devices: list[DeviceInfo] = []
-    for backend_name in available_backends():
-        cls = _BACKEND_REGISTRY[backend_name]
-        try:
-            for d in cls.enumerate_devices():
-                d.backend = backend_name
-                all_devices.append(d)
-        except Exception:
-            pass
-    return all_devices
+    devices, _errors = enumerate_all_devices_with_errors()
+    return devices
 
 
 def create_camera(backend: str, **kwargs):
