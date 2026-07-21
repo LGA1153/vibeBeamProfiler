@@ -1,4 +1,5 @@
 import asyncio
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -173,11 +174,13 @@ class TestRecoveryPolicy(unittest.TestCase):
 
 
 class TestGuiReconnect(unittest.TestCase):
-    def test_manual_and_automatic_reconnect_without_camera_fallback(self):
+    def test_auto_exposure_and_reconnect_operations_are_coordinated(self):
         device = make_device(backend='fake-ui')
 
         class FakeCamera(BaseCamera):
             original_available = True
+            auto_exposure_started = threading.Event()
+            auto_exposure_release = threading.Event()
 
             @staticmethod
             def is_sdk_available():
@@ -246,6 +249,20 @@ class TestGuiReconnect(unittest.TestCase):
                 return {'value': self.gain, 'min': 0, 'max': 30,
                         'step': 0.1, 'label': 'Gain', 'unit': 'dB'}
 
+            def auto_exposure(self, target_pct=0.9):
+                was_streaming = self._streaming
+                if was_streaming:
+                    self.stop_streaming()
+                FakeCamera.auto_exposure_started.set()
+                try:
+                    if not FakeCamera.auto_exposure_release.wait(timeout=5.0):
+                        raise TimeoutError('test did not release auto exposure')
+                    self.exposure = 12_345.0
+                    return self.exposure
+                finally:
+                    if was_streaming:
+                        self.start_streaming()
+
             def get_status(self):
                 x, y, width, height = self.roi
                 return CameraStatus(
@@ -289,12 +306,33 @@ class TestGuiReconnect(unittest.TestCase):
                 await shared['_reconnect']()
                 self.assertEqual(shared['connection_state'], 'connected')
                 self.assertIsInstance(shared['mgr'], FakeCamera)
+                first_manager = shared['mgr']
+
+                auto_exposure_task = asyncio.create_task(
+                    shared['_auto_expose']())
+                for _ in range(100):
+                    if FakeCamera.auto_exposure_started.is_set():
+                        break
+                    await asyncio.sleep(0.01)
+                self.assertTrue(FakeCamera.auto_exposure_started.is_set())
+                self.assertFalse(first_manager.is_streaming)
+                self.assertTrue(shared['_camera_operation_lock'].locked())
+                shared['_check_camera_health']()
+                recovery_task = shared.get('_recovery_task')
+                self.assertTrue(
+                    recovery_task is None or recovery_task.done())
+                self.assertIs(shared['mgr'], first_manager)
+                FakeCamera.auto_exposure_release.set()
+                await auto_exposure_task
+                self.assertIs(shared['mgr'], first_manager)
+                self.assertTrue(first_manager.is_streaming)
+                self.assertEqual(shared['exposure_us'], 12_345.0)
+
                 background = np.zeros((48, 64), dtype=np.float32)
                 reference = {'_manual': False, 'centroid_x': 10,
                              'centroid_y': 12}
                 shared['dark_frame'] = background
                 shared['_snap'] = reference
-                first_manager = shared['mgr']
                 for _ in range(3):
                     first_manager._record_acquisition_error('device disconnected')
                 shared['_check_camera_health']()

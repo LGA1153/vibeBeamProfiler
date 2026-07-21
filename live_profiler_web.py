@@ -729,23 +729,45 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             ref_x_input.value = None
             ref_y_input.value = None
 
-        def auto_expose():
-            mgr = state.get('mgr')
-            if mgr is None: return
-            auto_exp_btn.props('loading'); auto_exp_btn.disable()
-            def _run():
-                try:
-                    r = mgr.auto_exposure(target_pct=0.9)
-                    if r > 0:
-                        state['exposure_us'] = r; exp_input.value = r
-                        state['_ae_done'] = f'Auto exposure: {r:.0f} us'
-                    else:
-                        state['_ae_done'] = 'Auto exposure: no signal detected'
-                except Exception as e:
-                    state['_ae_done'] = f'Auto exposure failed: {e}'
-                finally:
-                    auto_exp_btn.props(remove='loading'); auto_exp_btn.enable()
-            _thr.Thread(target=_run, daemon=True).start()
+        async def auto_expose():
+            manager = state.get('mgr')
+            if manager is None:
+                return
+            auto_exp_btn.props('loading')
+            auto_exp_btn.disable()
+            target_id = state.get('_current_device_id') or 'unavailable'
+            _camera_log(f'auto exposure started: target={target_id}')
+            try:
+                async with operation_lock:
+                    if manager is not state.get('mgr'):
+                        raise RuntimeError('camera changed before operation started')
+                    exposure_us = await run.io_bound(
+                        manager.auto_exposure, target_pct=0.9)
+                if manager is not state.get('mgr'):
+                    raise RuntimeError('camera changed during operation')
+                if exposure_us > 0:
+                    state['exposure_us'] = exposure_us
+                    exp_input.value = exposure_us
+                    state['_ae_done'] = (
+                        f'Auto exposure: {exposure_us:.0f} us')
+                    _camera_log(
+                        f'auto exposure completed: target={target_id}; '
+                        f'exposure_us={exposure_us:.1f}')
+                else:
+                    state['_ae_done'] = 'Auto exposure: no signal detected'
+                    _camera_log(
+                        f'auto exposure found no signal: target={target_id}')
+            except Exception as exc:
+                state['_ae_done'] = f'Auto exposure failed: {exc}'
+                _camera_log(
+                    f'auto exposure failed: target={target_id}; '
+                    f'{exc.__class__.__name__}: {exc}')
+            finally:
+                auto_exp_btn.props(remove='loading')
+                if state.get('connection_state') == 'connected':
+                    auto_exp_btn.enable()
+
+        state['_auto_expose'] = auto_expose
 
         def capture_bg():
             mgr = state.get('mgr')

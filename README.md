@@ -217,7 +217,7 @@ coordinates, normalized to `[0°, 180°)`.
 |---------|----------|
 | **Results** | Metric dropdown (D4σ / FWHM / 1/e²) + unit selector. Displays Centroid, Major/Minor, rotation angle θ, ellipticity, peak, power, and R² (Gaussian fit only). |
 | **Alignment** | Set Ref records current beam centroid + widths + peak. Delta (Δ) shows real-time displacement from reference — position, size, and angle — useful for two-beam alignment and focus finding. The overlay dropdown switches the large image text between ΔXY, ΔSize, and Δθ. Target X/Y places a manual crosshair. |
-| **Camera** | Exp (us) + Auto Exp — exposure control with auto-exposure to ~90% of dynamic range |
+| **Camera** | Exp (us) + Auto Exp — exposure control with auto-exposure to ~90% of dynamic range; acquisition pauses during adjustment without triggering disconnect recovery |
 | **Background** | Bg Capture / Clear for dark-frame subtraction. Thr (threshold) zeroes pixels below the given value *after* dark-frame subtraction — suppresses residual noise for cleaner D4σ and centroid. |
 | **FPS** | Cam / UI / Plot frame rates |
 | **Profiles / Histogram** | Collapsible X/Y slice profiles and intensity histogram |
