@@ -75,7 +75,7 @@ automatically unless `--port` is specified.
 | **Centroid** | Center-of-mass of the intensity distribution |
 | **D4σ width** | Second-moment (4σ) beam width |
 | **Gaussian fit** | 2D elliptical Gaussian via Levenberg-Marquardt — most robust for near-Gaussian beams |
-| **1/e² width** | Elliptical Gaussian half-widths on major/minor axes |
+| **1/e² diameter** | Full elliptical Gaussian diameter (4σ) on major/minor axes |
 | **FWHM** | Horizontal and vertical slice through centroid |
 | **Ellipticity** | Minor / major axis ratio (always ≤ 1) |
 
@@ -105,7 +105,7 @@ and are not hidden by the documentation.
 For each new camera frame, the live analysis worker performs these steps:
 
 1. Read the newest raw frame and its frame number. A frame number already
-   analyzed is skipped.
+   analyzed is skipped. The full-resolution raw maximum supplies `Peak`.
 2. If the frame is wider than **Analysis resolution** (512 px by default), resize
    it with OpenCV `INTER_AREA` while preserving aspect ratio.
 3. Match the saved dark frame to the acquisition: use it directly when shapes
@@ -116,10 +116,11 @@ For each new camera frame, the live analysis worker performs these steps:
    clamp negative input values to zero.
 5. If a dark frame is active, subtract it pixel by pixel and clamp negative
    residuals to zero.
-6. Apply the user threshold in absolute ADC counts: values below the threshold
-   become zero.
-7. Calculate centroid, D4σ, horizontal/vertical FWHM, profiles, Peak, Power, and
-   optionally the 2D Gaussian fit from this processed analysis image.
+6. Calculate `Power (a.u.)` from this pre-threshold, background-subtracted image
+   and multiply it by the full/analysis pixel-count ratio. Then apply the user
+   threshold in absolute ADC counts: values below the threshold become zero.
+7. Calculate centroid, D4σ, horizontal/vertical FWHM, profiles, and optionally
+   the 2D Gaussian fit from this thresholded analysis image.
 8. When live analysis was resized, multiply positions and widths by the spatial
    scale to map them back to raw-frame/ROI pixel coordinates.
 9. Display the raw full-resolution frame and build the histogram from that raw
@@ -153,9 +154,8 @@ C = [[Σ((x-cx)² I)/P, Σ((x-cx)(y-cy) I)/P],
      [Σ((x-cx)(y-cy) I)/P, Σ((y-cy)² I)/P]]
 ```
 
-The intended major/minor diameters are `4√λmajor` and `4√λminor`, where the
-λ values are the eigenvalues of `C`. The current return order does not satisfy
-that major-first contract; see `CALC-001`.
+The major/minor diameters are returned as `4√λmajor` and `4√λminor`, where the
+λ values are the eigenvalues of `C`. The angle belongs to the major axis.
 
 **FWHM.** The algorithm rounds the centroid to a pixel, takes the horizontal row
 and vertical column through that pixel, and defines half height as
@@ -173,28 +173,26 @@ with a Levenberg-Marquardt fit initialized from centroid and second moments. If
 the long dimension exceeds 256 px, the fitter samples every
 `max_dimension // 256` pixels; dimensions from 257 through 511 therefore still
 use stride 1. It skips weak signals when peak `< 20` counts or peak `< 3 ×` the
-image median. Fit failure falls back to the moment estimate with `R² = 0`. The
-current Gaussian widths are `2σ`, i.e. 1/e² radii/half-widths; the target UI
-contract is an explicitly labelled full diameter (`CALC-004`).
+image median. Fit failure falls back to the moment estimate with `R² = 0`.
+Internally, Gaussian widths remain `2σ`, i.e. 1/e² radii/half-widths. The UI
+explicitly displays the corresponding full `1/e²` diameters (`4σ`).
 
 **Ellipticity.** The displayed value is the smaller D4σ width divided by the
 larger one, or 1 when both widths are zero.
 
-**Angle.** Internally, Gaussian and D4σ angles are radians. The target UI
-convention is degrees, 0° horizontal to the right, positive clockwise in image
-coordinates, normalized to `[0°, 180°)`. Current absolute-angle labels are not
-fully converted or normalized; see `CALC-002`.
+**Angle.** Internally, Gaussian and D4σ angles are radians. The UI displays
+degrees with 0° horizontal to the right, positive clockwise in image
+coordinates, normalized to `[0°, 180°)`.
 
 ### Peak, Power, display, and limitations
 
-- The intended `Peak` is the maximum raw full-resolution ADC count, suitable for
-  saturation awareness. The current value is taken from the processed,
-  potentially resized analysis image (`CALC-003`).
-- `Power` is an arbitrary-unit integrated image signal, not watts or joules. It
-  is not normalized for exposure, gain, quantum efficiency, wavelength, or
-  repetition rate. The current value is the thresholded analysis-image sum and
-  is not corrected for resize area, so it can change with Threshold and Analysis
-  resolution (`CALC-003`).
+- `Peak` is the maximum raw full-resolution ADC count, suitable for saturation
+  awareness. It is not affected by background subtraction, threshold, or
+  analysis downsampling.
+- `Power (a.u.)` is the pre-threshold, background-subtracted analysis-image sum
+  multiplied by the full/analysis pixel-count ratio. It is not watts or joules
+  and is not normalized for exposure, gain, quantum efficiency, wavelength, or
+  repetition rate.
 - The main image and histogram show raw counts even when background subtraction
   and thresholding affect the reported measurements.
 - Saturation and beam clipping at an ROI/sensor edge can bias every metric,

@@ -48,6 +48,21 @@ _DEFAULT_WEB_PORT = 8080
 _WEB_PORT_SCAN_LIMIT = 100
 
 
+def image_axis_angle_degrees(theta_radians: float) -> float:
+    """Return an image-space axis angle in degrees, normalized to [0, 180)."""
+    angle_degrees = math.degrees(theta_radians) % 180.0
+    if math.isclose(angle_degrees, 180.0, rel_tol=0.0, abs_tol=1e-12):
+        return 0.0
+    return angle_degrees
+
+
+def image_axis_angle_difference_degrees(current_radians: float,
+                                        reference_radians: float) -> float:
+    """Return the smallest unsigned difference between two unoriented axes."""
+    difference = abs((current_radians - reference_radians) % math.pi)
+    return math.degrees(min(difference, math.pi - difference))
+
+
 def _camera_config_path(create_parent: bool = False) -> Path:
     """Return the local camera-config path, creating runtime/ on request."""
     if create_parent:
@@ -185,14 +200,15 @@ def make_svg_overlay(result, img_w: int, img_h: int,
     cy = result.centroid_y
     # Use Gaussian widths if available, otherwise D4σ
     if result.gauss_r2 > 0 and result.gauss_wx > 0:
-        wm = result.gauss_wx / 2.0
-        wn = result.gauss_wy / 2.0
+        # Gaussian widths are internal 1/e² radii (2σ).
+        wm = result.gauss_wx
+        wn = result.gauss_wy
         theta = result.gauss_theta
     else:
         wm = result.d4sigma_wx / 2.0
         wn = result.d4sigma_wy / 2.0
         theta = result.d4sigma_theta
-    angle_deg = math.degrees(theta)
+    angle_deg = image_axis_angle_degrees(theta)
 
     # Centroid marker
     svg = (
@@ -426,9 +442,13 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                     dark = cv2.resize(dark, (small.shape[1], small.shape[0]),
                                       interpolation=cv2.INTER_AREA)
 
-            result = analyze_frame(small, dark_frame=dark,
-                                   do_gaussian_fit=state['do_gaussian'],
-                                   threshold=state.get('threshold', 0.0))
+            result = analyze_frame(
+                small,
+                dark_frame=dark,
+                do_gaussian_fit=state['do_gaussian'],
+                threshold=state.get('threshold', 0.0),
+                full_resolution_raw_frame=frame,
+            )
             # Scale results back to original coordinates
             if small is not frame:
                 s = w / aw
@@ -1599,8 +1619,10 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 dy = result.fwhm_y - snap['fwhm_y']
                 return f'ΔFWHM X/Y {_conv(dx):+.1f}, {_conv(dy):+.1f} {unit_label}'
             if metric == '1/e²' and show_gauss:
-                dmaj = result.gauss_wx - snap['gauss_wx']
-                dmin = result.gauss_wy - snap['gauss_wy']
+                dmaj = 2.0 * (result.gauss_wx - snap['gauss_wx'])
+                dmin = 2.0 * (result.gauss_wy - snap['gauss_wy'])
+                return (f'Δ1/e² Diameter Maj/Min '
+                        f'{_conv(dmaj):+.1f}, {_conv(dmin):+.1f} {unit_label}')
             else:
                 dmaj = result.d4sigma_wx - snap['d4sigma_wx']
                 dmin = result.d4sigma_wy - snap['d4sigma_wy']
@@ -1615,9 +1637,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             else:
                 t_cur = result.d4sigma_theta
                 t_ref = snap['d4sigma_theta']
-            diff = abs((t_cur - t_ref) % math.pi)
-            dt = min(diff, math.pi - diff)
-            return f'Δθ {math.degrees(dt):.1f}°'
+            return f'Δθ {image_axis_angle_difference_degrees(t_cur, t_ref):.1f}°'
 
         dx = result.centroid_x - snap['centroid_x']
         dy = result.centroid_y - snap['centroid_y']
@@ -1804,19 +1824,22 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             results_labels['minor'].set_text(f'FWHM Y {_conv(r.fwhm_y):.2f} {unit_label}')
             results_labels['theta'].set_text('')
         elif metric == '1/e²' and show_gauss and r.gauss_r2 > 0:
-            results_labels['major'].set_text(f'Major {_conv(r.gauss_wx):.2f} {unit_label}')
-            results_labels['minor'].set_text(f'Minor {_conv(r.gauss_wy):.2f} {unit_label}')
-            results_labels['theta'].set_text(f'θ {r.gauss_theta:.1f}°')
+            results_labels['major'].set_text(
+                f'1/e² Diameter Major {_conv(2.0 * r.gauss_wx):.2f} {unit_label}')
+            results_labels['minor'].set_text(
+                f'1/e² Diameter Minor {_conv(2.0 * r.gauss_wy):.2f} {unit_label}')
+            results_labels['theta'].set_text(
+                f'θ {image_axis_angle_degrees(r.gauss_theta):.1f}°')
         else:  # D4σ
             results_labels['major'].set_text(f'Major {_conv(r.d4sigma_wx):.2f} {unit_label}')
             results_labels['minor'].set_text(f'Minor {_conv(r.d4sigma_wy):.2f} {unit_label}')
-            theta_val = r.gauss_theta if (show_gauss and r.gauss_r2 > 0) else r.d4sigma_theta
-            results_labels['theta'].set_text(f'θ {theta_val:.1f}°')
+            results_labels['theta'].set_text(
+                f'θ {image_axis_angle_degrees(r.d4sigma_theta):.1f}°')
 
         # Ellipticity + Peak + Power
         results_labels['ellipt'].set_text(f'Ellipt {r.ellipticity:.4f}')
         results_labels['peak'].set_text(f'Peak {r.peak_fluence:.0f}')
-        results_labels['power'].set_text(f'Power {r.total_power:.0f}')
+        results_labels['power'].set_text(f'Power (a.u.) {r.total_power:.0f}')
 
         # R² (only Gaussian fit)
         if show_gauss:
@@ -1837,17 +1860,17 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 a['ref_centroid'].set_text(
                     f'Ref  ({_conv(snap["centroid_x"]):.1f}, {_conv(snap["centroid_y"]):.1f})')
                 a['ref_width'].set_text(
-                    f'1/e² {_conv(snap["gauss_wx"]):.1f}×{_conv(snap["gauss_wy"]):.1f}  '
-                    f'θ {snap["gauss_theta"]:.1f}°')
+                    f'1/e² Diameter {_conv(2.0 * snap["gauss_wx"]):.1f}×'
+                    f'{_conv(2.0 * snap["gauss_wy"]):.1f}  '
+                    f'θ {image_axis_angle_degrees(snap["gauss_theta"]):.1f}°')
             else:
                 a['ref_centroid'].set_text(
                     f'Ref  ({_conv(snap["centroid_x"]):.1f}, {_conv(snap["centroid_y"]):.1f})')
                 a['ref_width'].set_text(
                     f'D4σ {_conv(snap["d4sigma_wx"]):.1f}×{_conv(snap["d4sigma_wy"]):.1f}  '
-                    f'θ {snap["d4sigma_theta"]:.1f}°')
+                    f'θ {image_axis_angle_degrees(snap["d4sigma_theta"]):.1f}°')
             a['ref_peak'].set_text(f'Peak {snap["peak_fluence"]:.0f}')
             # Delta
-            import math as _math
             dx = r.centroid_x - snap['centroid_x']
             dy = r.centroid_y - snap['centroid_y']
             a['dx'].set_text(f'Δx {_conv(dx):+.1f} {unit_label}')
@@ -1868,10 +1891,20 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                     snap['d4sigma_wy'] if metric == 'D4σ' else snap['gauss_wy'])
                 t_cur = (r.d4sigma_theta if metric == 'D4σ' else r.gauss_theta)
                 t_ref = (snap['d4sigma_theta'] if metric == 'D4σ' else snap['gauss_theta'])
-                dt = min(abs(t_cur - t_ref), _math.pi - abs(t_cur - t_ref))
-                a['dsz_maj'].set_text(f'ΔMaj {_conv(dsz_maj):+.1f} {unit_label}')
-                a['dsz_min'].set_text(f'ΔMin {_conv(dsz_min):+.1f} {unit_label}')
-                a['dtheta'].set_text(f'Δθ {_math.degrees(dt):.1f}°')
+                if metric == '1/e²':
+                    dsz_maj *= 2.0
+                    dsz_min *= 2.0
+                    major_label = 'ΔDiameter Major'
+                    minor_label = 'ΔDiameter Minor'
+                else:
+                    major_label = 'ΔMaj'
+                    minor_label = 'ΔMin'
+                a['dsz_maj'].set_text(
+                    f'{major_label} {_conv(dsz_maj):+.1f} {unit_label}')
+                a['dsz_min'].set_text(
+                    f'{minor_label} {_conv(dsz_min):+.1f} {unit_label}')
+                a['dtheta'].set_text(
+                    f'Δθ {image_axis_angle_difference_degrees(t_cur, t_ref):.1f}°')
         else:
             for k in align_labels:
                 align_labels[k].set_text('')

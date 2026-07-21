@@ -9,9 +9,9 @@ or remove it as part of the same requested change.
 
 ## CALC-001 — D4sigma major/minor order is reversed
 
-- **Status:** Open
+- **Status:** Resolved
 - **Type:** Calculation semantics
-- **Observed behavior:** `d4sigma_width` applies `np.linalg.eigvalsh`, then assigns
+- **Previous behavior:** `d4sigma_width` applied `np.linalg.eigvalsh`, then assigned
   the smaller eigenvalue to `wx` and the larger eigenvalue to `wy`, while the
   public result contract and UI call `wx` the major axis.
 - **Impact:** The displayed D4sigma Major/Minor names are swapped for an
@@ -24,12 +24,16 @@ or remove it as part of the same requested change.
   `live_profiler_web.py::update_loop`.
 - **Target semantics:** Return and display `4*sqrt(lambda_major)` before
   `4*sqrt(lambda_minor)`, with the angle belonging to the major eigenvector.
+- **Resolution:** The eigenvalues are now returned major-first while the angle
+  remains paired with the major-axis direction.
+- **Validation:** `tests.test_beam_analysis.TestD4SigmaSemantics` covers
+  axis-aligned and rotated elliptical Gaussian frames.
 
 ## CALC-002 — Radian values are labelled as degrees
 
-- **Status:** Open
+- **Status:** Resolved
 - **Type:** Calculation display
-- **Observed behavior:** `BeamResult` stores Gaussian and D4sigma angles in
+- **Previous behavior:** `BeamResult` stores Gaussian and D4sigma angles in
   radians. Overlay geometry and delta-angle text convert them to degrees, but the
   Results and reference-width labels append a degree symbol directly.
 - **Impact:** Absolute angles in several UI fields are numerically wrong by a
@@ -40,12 +44,17 @@ or remove it as part of the same requested change.
   `live_profiler_web.py::make_svg_overlay`.
 - **Target semantics:** Convert radians to degrees and normalize the image-space
   clockwise major-axis angle to `[0, 180)`.
+- **Resolution:** All absolute UI angles now use one normalized conversion, D4σ
+  mode uses the D4σ angle, and angle deltas use the minimum modulo-180 distance.
+- **Validation:**
+  `tests.test_beam_analysis.TestAngleAndGaussianDisplaySemantics` covers angle
+  normalization, boundary wrapping, and normalized SVG rotation.
 
 ## CALC-003 — Peak and Power depend on analysis processing
 
-- **Status:** Open
+- **Status:** Resolved
 - **Type:** Scalar semantics
-- **Observed behavior:** `analyze_frame` computes both scalars from the prepared,
+- **Previous behavior:** `analyze_frame` computed both scalars from the prepared,
   thresholded analysis image. The live worker may first downsample that image and
   does not compensate its sum for the reduced pixel count. The UI label is
   `Power`, without `(a.u.)`.
@@ -61,12 +70,18 @@ or remove it as part of the same requested change.
   is the pre-threshold, background-subtracted analysis-image sum multiplied by
   the full/analysis pixel-count ratio; it remains uncalibrated and unnormalized
   for exposure or gain.
+- **Resolution:** The live worker now supplies the full-resolution raw frame;
+  Peak uses its maximum and Power uses the pre-threshold analysis sum with the
+  exact pixel-count ratio. The UI label is `Power (a.u.)`.
+- **Validation:** `tests.test_beam_analysis.TestScalarSemantics` covers the
+  full-resolution peak, background subtraction, threshold independence, and
+  pixel-area compensation.
 
 ## CALC-004 — Gaussian UI width is a radius, not the target diameter
 
-- **Status:** Open
+- **Status:** Resolved
 - **Type:** Width semantics
-- **Observed behavior:** Gaussian conversion returns `2*sigma`, the 1/e^2 radius
+- **Previous behavior:** Gaussian conversion returned `2*sigma`, the 1/e^2 radius
   (half-width), while the UI presents a generic Major/Minor width.
 - **Impact:** Users can interpret the value as a full beam diameter and obtain a
   factor-of-two error.
@@ -76,6 +91,12 @@ or remove it as part of the same requested change.
   `BeamResult.gauss_wx/gauss_wy`, Results and Alignment labels.
 - **Target semantics:** Keep the internal radius if useful, but display an
   explicitly labelled full 1/e^2 diameter in the user interface.
+- **Resolution:** Internal Gaussian values remain 1/e^2 radii. Results,
+  references, and deltas now show explicitly labelled doubled diameters, while
+  the SVG overlay uses the radius directly.
+- **Validation:**
+  `tests.test_beam_analysis.TestAngleAndGaussianDisplaySemantics` covers the
+  retained internal radius and Gaussian/D4σ overlay dimensions.
 
 ## DATA-001 — Profile source changes with analysis downsampling
 

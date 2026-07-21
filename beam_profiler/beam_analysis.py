@@ -200,8 +200,11 @@ def d4sigma_width(frame: np.ndarray,
     cov = np.array([[var_x, var_xy], [var_xy, var_y]])
     eigvals = np.linalg.eigvalsh(cov)
 
-    wx = 4.0 * np.sqrt(max(eigvals[0], 0))
-    wy = 4.0 * np.sqrt(max(eigvals[1], 0))
+    # eigvalsh returns ascending eigenvalues.  The public contract is
+    # major-axis diameter first; the analytic theta below is also the
+    # major-axis direction in image coordinates.
+    wx = 4.0 * np.sqrt(max(eigvals[1], 0))
+    wy = 4.0 * np.sqrt(max(eigvals[0], 0))
     theta = 0.5 * np.arctan2(2.0 * var_xy, var_x - var_y)
 
     return float(wx), float(wy), float(theta)
@@ -341,7 +344,10 @@ def fit_gaussian_2d(frame: np.ndarray,
 def analyze_frame(frame: np.ndarray,
                   dark_frame: np.ndarray | None = None,
                   do_gaussian_fit: bool = True,
-                  threshold: float = 0.0) -> BeamResult:
+                  threshold: float = 0.0,
+                  *,
+                  full_resolution_raw_frame: np.ndarray | None = None,
+                  ) -> BeamResult:
     """Run full beam analysis on a single frame.
 
     Args:
@@ -352,18 +358,30 @@ def analyze_frame(frame: np.ndarray,
                          Set False for fast centroid + D4σ only.
         threshold: Pixels below this value (after dark subtraction)
                    are zeroed. 0 = no threshold.
+        full_resolution_raw_frame: Optional raw acquisition frame before live
+                   analysis downsampling. Its maximum supplies Peak, and its
+                   pixel-count ratio compensates Power for downsampling. When
+                   omitted, ``frame`` is treated as the full-resolution input.
 
     Returns:
         BeamResult with all metrics.
     """
-    img = _prepare(frame, dark_frame, threshold)
+    prethreshold_img = _prepare(frame, dark_frame, threshold=0.0)
+    if threshold > 0:
+        img = prethreshold_img.copy()
+        img[img < threshold] = 0.0
+    else:
+        img = prethreshold_img
 
     cx, cy = centroid(img)
     wx_d4, wy_d4, th_d4 = d4sigma_width(img)
     fwhm_x_v, fwhm_y_v = fwhm_slice(img, cx, cy)
 
-    peak = float(np.max(img))
-    power = float(np.sum(img))
+    raw_frame = (frame if full_resolution_raw_frame is None
+                 else full_resolution_raw_frame)
+    peak = float(np.max(raw_frame))
+    pixel_area_ratio = raw_frame.size / frame.size
+    power = float(np.sum(prethreshold_img) * pixel_area_ratio)
     ellip = (min(wx_d4, wy_d4) / max(wx_d4, wy_d4)
              if max(wx_d4, wy_d4) > 0 else 1.0)
 
