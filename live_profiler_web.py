@@ -21,6 +21,13 @@ sys.path.insert(0, os.path.dirname(__file__))
 from beam_profiler.camera import (enumerate_all_devices_with_errors,
                                    get_camera_class, available_backends)
 from beam_profiler.beam_analysis import analyze_frame
+from beam_profiler.measurement_statistics import (
+    DEFAULT_AVERAGE_WINDOW_SIZE,
+    MAX_AVERAGE_WINDOW_SIZE,
+    MIN_AVERAGE_WINDOW_SIZE,
+    RollingBeamStatistics,
+    apply_averaged_statistics,
+)
 
 # ---------------------------------------------------------------------------
 # Display helpers
@@ -354,10 +361,62 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                      ('connected' if state.get('mgr') else 'disconnected'))
     state.setdefault('connection_error', '')
     state.setdefault('_recovery_generation', 0)
+    state.setdefault('average_enabled', False)
+    state.setdefault('average_window_size', DEFAULT_AVERAGE_WINDOW_SIZE)
+    state.setdefault('_average_reset_generation', 0)
+    state.setdefault('_average_snapshot', None)
+    average_statistics = state.get('_average_statistics')
+    if average_statistics is None:
+        average_statistics = RollingBeamStatistics(
+            state['average_window_size']
+        )
+        state['_average_statistics'] = average_statistics
+    elif average_statistics.window_size != state['average_window_size']:
+        average_statistics.set_window_size(state['average_window_size'])
     operation_lock = state.get('_camera_operation_lock')
     if operation_lock is None:
         operation_lock = asyncio.Lock()
         state['_camera_operation_lock'] = operation_lock
+
+    def _reset_average_statistics():
+        """Start a new averaging generation after a measurement change."""
+        state['_average_reset_generation'] = (
+            state.get('_average_reset_generation', 0) + 1
+        )
+        average_statistics.reset()
+        state['_average_snapshot'] = None
+
+    def _set_average_window_size(value):
+        if value is None:
+            size = state.get(
+                'average_window_size', DEFAULT_AVERAGE_WINDOW_SIZE
+            )
+        else:
+            size = int(value)
+        size = max(
+            MIN_AVERAGE_WINDOW_SIZE,
+            min(MAX_AVERAGE_WINDOW_SIZE, size),
+        )
+        if size != state.get('average_window_size'):
+            state['average_window_size'] = size
+            average_statistics.set_window_size(size)
+            state['_average_reset_generation'] = (
+                state.get('_average_reset_generation', 0) + 1
+            )
+            state['_average_snapshot'] = None
+        return size
+
+    def _record_average_result(sample_key, result, reset_generation):
+        """Publish an average only when the frame matches current settings."""
+        if not state.get('average_enabled', False):
+            return None
+        if reset_generation != state.get('_average_reset_generation', 0):
+            return None
+        snapshot = average_statistics.add(
+            sample_key, result
+        )
+        state['_average_snapshot'] = snapshot
+        return snapshot
 
     # ---- FPS tracker (real camera frames, not display refresh) ----
     state['_frame_count'] = 0
@@ -401,6 +460,9 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 time.sleep(0.005)  # no new frame yet, brief sleep
                 continue
             last_frame_num = fn
+            average_reset_generation = state.get(
+                '_average_reset_generation', 0
+            )
 
             # Update FPS based on real new frames
             state['_frame_count'] = state.get('_frame_count', 0) + 1
@@ -436,6 +498,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                     if not cropped and dark.shape[:2] != frame.shape[:2]:
                         state['dark_frame'] = None
                         state['_bg_status_dirty'] = True
+                        _reset_average_statistics()
                         dark = None
                 if dark is not None and dark.shape[:2] != small.shape[:2]:
                     import cv2
@@ -472,6 +535,11 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 result.col_profile_values = frame[cy_i, :].astype(np.float64).copy()
 
             result.frame = frame
+            _record_average_result(
+                (id(mgr), fn),
+                result,
+                average_reset_generation,
+            )
             state['_latest_result'] = result
             state['_latest_frame'] = frame
 
@@ -606,6 +674,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                                     'bit_depth': state['_bit_depth'],
                                     'readout_config': state['_readout_config'],
                                 }
+                                _reset_average_statistics()
                                 ui.notify(f'Readout: {cfg["speed_name"]} {cfg["gain_name"]} {cfg["bit_depth"]}-bit')
                     readout_select.on('update:model-value', lambda _: _on_readout_change())
                     gain_step = state.get('gain_step', 0.1)
@@ -664,12 +733,57 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                         d4_check = ui.checkbox('D4σ', value=state.get('compute_d4sigma', True))
                         fwhm_check = ui.checkbox('FWHM', value=state.get('compute_fwhm', True))
                         gauss_check = ui.checkbox('Gauss', value=state.get('do_gaussian', False))
-                        gauss_check.on('update:model-value',
-                                       lambda: state.update({'do_gaussian': gauss_check.value}) or _update_metric())
+                        def _on_gaussian_change():
+                            state['do_gaussian'] = gauss_check.value
+                            _reset_average_statistics()
+                            _update_metric()
+                        gauss_check.on(
+                            'update:model-value',
+                            lambda: _on_gaussian_change(),
+                        )
                     d4_check.on('update:model-value',
                                 lambda: state.update({'compute_d4sigma': d4_check.value}) or _update_metric())
                     fwhm_check.on('update:model-value',
                                  lambda: state.update({'compute_fwhm': fwhm_check.value}) or _update_metric())
+                with ui.row().classes('items-center gap-3'):
+                    ui.label('Statistics:')
+                    average_check = ui.checkbox(
+                        'Average', value=state['average_enabled']
+                    )
+                    ui.label('Frames:')
+                    average_window_input = ui.number(
+                        value=state['average_window_size'],
+                        min=MIN_AVERAGE_WINDOW_SIZE,
+                        max=MAX_AVERAGE_WINDOW_SIZE,
+                        format='%d',
+                    ).classes('w-20')
+
+                    def _on_average_toggle():
+                        state['average_enabled'] = bool(
+                            average_check.value
+                        )
+                        _reset_average_statistics()
+
+                    def _on_average_window_change():
+                        size = _set_average_window_size(
+                            average_window_input.value
+                        )
+                        if average_window_input.value != size:
+                            average_window_input.value = size
+                            average_window_input.update()
+
+                    average_check.on(
+                        'update:model-value',
+                        lambda: _on_average_toggle(),
+                    )
+                    average_window_input.on(
+                        'blur', _on_average_window_change
+                    )
+                    ui.button(
+                        'Reset',
+                        icon='restart_alt',
+                        on_click=_reset_average_statistics,
+                    ).props('flat dense')
 
     _settings_visible = False
     def _toggle_settings():
@@ -692,7 +806,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         # --- callback functions (must be defined before UI that references them) ---
         def snap_overlay():
             """Set Ref — always records current beam measurement."""
-            r = state.get('_latest_result')
+            r = (state.get('_presented_result')
+                 or state.get('_latest_result'))
             if r is None:
                 return
             state['_snap'] = {'centroid_x': r.centroid_x, 'centroid_y': r.centroid_y,
@@ -748,6 +863,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 if exposure_us > 0:
                     state['exposure_us'] = exposure_us
                     exp_input.value = exposure_us
+                    _reset_average_statistics()
                     state['_ae_done'] = (
                         f'Auto exposure: {exposure_us:.0f} us')
                     _camera_log(
@@ -779,6 +895,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                     df = mgr.capture_dark_frame(n_frames=10)
                     if df is not None:
                         state['dark_frame'] = df
+                        _reset_average_statistics()
                         bg_status.set_text(f'Bg: ON ({df.mean():.0f})')
                     else:
                         ui.notify('Background capture failed', type='negative')
@@ -787,10 +904,13 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             _thr.Thread(target=_run, daemon=True).start()
 
         def clear_bg():
-            state['dark_frame'] = None; bg_status.set_text('Bg: OFF')
+            state['dark_frame'] = None
+            _reset_average_statistics()
+            bg_status.set_text('Bg: OFF')
 
         def toggle_method():
             state['do_gaussian'] = not state['do_gaussian']
+            _reset_average_statistics()
             _update_metric()
 
         # RIGHT: results, alignment, camera, tools, fps
@@ -801,6 +921,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 state.setdefault('compute_fwhm', True)
                 with ui.row().classes('items-center gap-2'):
                     ui.label('Results').classes('text-subtitle2 text-bold')
+                    average_badge = ui.badge('').classes('text-caption')
+                    average_badge.set_visibility(False)
                     metric_select = ui.select(
                         options=['D4σ', 'FWHM'],
                         value=state['display_metric'],
@@ -911,7 +1033,12 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                             threshold_input = ui.number(value=state.setdefault('threshold', 0.0),
                                                         min=0, max=thresh_max, format='%.1f').classes('w-18')
                             def _on_thresh():
-                                state['threshold'] = threshold_input.value
+                                value = threshold_input.value
+                                if value is None:
+                                    return
+                                if value != state.get('threshold', 0.0):
+                                    state['threshold'] = value
+                                    _reset_average_statistics()
                             threshold_input.on('blur', _on_thresh)
 
                 # ====================== FPS =============================
@@ -980,6 +1107,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         state.setdefault('_camera_profile', {})['roi'] = state['_roi']
         state['max_analysis_width'] = min(512, w)
         anal_w.value = state['max_analysis_width']
+        _reset_average_statistics()
         actual_cx = ox + w // 2
         actual_cy = oy + h // 2
         if state['mgr']._roi_aligned:
@@ -1006,6 +1134,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         state.setdefault('_camera_profile', {})['roi'] = state['_roi']
         state['max_analysis_width'] = 512
         anal_w.value = 512
+        _reset_average_statistics()
         ui.notify('ROI reset to full sensor')
 
     def _set_camera_controls_enabled(enabled: bool):
@@ -1023,6 +1152,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                               notify_message: str | None = None,
                               notify_type: str = 'info'):
         old_state = state.get('connection_state')
+        if old_state == 'connected' and new_state != 'connected':
+            _reset_average_statistics()
         state['connection_state'] = new_state
         state['connection_error'] = detail if new_state != 'connected' else ''
         text = {
@@ -1244,6 +1375,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             ref_y_input.value = None
 
     def _apply_connected_camera(device, result, snapshot=None):
+        _reset_average_statistics()
         manager = result['manager']
         st = result['status']
         state['mgr'] = manager
@@ -1618,6 +1750,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         if mgr:
             mgr.set_exposure(float(state['exposure_us']))
             mgr.set_gain(float(state['gain_db']))
+            _reset_average_statistics()
 
     def _format_delta_overlay_text(result, snap):
         unit = state.get('display_unit', 'px')
@@ -1641,6 +1774,9 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 dy = result.fwhm_y - snap['fwhm_y']
                 return f'ΔFWHM X/Y {_conv(dx):+.1f}, {_conv(dy):+.1f} {unit_label}'
             if metric == '1/e²' and show_gauss:
+                if (result.gauss_r2 <= 0
+                        or snap.get('gauss_r2', 0) <= 0):
+                    return 'ΔSize N/A'
                 dmaj = 2.0 * (result.gauss_wx - snap['gauss_wx'])
                 dmin = 2.0 * (result.gauss_wy - snap['gauss_wy'])
                 return (f'Δ1/e² Diameter Maj/Min '
@@ -1654,6 +1790,9 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             if snap.get('_manual'):
                 return 'Δθ N/A'
             if metric == '1/e²' and show_gauss:
+                if (result.gauss_r2 <= 0
+                        or snap.get('gauss_r2', 0) <= 0):
+                    return 'Δθ N/A'
                 t_cur = result.gauss_theta
                 t_ref = snap['gauss_theta']
             else:
@@ -1690,6 +1829,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             ui.notify('Config load failed; see terminal for details',
                       type='negative')
             return
+        _reset_average_statistics()
         ui.notify(f'Config loaded from {path.relative_to(PROJECT_ROOT)}',
                   type='positive')
 
@@ -1715,7 +1855,18 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
 
         # Read latest analysis result from background thread
         if state['demo']:
+            average_reset_generation = state.get(
+                '_average_reset_generation', 0
+            )
             result = demo_frame()
+            state['_demo_average_sequence'] = (
+                state.get('_demo_average_sequence', 0) + 1
+            )
+            _record_average_result(
+                ('demo', state['_demo_average_sequence']),
+                result,
+                average_reset_generation,
+            )
         else:
             result = state.get('_latest_result')
         update_fps()
@@ -1731,8 +1882,24 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             bg_status.set_text('Bg: OFF')
         status_label.set_text(state['status_text'])
 
+        average_enabled = state.get('average_enabled', False)
+        average_snapshot = state.get('_average_snapshot')
+        average_badge.set_visibility(average_enabled)
+        if average_enabled:
+            sample_count = (
+                average_snapshot.sample_count
+                if average_snapshot is not None else 0
+            )
+            average_badge.set_text(
+                f'AVG {sample_count}/{state["average_window_size"]}'
+            )
+
         if result is None:
+            state['_presented_result'] = None
             return
+        if average_enabled and average_snapshot is not None:
+            result = apply_averaged_statistics(result, average_snapshot)
+        state['_presented_result'] = result
 
         # Downscale frame for display
         frame = result.frame
@@ -1845,13 +2012,22 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             results_labels['major'].set_text(f'FWHM X {_conv(r.fwhm_x):.2f} {unit_label}')
             results_labels['minor'].set_text(f'FWHM Y {_conv(r.fwhm_y):.2f} {unit_label}')
             results_labels['theta'].set_text('')
-        elif metric == '1/e²' and show_gauss and r.gauss_r2 > 0:
-            results_labels['major'].set_text(
-                f'1/e² Diameter Major {_conv(2.0 * r.gauss_wx):.2f} {unit_label}')
-            results_labels['minor'].set_text(
-                f'1/e² Diameter Minor {_conv(2.0 * r.gauss_wy):.2f} {unit_label}')
-            results_labels['theta'].set_text(
-                f'θ {image_axis_angle_degrees(r.gauss_theta):.1f}°')
+        elif metric == '1/e²' and show_gauss:
+            if r.gauss_r2 > 0:
+                results_labels['major'].set_text(
+                    f'1/e² Diameter Major '
+                    f'{_conv(2.0 * r.gauss_wx):.2f} {unit_label}')
+                results_labels['minor'].set_text(
+                    f'1/e² Diameter Minor '
+                    f'{_conv(2.0 * r.gauss_wy):.2f} {unit_label}')
+                results_labels['theta'].set_text(
+                    f'θ {image_axis_angle_degrees(r.gauss_theta):.1f}°')
+            else:
+                results_labels['major'].set_text(
+                    '1/e² Diameter Major N/A')
+                results_labels['minor'].set_text(
+                    '1/e² Diameter Minor N/A')
+                results_labels['theta'].set_text('θ N/A')
         else:  # D4σ
             results_labels['major'].set_text(f'Major {_conv(r.d4sigma_wx):.2f} {unit_label}')
             results_labels['minor'].set_text(f'Minor {_conv(r.d4sigma_wy):.2f} {unit_label}')
@@ -1881,10 +2057,15 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             elif metric == '1/e²' and show_gauss:
                 a['ref_centroid'].set_text(
                     f'Ref  ({_conv(snap["centroid_x"]):.1f}, {_conv(snap["centroid_y"]):.1f})')
-                a['ref_width'].set_text(
-                    f'1/e² Diameter {_conv(2.0 * snap["gauss_wx"]):.1f}×'
-                    f'{_conv(2.0 * snap["gauss_wy"]):.1f}  '
-                    f'θ {image_axis_angle_degrees(snap["gauss_theta"]):.1f}°')
+                if snap.get('gauss_r2', 0) > 0:
+                    a['ref_width'].set_text(
+                        f'1/e² Diameter '
+                        f'{_conv(2.0 * snap["gauss_wx"]):.1f}×'
+                        f'{_conv(2.0 * snap["gauss_wy"]):.1f}  '
+                        f'θ '
+                        f'{image_axis_angle_degrees(snap["gauss_theta"]):.1f}°')
+                else:
+                    a['ref_width'].set_text('1/e² Diameter N/A')
             else:
                 a['ref_centroid'].set_text(
                     f'Ref  ({_conv(snap["centroid_x"]):.1f}, {_conv(snap["centroid_y"]):.1f})')
@@ -1906,6 +2087,12 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 a['dsz_maj'].set_text(f'ΔFWHM X {_conv(dsz_x):+.1f} {unit_label}')
                 a['dsz_min'].set_text(f'ΔFWHM Y {_conv(dsz_y):+.1f} {unit_label}')
                 a['dtheta'].set_text('')
+            elif (metric == '1/e²'
+                  and (r.gauss_r2 <= 0
+                       or snap.get('gauss_r2', 0) <= 0)):
+                a['dsz_maj'].set_text('ΔDiameter Major N/A')
+                a['dsz_min'].set_text('ΔDiameter Minor N/A')
+                a['dtheta'].set_text('Δθ N/A')
             else:
                 dsz_maj = (r.d4sigma_wx if metric == 'D4σ' else r.gauss_wx) - (
                     snap['d4sigma_wx'] if metric == 'D4σ' else snap['gauss_wx'])

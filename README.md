@@ -132,6 +132,26 @@ while exposure, gain, readout mode, pixel format, ROI, and relevant camera state
 remain compatible. The current missing warning for ordinary setting changes is
 tracked as `WARN-002`.
 
+### Rolling measurement average
+
+Enable **Average** in **Settings → Analysis** to display the mean of the most
+recent unique analyzed frames. The window is configurable from 2 to 1000 frames
+(10 by default). During warm-up, the compact `AVG n/N` badge beside Results
+shows the available sample count; **Reset** starts a new window immediately.
+
+The average covers centroid, all width metrics, axis angles, ellipticity, Peak,
+Power, and valid Gaussian R² values. Axis angles use a 180°-periodic circular
+mean, so values around 0°/180° average correctly. Invalid Gaussian fits are
+excluded from Gaussian width, angle, and R² averages. The displayed image,
+histogram, and X/Y profiles remain the latest raw frame, while Results, the beam
+overlay, Alignment deltas, and Set Ref use the averaged measurements.
+
+The window resets after camera or measurement-setting changes, including
+exposure, gain, auto exposure, ROI, readout/pixel format, background, threshold,
+Gaussian computation, and camera-config loading. Metric, unit, colormap, and
+reference changes do not reset it. Averaging is for responsive relative
+comparison; it does not add calibration or metrology-grade accuracy.
+
 ### Mathematical definitions
 
 Let the processed analysis image be `I(x, y)` and let
@@ -215,7 +235,7 @@ coordinates, normalized to `[0°, 180°)`.
 
 | Section | Controls |
 |---------|----------|
-| **Results** | Metric dropdown (D4σ / FWHM / 1/e²) + unit selector. Displays Centroid, Major/Minor, rotation angle θ, ellipticity, peak, power, and R² (Gaussian fit only). |
+| **Results** | Metric dropdown (D4σ / FWHM / 1/e²) + unit selector. Displays Centroid, Major/Minor, rotation angle θ, ellipticity, peak, power, and R² (Gaussian fit only). A compact `AVG n/N` badge appears while rolling averaging is enabled. |
 | **Alignment** | Set Ref records current beam centroid + widths + peak. Delta (Δ) shows real-time displacement from reference — position, size, and angle — useful for two-beam alignment and focus finding. The overlay dropdown switches the large image text between ΔXY, ΔSize, and Δθ. Target X/Y places a manual crosshair. |
 | **Camera** | Exp (us) + Auto Exp — exposure control with auto-exposure to ~90% of dynamic range; acquisition pauses during adjustment without triggering disconnect recovery |
 | **Background** | Bg Capture / Clear for dark-frame subtraction. Thr (threshold) zeroes pixels below the given value *after* dark-frame subtraction — suppresses residual noise for cleaner D4σ and centroid. |
@@ -226,7 +246,7 @@ coordinates, normalized to `[0°, 180°)`.
 - **Camera:** pixel format, readout config (sCMOS), gain, exposure limits, config save/load (`runtime/camera_config.cfg`; acquisition pauses briefly during the SDK operation; see `STATE-001` for the current post-load UI synchronization limitation)
 - **ROI:** center CX/CY + W/H in px, validated against sensor
 - **Display:** colormap, max px
-- **Analysis:** compute checkboxes (D4σ, FWHM, Gaussian fit), analysis resolution, pixel size, delta font
+- **Analysis:** compute checkboxes (D4σ, FWHM, Gaussian fit), analysis resolution, pixel size, delta font, and rolling-average enable/window/reset controls
 
 ## Usage guide
 
@@ -238,6 +258,7 @@ coordinates, normalized to `[0°, 180°)`.
 4. If D4σ is noisy, set **Thr** (threshold, next to Background controls) to suppress residual background noise — e.g. 3–5 counts. This zeroes out low-level pixels *after* dark-frame subtraction and improves D4σ accuracy. Threshold max auto-adjusts to the camera's bit depth (255 @ 8-bit, 4095 @ 12-bit, 65535 @ 16-bit)
 5. The unit defaults to µm (pixel size auto-detected from camera model). Switch to px or mm with the dropdown next to Results
 6. Read beam widths from the Results panel. Switch the **metric dropdown** (D4σ / FWHM / 1/e²) to compare different width measures. Enable Gaussian fit in Settings → Analysis to see 1/e² and R²
+7. For a steadier readout, enable **Average** in Settings → Analysis, choose the frame window, and watch `AVG n/N` fill. Use **Reset** before starting a new comparison.
 
 ### Beam alignment with the reference overlay
 
@@ -265,6 +286,7 @@ beam_profiler/               # Core library
 ├── camera_hikvision.py      # Hikvision MVS backend
 ├── camera_photometrics.py   # Teledyne PVCAM backend
 ├── beam_analysis.py         # Centroid, Gaussian fit, D4σ, FWHM
+├── measurement_statistics.py # Rolling scalar measurement average
 └── utils.py                 # Pixel format conversion utilities
 tests/                       # Standard-library unittest suite
 live_profiler_web.py         # NiceGUI browser-based profiler (primary UI)
