@@ -230,6 +230,7 @@ coordinates, normalized to `[0°, 180°)`.
 - If acquisition stops or repeated SDK errors occur, the app rescans and reconnects the same serial-number/MAC camera at 0, 5, 15, 30, and 60 seconds. It never silently switches to another camera. Detection and every recovery attempt are logged to the shell.
 - After five failures, the status remains **Disconnected** and manual Refresh/Reconnect stays available. Starting with no camera also remains recoverable; it no longer forces Demo mode.
 - Same-camera recovery restores exposure, gain, readout mode, pixel format, ROI, background, and alignment reference when compatible. Unsafe background/reference state is cleared with a warning.
+- Manual camera switching keeps a separate in-memory state for each camera with a unique serial-number/MAC identity. A camera opens with no reference or background the first time it is selected; returning to it restores only its own acquisition settings, alignment reference, and compatible background. Restored state shows a warning because the setup may have changed, and a restored background is labelled `Bg: ON (restored)` until it is captured again or cleared. State is not retained for cameras with missing or ambiguous identity.
 
 **Right panel sections:**
 

@@ -146,22 +146,66 @@ def find_device_by_stable_id(devices, stable_id):
     return matches[0] if len(matches) == 1 else None
 
 
-def camera_snapshot_compatible(snapshot: dict, status) -> bool:
-    """Check whether saved image-dependent state is safe to reuse."""
+def camera_reference_snapshot_compatible(snapshot: dict, status) -> bool:
+    """Check whether a saved reference uses the current ROI coordinates."""
     roi = snapshot.get('roi')
-    if roi and tuple(roi) != (
+    if not roi or tuple(roi) != (
             status.offset_x, status.offset_y, status.width, status.height):
         return False
+    return True
+
+
+def camera_background_snapshot_compatible(snapshot: dict, status) -> bool:
+    """Check whether a saved pixel-level background can be reused directly."""
+    if not camera_reference_snapshot_compatible(snapshot, status):
+        return False
     pixel_format = snapshot.get('pixel_format')
-    if pixel_format and pixel_format != status.pixel_format:
+    if (not pixel_format or not status.pixel_format or
+            pixel_format != status.pixel_format):
         return False
     bit_depth = snapshot.get('bit_depth')
-    if bit_depth and status.bit_depth and bit_depth != status.bit_depth:
+    if not bit_depth or not status.bit_depth or bit_depth != status.bit_depth:
         return False
     dark_frame = snapshot.get('dark_frame')
-    if dark_frame is not None and dark_frame.shape[:2] != (status.height, status.width):
+    if (dark_frame is not None and
+            dark_frame.shape[:2] != (status.height, status.width)):
         return False
     return True
+
+
+def camera_snapshot_compatible(snapshot: dict, status) -> bool:
+    """Retain the legacy combined image-state compatibility check."""
+    return camera_background_snapshot_compatible(snapshot, status)
+
+
+def unique_device_stable_id(devices, device) -> str | None:
+    """Return a cache-safe identity when exactly one listed device matches."""
+    if device is None or not device.stable_id:
+        return None
+    matches = [
+        candidate for candidate in devices
+        if candidate.stable_id == device.stable_id
+    ]
+    return device.stable_id if len(matches) == 1 else None
+
+
+def camera_state_restore_warning(restored: list[str],
+                                 cleared: list[str]) -> str:
+    """Describe restoring image-dependent state for the selected camera."""
+    messages = []
+    if restored:
+        message = (
+            'Restored this camera\'s ' + ' and '.join(restored) +
+            '; this assumes the optical setup and acquisition conditions '
+            'have not changed.'
+        )
+        messages.append(message)
+    if cleared:
+        messages.append(
+            'Cleared this camera\'s incompatible ' +
+            ' and '.join(cleared) + '.'
+        )
+    return ' '.join(messages)
 
 
 def _device_label(device) -> str:
@@ -361,6 +405,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                      ('connected' if state.get('mgr') else 'disconnected'))
     state.setdefault('connection_error', '')
     state.setdefault('_recovery_generation', 0)
+    state.setdefault('_camera_snapshots_by_stable_id', {})
+    state.setdefault('_background_restored_from_cache', False)
     state.setdefault('average_enabled', False)
     state.setdefault('average_window_size', DEFAULT_AVERAGE_WINDOW_SIZE)
     state.setdefault('_average_reset_generation', 0)
@@ -385,6 +431,14 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         )
         average_statistics.reset()
         state['_average_snapshot'] = None
+
+    def _background_status_text():
+        dark = state.get('dark_frame')
+        if dark is None:
+            return 'Bg: OFF'
+        if state.get('_background_restored_from_cache'):
+            return 'Bg: ON (restored)'
+        return f'Bg: ON ({dark.mean():.0f})'
 
     def _set_average_window_size(value):
         if value is None:
@@ -497,6 +551,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                             cropped = True
                     if not cropped and dark.shape[:2] != frame.shape[:2]:
                         state['dark_frame'] = None
+                        state['_background_restored_from_cache'] = False
                         state['_bg_status_dirty'] = True
                         _reset_average_statistics()
                         dark = None
@@ -895,8 +950,9 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                     df = mgr.capture_dark_frame(n_frames=10)
                     if df is not None:
                         state['dark_frame'] = df
+                        state['_background_restored_from_cache'] = False
                         _reset_average_statistics()
-                        bg_status.set_text(f'Bg: ON ({df.mean():.0f})')
+                        bg_status.set_text(_background_status_text())
                     else:
                         ui.notify('Background capture failed', type='negative')
                 finally:
@@ -905,8 +961,9 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
 
         def clear_bg():
             state['dark_frame'] = None
+            state['_background_restored_from_cache'] = False
             _reset_average_statistics()
-            bg_status.set_text('Bg: OFF')
+            bg_status.set_text(_background_status_text())
 
         def toggle_method():
             state['do_gaussian'] = not state['do_gaussian']
@@ -1261,6 +1318,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             'bit_depth': state.get('_bit_depth'),
             'readout_config': state.get('_readout_config'),
             'dark_frame': state.get('dark_frame'),
+            'background_restored_from_cache': state.get(
+                '_background_restored_from_cache', False),
             'snap': dict(state['_snap']) if state.get('_snap') else None,
         })
         return profile
@@ -1281,8 +1340,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         """Blocking SDK work; called through ``run.io_bound``."""
         manager = get_camera_class(device.backend)()
         warnings = []
-        geometry_ok = True
-        photometric_ok = True
+        reference_restore_ok = True
+        background_restore_ok = True
         try:
             manager.open(device_index=device.index)
             if snapshot:
@@ -1295,7 +1354,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                             gain_index=readout.get('gain_index'),
                         )
                     except Exception as exc:
-                        geometry_ok = False
+                        background_restore_ok = False
                         warnings.append(f'readout restore failed: {exc}')
                 pixel_format = snapshot.get('pixel_format')
                 if pixel_format and device.backend != 'photometrics':
@@ -1303,26 +1362,27 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                         if manager.set_pixel_format(pixel_format) is False:
                             raise RuntimeError('camera rejected the format')
                     except Exception as exc:
-                        geometry_ok = False
+                        background_restore_ok = False
                         warnings.append(f'pixel format restore failed: {exc}')
                 roi = snapshot.get('roi')
                 if roi:
                     try:
                         manager.set_roi(*roi)
                     except Exception as exc:
-                        geometry_ok = False
+                        reference_restore_ok = False
+                        background_restore_ok = False
                         warnings.append(f'ROI restore failed: {exc}')
                 try:
                     if snapshot.get('exposure_us') is not None:
                         manager.set_exposure(float(snapshot['exposure_us']))
                 except Exception as exc:
-                    photometric_ok = False
+                    background_restore_ok = False
                     warnings.append(f'exposure restore failed: {exc}')
                 try:
                     if snapshot.get('gain') is not None:
                         manager.set_gain(snapshot['gain'])
                 except Exception as exc:
-                    photometric_ok = False
+                    background_restore_ok = False
                     warnings.append(f'gain restore failed: {exc}')
             else:
                 manager.reset_roi()
@@ -1339,9 +1399,16 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             except Exception:
                 gain_info = {'value': 0, 'min': 0, 'max': 30,
                              'step': 0.1, 'label': 'Gain', 'unit': ''}
-            geometry_ok = (geometry_ok and
-                           (not snapshot or
-                            camera_snapshot_compatible(snapshot, camera_status)))
+            reference_compatible = (
+                reference_restore_ok and
+                (not snapshot or camera_reference_snapshot_compatible(
+                    snapshot, camera_status))
+            )
+            background_compatible = (
+                background_restore_ok and
+                (not snapshot or camera_background_snapshot_compatible(
+                    snapshot, camera_status))
+            )
             return {
                 'manager': manager,
                 'status': camera_status,
@@ -1351,8 +1418,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 'current_readout': current_readout,
                 'exposure_limits': exposure_limits,
                 'gain_info': gain_info,
-                'geometry_compatible': geometry_ok,
-                'dark_compatible': geometry_ok and photometric_ok,
+                'reference_compatible': reference_compatible,
+                'background_compatible': background_compatible,
                 'warnings': warnings,
             }
         except Exception:
@@ -1374,7 +1441,9 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             ref_x_input.value = None
             ref_y_input.value = None
 
-    def _apply_connected_camera(device, result, snapshot=None):
+    def _apply_connected_camera(device, result, snapshot=None, *,
+                                camera_changed=False,
+                                restored_from_cache=False):
         _reset_average_statistics()
         manager = result['manager']
         st = result['status']
@@ -1391,26 +1460,43 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         state['sensor_label'] = f'Sensor: {st.sensor_width}×{st.sensor_height}'
 
         cleared = []
+        restored = []
         if snapshot:
-            if result['dark_compatible']:
+            reference_compatible = result['reference_compatible']
+            background_compatible = result['background_compatible']
+
+            if background_compatible:
                 state['dark_frame'] = snapshot.get('dark_frame')
+                state['_background_restored_from_cache'] = bool(
+                    snapshot.get('dark_frame') is not None and
+                    (restored_from_cache or snapshot.get(
+                        'background_restored_from_cache', False))
+                )
+                if (restored_from_cache and
+                        snapshot.get('dark_frame') is not None):
+                    restored.append('background')
             else:
                 state['dark_frame'] = None
+                state['_background_restored_from_cache'] = False
                 if snapshot.get('dark_frame') is not None:
                     cleared.append('background')
-            if result['geometry_compatible']:
+            if reference_compatible:
                 state['_snap'] = snapshot.get('snap')
+                if restored_from_cache and snapshot.get('snap') is not None:
+                    restored.append('alignment reference')
             else:
                 state['_snap'] = None
                 if snapshot.get('snap') is not None:
                     cleared.append('alignment reference')
         else:
             state['dark_frame'] = None
+            state['_background_restored_from_cache'] = False
             state['_snap'] = None
+
+        if snapshot is None or camera_changed:
             state['_latest_result'] = None
 
-        dark = state.get('dark_frame')
-        bg_status.set_text(f'Bg: ON ({dark.mean():.0f})' if dark is not None else 'Bg: OFF')
+        bg_status.set_text(_background_status_text())
         _restore_reference_widgets(snapshot)
 
         from beam_profiler.utils import max_value_for_bit_depth
@@ -1471,7 +1557,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             readout_label.set_visibility(False)
             readout_select.set_visibility(False)
 
-        if not snapshot:
+        if not snapshot or camera_changed:
             pixel_size = PIXEL_SIZE_UM.get(st.device_model)
             if pixel_size is not None:
                 state['pixel_size_um'] = pixel_size
@@ -1503,24 +1589,70 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         if result['warnings']:
             _notify('Connected with restore warnings: ' + '; '.join(result['warnings']),
                     type='warning')
-        if cleared:
+        if restored_from_cache:
+            target_id = device.stable_id or 'unavailable'
+            restored_text = ', '.join(restored) if restored else 'none'
+            cleared_text = ', '.join(cleared) if cleared else 'none'
+            _camera_log(
+                f'manual camera state restore: target={target_id}; '
+                f'restored={restored_text}; '
+                f'cleared={cleared_text}')
+            warning = camera_state_restore_warning(restored, cleared)
+            if warning:
+                _notify(warning, type='warning')
+        elif cleared:
             _notify('Cleared incompatible ' + ' and '.join(cleared), type='warning')
 
-    async def reconnect():
+    async def reconnect(selected_device=None):
         if state['demo']:
             return
-        device = device_map.get(device_select.value)
+        device = selected_device or device_map.get(device_select.value)
         if device is None:
             _notify('Select a camera first', type='warning')
             return
         state['_recovery_generation'] += 1
-        snapshot = (_make_reconnect_snapshot()
-                    if device.stable_id and
-                    device.stable_id == state.get('_current_device_id') else None)
+        source_device = state.get('_current_device_info')
+        source_snapshot = _make_reconnect_snapshot()
+        devices = state.get('_devices', [])
+        source_cache_id = unique_device_stable_id(devices, source_device)
+        target_cache_id = unique_device_stable_id(devices, device)
+        snapshots_by_id = state['_camera_snapshots_by_stable_id']
+        if source_cache_id:
+            snapshots_by_id[source_cache_id] = source_snapshot
+        same_camera = bool(
+            source_cache_id and target_cache_id and
+            source_cache_id == target_cache_id
+        )
+        target_snapshot = (
+            source_snapshot if same_camera else
+            snapshots_by_id.get(target_cache_id)
+            if target_cache_id else None
+        )
+        restored_from_cache = bool(not same_camera and target_snapshot)
+        camera_changed = not same_camera
+        identity_warnings = []
+        has_source_image_state = bool(
+            source_snapshot.get('snap') is not None or
+            source_snapshot.get('dark_frame') is not None
+        )
+        if camera_changed and source_device is not None:
+            if source_cache_id is None and has_source_image_state:
+                identity_warnings.append(
+                    'Current camera Ref/background cannot be remembered '
+                    'because its identity is unavailable or ambiguous.'
+                )
+        if target_cache_id is None:
+            identity_warnings.append(
+                'Selected camera Ref/background cannot be remembered '
+                'because its identity is unavailable or ambiguous.'
+            )
         _camera_log(
             f'manual reconnect requested: backend={device.backend}, '
             f'index={device.index}, '
-            f'stable_id={device.stable_id or "unavailable"}')
+            f'stable_id={device.stable_id or "unavailable"}; '
+            f'source={source_snapshot.get("stable_id") or "unavailable"}; '
+            f'camera_changed={camera_changed}; '
+            f'target_cache={"hit" if restored_from_cache else "miss"}')
         _set_connection_state('checking', 'opening selected camera')
         reconnect_button.props('loading')
         reconnect_button.disable()
@@ -1530,11 +1662,19 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 old_manager = state.get('mgr')
                 state['mgr'] = None
                 await run.io_bound(_safe_close, old_manager)
-                result = await run.io_bound(_open_camera, device, snapshot)
-            _apply_connected_camera(device, result, snapshot)
+                result = await run.io_bound(
+                    _open_camera, device, target_snapshot)
+            _apply_connected_camera(
+                device, result, target_snapshot,
+                camera_changed=camera_changed,
+                restored_from_cache=restored_from_cache)
+            if target_cache_id:
+                snapshots_by_id[target_cache_id] = _make_reconnect_snapshot()
             _camera_log(
                 f'manual reconnect succeeded: '
                 f'stable_id={device.stable_id or "unavailable"}')
+            if identity_warnings:
+                _notify(' '.join(identity_warnings), type='warning')
             _notify(f'Connected: [{device.backend}] {result["status"].device_model}',
                     type='positive')
         except Exception as exc:
@@ -1542,8 +1682,6 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             if failed_manager is not None:
                 state['mgr'] = None
                 await run.io_bound(_safe_close, failed_manager)
-            state['_current_device_id'] = device.stable_id
-            state['_current_device_info'] = device
             _camera_log(f'manual reconnect failed: {exc}')
             _set_connection_state(
                 'disconnected', str(exc),
@@ -1717,8 +1855,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 'current_readout': initial_manager.get_readout_config(),
                 'exposure_limits': initial_manager.get_exposure_limits(),
                 'gain_info': initial_manager.get_gain_info(),
-                'geometry_compatible': True,
-                'dark_compatible': True,
+                'reference_compatible': True,
+                'background_compatible': True,
                 'warnings': [],
             }
             initial_snapshot = _make_reconnect_snapshot()
@@ -1879,7 +2017,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         if ae_msg:
             ui.notify(ae_msg, type='positive' if 'failed' not in ae_msg else 'negative')
         if state.pop('_bg_status_dirty', False):
-            bg_status.set_text('Bg: OFF')
+            bg_status.set_text(_background_status_text())
         status_label.set_text(state['status_text'])
 
         average_enabled = state.get('average_enabled', False)

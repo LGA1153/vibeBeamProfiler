@@ -17,9 +17,13 @@ from beam_profiler._camera_base import (
 from live_profiler_web import (
     RECONNECT_ATTEMPT_DELAYS,
     acquisition_fault_reason,
+    camera_background_snapshot_compatible,
+    camera_reference_snapshot_compatible,
     camera_snapshot_compatible,
+    camera_state_restore_warning,
     camera_stale_timeout,
     find_device_by_stable_id,
+    unique_device_stable_id,
     build_app,
 )
 
@@ -65,10 +69,20 @@ class TestDeviceIdentity(unittest.TestCase):
     def test_missing_or_duplicate_identity_is_not_auto_selected(self):
         unidentified = make_device(serial='', mac='N/A')
         self.assertIsNone(unidentified.stable_id)
+        self.assertIsNone(unique_device_stable_id([unidentified], unidentified))
         duplicate_a = make_device(index=0)
         duplicate_b = make_device(index=1)
         self.assertIsNone(find_device_by_stable_id(
             [duplicate_a, duplicate_b], duplicate_a.stable_id))
+        self.assertIsNone(unique_device_stable_id(
+            [duplicate_a, duplicate_b], duplicate_a))
+
+    def test_unique_identity_is_safe_for_per_camera_state(self):
+        device = make_device()
+        self.assertEqual(
+            unique_device_stable_id([device], device),
+            device.stable_id,
+        )
 
 
 class TestDetailedEnumeration(unittest.TestCase):
@@ -171,6 +185,51 @@ class TestRecoveryPolicy(unittest.TestCase):
         self.assertTrue(camera_snapshot_compatible(snapshot, status))
         snapshot['roi'] = (0, 0, 100, 80)
         self.assertFalse(camera_snapshot_compatible(snapshot, status))
+
+    def test_reference_and_background_compatibility_are_independent(self):
+        status = CameraStatus(
+            offset_x=10, offset_y=20, width=100, height=80,
+            pixel_format='Mono16', bit_depth=16,
+        )
+        snapshot = {
+            'roi': (10, 20, 100, 80),
+            'pixel_format': 'Mono16',
+            'bit_depth': 16,
+            'dark_frame': np.zeros((80, 100), dtype=np.float32),
+        }
+        self.assertTrue(
+            camera_reference_snapshot_compatible(snapshot, status))
+        self.assertTrue(
+            camera_background_snapshot_compatible(snapshot, status))
+
+        different_format = CameraStatus(
+            offset_x=10, offset_y=20, width=100, height=80,
+            pixel_format='Mono8', bit_depth=8,
+        )
+        self.assertTrue(
+            camera_reference_snapshot_compatible(snapshot, different_format))
+        self.assertFalse(
+            camera_background_snapshot_compatible(snapshot, different_format))
+
+        different_roi = CameraStatus(
+            offset_x=0, offset_y=0, width=100, height=80,
+            pixel_format='Mono16', bit_depth=16,
+        )
+        self.assertFalse(
+            camera_reference_snapshot_compatible(snapshot, different_roi))
+        self.assertFalse(
+            camera_background_snapshot_compatible(snapshot, different_roi))
+
+    def test_cached_camera_warning_describes_restore_and_clearing(self):
+        warning = camera_state_restore_warning(
+            ['background'], ['alignment reference'])
+        self.assertIn("Restored this camera's background", warning)
+        self.assertIn('assumes the optical setup', warning)
+        self.assertIn(
+            "Cleared this camera's incompatible alignment reference",
+            warning,
+        )
+        self.assertEqual(camera_state_restore_warning([], []), '')
 
 
 class TestGuiReconnect(unittest.TestCase):
@@ -360,6 +419,297 @@ class TestGuiReconnect(unittest.TestCase):
             self.assertTrue(any('fault detected' in msg for msg in messages))
             self.assertTrue(any('attempt 5/5' in msg for msg in messages))
             self.assertEqual(shared['_current_device_id'], device.stable_id)
+            shared['_running'] = False
+            if shared['mgr'] is not None:
+                shared['mgr'].close()
+
+    def test_manual_switch_restores_each_camera_own_cached_state(self):
+        devices = [
+            make_device(index=0, serial='SERIAL-A', backend='fake-switch'),
+            make_device(index=1, serial='SERIAL-B', backend='fake-switch'),
+            make_device(index=2, serial='SERIAL-C', backend='fake-switch'),
+        ]
+
+        class FakeSwitchCamera(BaseCamera):
+            failed_indices = set()
+            rejected_pixel_format_indices = set()
+            instances = []
+
+            @staticmethod
+            def is_sdk_available():
+                return True
+
+            @staticmethod
+            def enumerate_devices():
+                return [
+                    make_device(
+                        index=device.index,
+                        serial=device.serial,
+                        backend='',
+                    )
+                    for device in devices
+                ]
+
+            def __init__(self):
+                super().__init__()
+                self.device_index = None
+                self.roi = (0, 0, 64, 48)
+                self.exposure = 20_000.0
+                self.gain = 2.0
+                self.restore_calls = []
+                FakeSwitchCamera.instances.append(self)
+
+            def open(self, device_index=0, exposure_us=None, gain=None):
+                if device_index in FakeSwitchCamera.failed_indices:
+                    raise RuntimeError(f'camera {device_index} unavailable')
+                self.device_index = device_index
+                self.exposure = 20_000.0 + device_index
+                self.gain = 2.0 + device_index
+                self._opened = True
+
+            def close(self):
+                self.stop_streaming()
+                self._opened = False
+
+            def start_streaming(self):
+                self._streaming = True
+                self._mark_stream_started()
+                self._thread = AliveThread()
+
+            def stop_streaming(self):
+                self._streaming = False
+                self._thread = None
+
+            def reset_roi(self):
+                self.restore_calls.append('reset_roi')
+                self.roi = (0, 0, 64, 48)
+                return self.roi
+
+            def set_roi(self, x, y, width, height):
+                self.restore_calls.append('set_roi')
+                self.roi = (x, y, width, height)
+                return self.roi
+
+            def get_roi(self):
+                x, y, width, height = self.roi
+                return {
+                    'offset_x': x, 'offset_y': y,
+                    'width': width, 'height': height,
+                }
+
+            def get_sensor_size(self):
+                return 64, 48
+
+            def set_exposure(self, value):
+                self.restore_calls.append('set_exposure')
+                self.exposure = value
+
+            def get_exposure(self):
+                return self.exposure
+
+            def set_gain(self, value):
+                self.restore_calls.append('set_gain')
+                self.gain = value
+
+            def get_gain(self):
+                return self.gain
+
+            def get_exposure_limits(self):
+                return 10.0, 500_000.0
+
+            def get_gain_info(self):
+                return {
+                    'value': self.gain, 'min': 0, 'max': 30,
+                    'step': 0.1, 'label': 'Gain', 'unit': 'dB',
+                }
+
+            def get_status(self):
+                x, y, width, height = self.roi
+                mono16 = self.device_index == 2
+                return CameraStatus(
+                    device_model=f'Test Camera {self.device_index}',
+                    device_serial=f'SERIAL-{chr(ord("A") + self.device_index)}',
+                    sensor_width=64, sensor_height=48,
+                    width=width, height=height, offset_x=x, offset_y=y,
+                    exposure_us=self.exposure, gain_db=self.gain,
+                    pixel_format='Mono16' if mono16 else 'Mono8',
+                    bit_depth=16 if mono16 else 8,
+                    transport='USB3', backend='fake-switch',
+                    is_connected=self._opened, is_streaming=self._streaming,
+                )
+
+            def get_supported_pixel_formats(self):
+                symbolic = 'Mono16' if self.device_index == 2 else 'Mono8'
+                return [{'value': 0, 'symbolic': symbolic}]
+
+            def set_pixel_format(self, _value):
+                self.restore_calls.append('set_pixel_format')
+                if (self.device_index in
+                        FakeSwitchCamera.rejected_pixel_format_indices):
+                    raise RuntimeError('pixel format restore rejected')
+                return True
+
+            def get_supported_readout_configs(self):
+                return []
+
+            def get_readout_config(self):
+                return {'port': 0, 'speed_index': 0, 'gain_index': 0}
+
+            def set_readout_config(self, **_kwargs):
+                self.restore_calls.append('set_readout_config')
+
+        shared = {
+            'mgr': None,
+            'demo': False,
+            'camera_index': 0,
+            '_devices': devices,
+            '_current_device_id': devices[0].stable_id,
+            '_current_device_info': devices[0],
+            'connection_state': 'disconnected',
+            'status_text': 'Disconnected',
+            '_panel_measured': False,
+            '_cleanup_done': False,
+        }
+        with patch.dict(
+                _camera_base._BACKEND_REGISTRY,
+                {'fake-switch': FakeSwitchCamera}, clear=True):
+            build_app(demo=False, shared=shared)
+
+            async def exercise_switches():
+                await shared['_reconnect']()
+                self.assertEqual(
+                    shared['_current_device_id'], devices[0].stable_id)
+
+                background_a = np.zeros((48, 64), dtype=np.float32)
+                reference_a = {
+                    '_manual': False,
+                    'centroid_x': 10,
+                    'centroid_y': 12,
+                }
+                shared['dark_frame'] = background_a
+                shared['_snap'] = reference_a
+
+                FakeSwitchCamera.failed_indices.add(1)
+                await shared['_reconnect'](devices[1])
+                self.assertEqual(shared['connection_state'], 'disconnected')
+                self.assertEqual(
+                    shared['_current_device_id'], devices[0].stable_id)
+                self.assertIs(shared['dark_frame'], background_a)
+                self.assertEqual(shared['_snap'], reference_a)
+
+                FakeSwitchCamera.failed_indices.clear()
+                await shared['_reconnect'](devices[1])
+                first_b_manager = shared['mgr']
+                self.assertEqual(
+                    shared['_current_device_id'], devices[1].stable_id)
+                self.assertIsNone(shared['dark_frame'])
+                self.assertIsNone(shared['_snap'])
+                self.assertFalse(shared['_background_restored_from_cache'])
+                snapshots = shared['_camera_snapshots_by_stable_id']
+                self.assertIs(
+                    snapshots[devices[0].stable_id]['dark_frame'],
+                    background_a,
+                )
+                self.assertIn('reset_roi', first_b_manager.restore_calls)
+                self.assertNotIn('set_roi', first_b_manager.restore_calls)
+                self.assertNotIn('set_pixel_format',
+                                 first_b_manager.restore_calls)
+                self.assertNotIn('set_readout_config',
+                                 first_b_manager.restore_calls)
+                self.assertNotIn('set_exposure',
+                                 first_b_manager.restore_calls)
+                self.assertNotIn('set_gain', first_b_manager.restore_calls)
+
+                background_b = np.ones((48, 64), dtype=np.float32)
+                reference_b = {
+                    '_manual': False,
+                    'centroid_x': 20,
+                    'centroid_y': 22,
+                }
+                shared['dark_frame'] = background_b
+                shared['_snap'] = reference_b
+
+                await shared['_reconnect'](devices[0])
+                restored_a_manager = shared['mgr']
+                self.assertEqual(
+                    shared['_current_device_id'], devices[0].stable_id)
+                self.assertIs(shared['dark_frame'], background_a)
+                self.assertEqual(shared['_snap'], reference_a)
+                self.assertTrue(shared['_background_restored_from_cache'])
+                for operation in (
+                        'set_roi', 'set_pixel_format',
+                        'set_readout_config', 'set_exposure', 'set_gain'):
+                    self.assertIn(
+                        operation, restored_a_manager.restore_calls)
+
+                await shared['_reconnect'](devices[1])
+                restored_b_manager = shared['mgr']
+                self.assertEqual(
+                    shared['_current_device_id'], devices[1].stable_id)
+                self.assertIs(shared['dark_frame'], background_b)
+                self.assertEqual(shared['_snap'], reference_b)
+                self.assertTrue(shared['_background_restored_from_cache'])
+                for operation in (
+                        'set_roi', 'set_pixel_format',
+                        'set_readout_config', 'set_exposure', 'set_gain'):
+                    self.assertIn(
+                        operation, restored_b_manager.restore_calls)
+
+                await shared['_reconnect'](devices[2])
+                self.assertEqual(
+                    shared['_current_device_id'], devices[2].stable_id)
+                self.assertIsNone(shared['dark_frame'])
+                self.assertIsNone(shared['_snap'])
+                self.assertFalse(shared['_background_restored_from_cache'])
+                snapshots = shared['_camera_snapshots_by_stable_id']
+                self.assertIs(
+                    snapshots[devices[0].stable_id]['dark_frame'],
+                    background_a,
+                )
+                self.assertIs(
+                    snapshots[devices[1].stable_id]['dark_frame'],
+                    background_b,
+                )
+
+                background_c = np.full((48, 64), 2.0, dtype=np.float32)
+                reference_c = {
+                    '_manual': False,
+                    'centroid_x': 30,
+                    'centroid_y': 32,
+                }
+                shared['dark_frame'] = background_c
+                shared['_snap'] = reference_c
+                await shared['_reconnect'](devices[1])
+                FakeSwitchCamera.rejected_pixel_format_indices.add(2)
+                await shared['_reconnect'](devices[2])
+                self.assertIsNone(shared['dark_frame'])
+                self.assertEqual(shared['_snap'], reference_c)
+                self.assertFalse(shared['_background_restored_from_cache'])
+                cached_c = shared['_camera_snapshots_by_stable_id'][
+                    devices[2].stable_id
+                ]
+                self.assertIsNone(cached_c['dark_frame'])
+                self.assertEqual(cached_c['snap'], reference_c)
+
+            with patch('live_profiler_web._camera_log') as camera_log:
+                asyncio.run(exercise_switches())
+            messages = [call.args[0] for call in camera_log.call_args_list]
+            self.assertTrue(any(
+                'target=fake-switch:serial:SERIAL-A' in message and
+                'restored=background, alignment reference' in message
+                for message in messages
+            ))
+            self.assertTrue(any(
+                'target=fake-switch:serial:SERIAL-B' in message and
+                'restored=background, alignment reference' in message
+                for message in messages
+            ))
+            self.assertTrue(any(
+                'target=fake-switch:serial:SERIAL-C' in message and
+                'restored=alignment reference' in message and
+                'cleared=background' in message
+                for message in messages
+            ))
             shared['_running'] = False
             if shared['mgr'] is not None:
                 shared['mgr'].close()
