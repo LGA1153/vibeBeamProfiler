@@ -320,7 +320,13 @@ class HikvisionCamera(BaseCamera):
         else:
             self._gain_db = gain
 
-        self._set_exposure_gain()
+        try:
+            self._set_exposure_gain()
+        except Exception:
+            self._cam.MV_CC_CloseDevice()
+            self._cam.MV_CC_DestroyHandle()
+            self._cam = None
+            raise
         self._opened = True
 
     def close(self):
@@ -333,13 +339,44 @@ class HikvisionCamera(BaseCamera):
         self._opened = False
         self._device_index = -1
 
+    def _disable_auto_feature(self, name: str, off_value: int):
+        """Disable an available SDK auto mode before writing its parameter."""
+
+        if not self._cam:
+            raise CameraError(f"{name} cannot be changed without a camera")
+        current = self.get_enum_param(name)
+        if current is None:
+            return
+        if current["value"] == off_value:
+            return
+        ret = self._cam.MV_CC_SetEnumValue(name, off_value)
+        if ret != 0:
+            raise CameraError(f"Set {name}=Off failed: 0x{ret:08X}")
+
     def _set_exposure_gain(self):
         if not self._cam:
-            return
-        self._cam.MV_CC_SetEnumValue("ExposureAuto", MV_EXPOSURE_AUTO_MODE_OFF)
+            raise CameraError("camera handle is unavailable")
+        self._disable_auto_feature(
+            "ExposureAuto",
+            MV_EXPOSURE_AUTO_MODE_OFF,
+        )
+        self._disable_auto_feature("GainAuto", MV_GAIN_MODE_OFF)
         time.sleep(0.05)
-        self._cam.MV_CC_SetFloatValue("ExposureTime", float(self._exposure_us))
-        self._cam.MV_CC_SetFloatValue("Gain", float(self._gain_db))
+        ret = self._cam.MV_CC_SetFloatValue(
+            "ExposureTime",
+            float(self._exposure_us),
+        )
+        if ret != 0:
+            raise CameraError(f"Set ExposureTime failed: 0x{ret:08X}")
+        ret = self._cam.MV_CC_SetFloatValue("Gain", float(self._gain_db))
+        if ret != 0:
+            raise CameraError(f"Set Gain failed: 0x{ret:08X}")
+        actual_exposure = self.get_float_param("ExposureTime")
+        actual_gain = self.get_float_param("Gain")
+        if actual_exposure is None or actual_gain is None:
+            raise CameraError("failed to read back exposure or gain")
+        self._exposure_us = actual_exposure
+        self._gain_db = actual_gain
 
     # ==================================================================
     # Streaming
@@ -611,13 +648,37 @@ class HikvisionCamera(BaseCamera):
     # Convenience parameter accessors
     # ==================================================================
 
-    def set_exposure(self, exposure_us: float):
-        self._exposure_us = exposure_us
-        self.set_float_param("ExposureTime", exposure_us)
+    def set_exposure(self, exposure_us: float) -> float:
+        if not self._cam or not self._opened:
+            raise CameraError("cannot set exposure while camera is closed")
+        self._disable_auto_feature(
+            "ExposureAuto",
+            MV_EXPOSURE_AUTO_MODE_OFF,
+        )
+        ret = self._cam.MV_CC_SetFloatValue(
+            "ExposureTime",
+            float(exposure_us),
+        )
+        if ret != 0:
+            raise CameraError(f"Set ExposureTime failed: 0x{ret:08X}")
+        actual = self.get_float_param("ExposureTime")
+        if actual is None:
+            raise CameraError("failed to read back ExposureTime")
+        self._exposure_us = actual
+        return actual
 
-    def set_gain(self, gain_db: float):
-        self._gain_db = gain_db
-        self.set_float_param("Gain", gain_db)
+    def set_gain(self, gain_db: float) -> float:
+        if not self._cam or not self._opened:
+            raise CameraError("cannot set gain while camera is closed")
+        self._disable_auto_feature("GainAuto", MV_GAIN_MODE_OFF)
+        ret = self._cam.MV_CC_SetFloatValue("Gain", float(gain_db))
+        if ret != 0:
+            raise CameraError(f"Set Gain failed: 0x{ret:08X}")
+        actual = self.get_float_param("Gain")
+        if actual is None:
+            raise CameraError("failed to read back Gain")
+        self._gain_db = actual
+        return actual
 
     def get_exposure(self) -> float | None:
         return self.get_float_param("ExposureTime")
@@ -821,100 +882,75 @@ class HikvisionCamera(BaseCamera):
     # Auto-exposure
     # ==================================================================
 
-    def auto_exposure(self, target_pct: float = 0.9, max_iters: int = 12) -> float:
-        """Adjust exposure so the peak pixel value reaches target_pct of max.
+    def _get_auto_exposure_max_value(self) -> float:
+        pixel_format = self.get_pixel_format()
+        if pixel_format is None:
+            return 255.0
+        return float(max_for_pixel_format(pixel_format["value"]))
 
-        Stops streaming, grabs single frames at each exposure setting,
-        and converges using the linear relationship peak ∝ exposure.
-        Restores original streaming state on completion.
+    def _grab_single_frame(
+        self,
+        timeout_ms: int,
+        expected_exposure_us: float | None = None,
+    ) -> np.ndarray:
+        """Grab one frame while the continuous grab thread is stopped."""
 
-        Returns the final exposure value in microseconds.
-        """
-        was_streaming = self._streaming
-        if was_streaming:
-            self.stop_streaming()
-            time.sleep(0.2)  # let SDK release resources
-
-        try:
-            exp = self.get_exposure()
-            if exp is None:
-                return 0.0
-            exp_min, exp_max = self.get_exposure_limits()
-            pf = self.get_pixel_format()
-            max_val = float(max_for_pixel_format(pf['value']) if pf else 255)
-            target = target_pct * max_val
-
-            for _ in range(max_iters):
-                frame = self._grab_single_frame()
-                if frame is None:
-                    break
-                peak = float(frame.max())
-
-                # Converged?
-                if 0.85 * target <= peak <= 0.98 * target:
-                    break
-
-                # At limit and can't go further in the needed direction?
-                if exp <= exp_min and peak > target:
-                    exp = exp_min
-                    break
-                if exp >= exp_max and peak < target:
-                    exp = exp_max
-                    break
-
-                if peak >= 0.98 * max_val:
-                    # Saturated — reduce based on how much clipping
-                    sat_frac = float(np.sum(frame >= 0.98 * max_val)) / frame.size
-                    if sat_frac > 0.01:
-                        factor = 0.2
-                    elif sat_frac > 0.001:
-                        factor = 0.4
-                    else:
-                        factor = 0.7
-                    new_exp = exp * factor
-                else:
-                    # Linear regime — proportional control
-                    peak_safe = max(peak, 1.0)
-                    new_exp = exp * target / peak_safe
-                    new_exp = min(new_exp, exp * 50.0)  # cap jump to 50x
-
-                new_exp = max(exp_min, min(new_exp, exp_max))
-
-                if abs(new_exp - exp) / max(exp, 1.0) < 0.02:
-                    exp = new_exp
-                    break
-
-                exp = new_exp
-                self.set_exposure(exp)
-
-            return exp
-        finally:
-            if was_streaming:
-                self.start_streaming()
-
-    def _grab_single_frame(self, timeout_ms: int = 1000) -> np.ndarray | None:
-        """Grab one frame via MV_CC_GetImageBuffer. Returns float32 array.
-
-        Must be called while NOT streaming (no grab thread running).
-        Temporarily starts and stops internal grabbing.
-        """
         if not self._cam or not self._opened:
-            return None
+            raise CameraError("cannot capture while camera is closed")
         ret = self._cam.MV_CC_StartGrabbing()
         if ret != 0:
-            return None
+            raise CameraError(f"StartGrabbing failed: 0x{ret:08X}")
+
+        operation_error: Exception | None = None
+        converted_frame: np.ndarray | None = None
+        free_ret = 0
         try:
             st_frame = MV_FRAME_OUT()
             memset(byref(st_frame), 0, sizeof(st_frame))
             ret = self._cam.MV_CC_GetImageBuffer(st_frame, timeout_ms)
             if ret != 0 or st_frame.pBufAddr is None:
-                return None
+                if ret != 0:
+                    raise CameraError(
+                        f"GetImageBuffer failed after {timeout_ms} ms: "
+                        f"0x{ret:08X}"
+                    )
+                raise CameraError("GetImageBuffer returned a null buffer")
             try:
-                return self._convert_frame_to_numpy(st_frame)
+                frame_exposure = float(st_frame.stFrameInfo.fExposureTime)
+                if (
+                    expected_exposure_us is not None
+                    and frame_exposure > 0
+                    and not np.isclose(
+                        frame_exposure,
+                        expected_exposure_us,
+                        rtol=0.01,
+                        atol=1.0,
+                    )
+                ):
+                    raise CameraError(
+                        "frame exposure does not match requested exposure: "
+                        f"frame={frame_exposure:.1f} us, "
+                        f"requested={expected_exposure_us:.1f} us"
+                    )
+                converted_frame = self._convert_frame_to_numpy(st_frame)
+                if converted_frame is None:
+                    raise CameraError("pixel conversion returned no frame")
             finally:
-                self._cam.MV_CC_FreeImageBuffer(st_frame)
+                free_ret = self._cam.MV_CC_FreeImageBuffer(st_frame)
+        except Exception as exc:
+            operation_error = exc
         finally:
-            self._cam.MV_CC_StopGrabbing()
+            stop_ret = self._cam.MV_CC_StopGrabbing()
+
+        if operation_error is not None:
+            raise operation_error
+        if free_ret != 0:
+            raise CameraError(f"FreeImageBuffer failed: 0x{free_ret:08X}")
+        if stop_ret != 0:
+            raise CameraError(f"StopGrabbing failed: 0x{stop_ret:08X}")
+        if converted_frame is None:
+            raise CameraError("camera returned no converted frame")
+        return converted_frame
 
     def get_exposure_limits(self) -> tuple[float, float]:
         """Return (min, max) exposure in microseconds."""

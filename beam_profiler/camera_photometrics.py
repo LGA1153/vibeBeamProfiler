@@ -361,12 +361,25 @@ class PhotometricsCamera(BaseCamera):
     # Exposure / gain
     # ==================================================================
 
-    def set_exposure(self, exposure_us: float):
-        """Set exposure in microseconds (converted to PVCAM int units)."""
-        self._exposure_us = exposure_us
-        self._apply_exposure()
+    def set_exposure(self, exposure_us: float) -> float:
+        """Set exposure and return the quantized hardware value in microseconds."""
+
+        if self._cam is None or not self._opened:
+            raise CameraError("cannot set exposure while camera is closed")
+        previous_exposure = self._exposure_us
+        self._exposure_us = float(exposure_us)
+        try:
+            return self._apply_exposure()
+        except Exception:
+            self._exposure_us = previous_exposure
+            raise
 
     def get_exposure(self) -> Optional[float]:
+        if self._cam is not None and self._opened:
+            try:
+                self._exposure_us = float(self._cam.exp_time) * 1000.0  # type: ignore
+            except Exception:
+                return None
         return self._exposure_us
 
     def set_gain(self, value):
@@ -434,14 +447,18 @@ class PhotometricsCamera(BaseCamera):
         """Convert PVCAM integer exposure value (milliseconds) to microseconds."""
         return float(value) * 1000.0
 
-    def _apply_exposure(self):
-        """Set the PVCAM exposure from the cached microsecond value."""
+    def _apply_exposure(self) -> float:
+        """Set PVCAM exposure and return its quantized hardware value."""
+
         if self._cam is None or not self._opened:
-            return
+            raise CameraError("cannot apply exposure while camera is closed")
         try:
             self._cam.exp_time = self._to_pvcam_exp()  # type: ignore
-        except Exception:
-            pass
+            actual = float(self._cam.exp_time) * 1000.0  # type: ignore
+        except Exception as exc:
+            raise CameraError(f"PVCAM exposure write failed: {exc}") from exc
+        self._exposure_us = actual
+        return actual
 
     # ==================================================================
     # Pixel format
@@ -772,90 +789,56 @@ class PhotometricsCamera(BaseCamera):
     # Auto-exposure
     # ==================================================================
 
-    def auto_exposure(self, target_pct: float = 0.9,
-                      max_iters: int = 12) -> float:
-        """Adjust exposure via single-frame sequence grabs."""
-        was_streaming = self._streaming
-        if was_streaming:
-            self.stop_streaming()
-            time.sleep(0.2)
+    def _get_auto_exposure_max_value(self) -> float:
+        bit_depth = self.get_bit_depth()
+        if bit_depth <= 0:
+            return 255.0
+        return float(max_value_for_bit_depth(bit_depth))
 
-        try:
-            exp = self.get_exposure()
-            if exp is None:
-                return 0.0
-            exp_min, exp_max = self.get_exposure_limits()
-            bit_depth = self.get_bit_depth()
-            max_val = float(max_value_for_bit_depth(bit_depth)) if bit_depth else 255.0
-            target = target_pct * max_val
+    def _grab_single_frame(
+        self,
+        timeout_ms: int,
+        expected_exposure_us: float | None = None,
+    ) -> np.ndarray:
+        """Grab one frame via start_seq / poll_frame / finish."""
 
-            for _ in range(max_iters):
-                frame = self._grab_single_frame()
-                if frame is None:
-                    break
-                peak = float(frame.max())
-
-                if 0.85 * target <= peak <= 0.98 * target:
-                    break
-                if exp <= exp_min and peak > target:
-                    exp = exp_min
-                    break
-                if exp >= exp_max and peak < target:
-                    exp = exp_max
-                    break
-
-                if peak >= 0.98 * max_val:
-                    sat_frac = float(np.sum(frame >= 0.98 * max_val)) / frame.size
-                    if sat_frac > 0.01:
-                        factor = 0.2
-                    elif sat_frac > 0.001:
-                        factor = 0.4
-                    else:
-                        factor = 0.7
-                    new_exp = exp * factor
-                else:
-                    peak_safe = max(peak, 1.0)
-                    new_exp = exp * target / peak_safe
-                    new_exp = min(new_exp, exp * 50.0)
-
-                new_exp = max(exp_min, min(new_exp, exp_max))
-                if abs(new_exp - exp) / max(exp, 1.0) < 0.02:
-                    exp = new_exp
-                    break
-                exp = new_exp
-                self.set_exposure(exp)
-
-            return exp
-        finally:
-            if was_streaming:
-                self.start_streaming()
-
-    def _grab_single_frame(self, timeout_ms: int = 1000
-                           ) -> Optional[np.ndarray]:
-        """Grab one frame via start_seq / poll_frame / finish.
-
-        Returns float32 numpy array (H, W) or None.
-        """
         if self._cam is None or not self._opened:
-            return None
+            raise CameraError("cannot capture while camera is closed")
+        operation_error: Exception | None = None
+        data: np.ndarray | None = None
         try:
             self._cam.start_seq(exp_time=self._to_pvcam_exp(),  # type: ignore
                                 num_frames=1)
             frame, _fps, _fc = self._cam.poll_frame(  # type: ignore
                 timeout_ms=timeout_ms)
             if frame is None:
-                return None
-            data = frame['pixel_data']
-            if isinstance(data, list):
-                data = data[0]
-            self._cam.finish()  # type: ignore
-            return data.astype(np.float32)
-        except Exception:
+                raise CameraError(
+                    f"PVCAM poll_frame returned no frame after {timeout_ms} ms"
+                )
+            pixel_data = frame["pixel_data"]
+            if isinstance(pixel_data, list):
+                pixel_data = pixel_data[0]
+            data = pixel_data.astype(np.float32)
+        except Exception as exc:
+            operation_error = exc
+        finally:
             try:
                 self._cam.finish()  # type: ignore
-            except Exception:
-                pass
-            return None
+            except Exception as exc:
+                if operation_error is None:
+                    operation_error = CameraError(
+                        f"PVCAM finish failed: {exc}"
+                    )
+
+        if operation_error is not None:
+            if isinstance(operation_error, CameraError):
+                raise operation_error
+            raise CameraError(
+                f"PVCAM single-frame capture failed: {operation_error}"
+            ) from operation_error
+        if data is None:
+            raise CameraError("PVCAM returned no pixel data")
+        return data
 
     # ==================================================================
     # Thread management

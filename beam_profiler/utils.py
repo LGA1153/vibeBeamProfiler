@@ -120,15 +120,29 @@ def max_for_pixel_format(en_pixel_type: int) -> int:
 
     Used by auto-exposure to determine the target peak value.
     """
-    if en_pixel_type in (PIXEL_TYPE_MONO8, PIXEL_TYPE_MONO8_SIGNED):
+    if en_pixel_type in (
+        PIXEL_TYPE_MONO8,
+        PIXEL_TYPE_MONO8_SIGNED,
+        HB_MONO8,
+    ):
         return 255
-    if en_pixel_type in (PIXEL_TYPE_MONO10, PIXEL_TYPE_MONO10_PACKED):
+    if en_pixel_type in (
+        PIXEL_TYPE_MONO10,
+        PIXEL_TYPE_MONO10_PACKED,
+        HB_MONO10,
+        HB_MONO10_PACKED,
+    ):
         return 1023
-    if en_pixel_type in (PIXEL_TYPE_MONO12, PIXEL_TYPE_MONO12_PACKED):
+    if en_pixel_type in (
+        PIXEL_TYPE_MONO12,
+        PIXEL_TYPE_MONO12_PACKED,
+        HB_MONO12,
+        HB_MONO12_PACKED,
+    ):
         return 4095
     if en_pixel_type == PIXEL_TYPE_MONO14:
         return 16383
-    if en_pixel_type == PIXEL_TYPE_MONO16:
+    if en_pixel_type in (PIXEL_TYPE_MONO16, HB_MONO16):
         return 65535
     return 255  # fallback
 

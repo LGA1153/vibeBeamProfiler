@@ -25,6 +25,8 @@ from ._camera_base import (  # noqa: E402, F401
     DeviceInfo,
     CameraStatus,
     AcquisitionHealth,
+    AutoExposureResult,
+    AutoExposureStatus,
     CameraError,
     CameraNotAvailable,
     register_backend,

@@ -8,6 +8,8 @@ import numpy as np
 from beam_profiler import _camera_base
 from beam_profiler._camera_base import (
     AcquisitionHealth,
+    AutoExposureResult,
+    AutoExposureStatus,
     BaseCamera,
     CameraStatus,
     DeviceInfo,
@@ -24,6 +26,7 @@ from live_profiler_web import (
     camera_stale_timeout,
     find_device_by_stable_id,
     unique_device_stable_id,
+    auto_exposure_notification,
     build_app,
 )
 
@@ -53,6 +56,47 @@ class AliveThread:
 
     def is_alive(self):
         return self.alive
+
+
+class TestAutoExposurePresentation(unittest.TestCase):
+    def result(self, status):
+        return AutoExposureResult(
+            status=status,
+            exposure_us=1234.0,
+            peak_value=230.0,
+            max_value=255.0,
+            iterations=3,
+        )
+
+    def test_only_converged_result_is_positive(self):
+        _message, notification_type = auto_exposure_notification(
+            self.result(AutoExposureStatus.CONVERGED)
+        )
+        self.assertEqual(notification_type, 'positive')
+
+    def test_nonconverged_results_use_warning_or_error(self):
+        warning_statuses = (
+            AutoExposureStatus.NO_SIGNAL,
+            AutoExposureStatus.TOO_BRIGHT_AT_MINIMUM,
+            AutoExposureStatus.TOO_DIM_AT_MAXIMUM,
+            AutoExposureStatus.ITERATION_LIMIT,
+        )
+        for status in warning_statuses:
+            with self.subTest(status=status):
+                _message, notification_type = auto_exposure_notification(
+                    self.result(status)
+                )
+                self.assertEqual(notification_type, 'warning')
+
+        for status in (
+            AutoExposureStatus.CAPTURE_FAILED,
+            AutoExposureStatus.EXPOSURE_WRITE_FAILED,
+        ):
+            with self.subTest(status=status):
+                _message, notification_type = auto_exposure_notification(
+                    self.result(status)
+                )
+                self.assertEqual(notification_type, 'negative')
 
 
 class TestDeviceIdentity(unittest.TestCase):
@@ -291,6 +335,7 @@ class TestGuiReconnect(unittest.TestCase):
 
             def set_exposure(self, value):
                 self.exposure = value
+                return self.exposure
 
             def get_exposure(self):
                 return self.exposure
@@ -317,7 +362,13 @@ class TestGuiReconnect(unittest.TestCase):
                     if not FakeCamera.auto_exposure_release.wait(timeout=5.0):
                         raise TimeoutError('test did not release auto exposure')
                     self.exposure = 12_345.0
-                    return self.exposure
+                    return AutoExposureResult(
+                        status=AutoExposureStatus.CONVERGED,
+                        exposure_us=self.exposure,
+                        peak_value=230.0,
+                        max_value=255.0,
+                        iterations=2,
+                    )
                 finally:
                     if was_streaming:
                         self.start_streaming()
@@ -366,6 +417,10 @@ class TestGuiReconnect(unittest.TestCase):
                 self.assertEqual(shared['connection_state'], 'connected')
                 self.assertIsInstance(shared['mgr'], FakeCamera)
                 first_manager = shared['mgr']
+                shared['dark_frame'] = np.zeros(
+                    (48, 64),
+                    dtype=np.float32,
+                )
 
                 auto_exposure_task = asyncio.create_task(
                     shared['_auto_expose']())
@@ -376,6 +431,7 @@ class TestGuiReconnect(unittest.TestCase):
                 self.assertTrue(FakeCamera.auto_exposure_started.is_set())
                 self.assertFalse(first_manager.is_streaming)
                 self.assertTrue(shared['_camera_operation_lock'].locked())
+                self.assertFalse(shared['_camera_controls_enabled'])
                 shared['_check_camera_health']()
                 recovery_task = shared.get('_recovery_task')
                 self.assertTrue(
@@ -386,6 +442,11 @@ class TestGuiReconnect(unittest.TestCase):
                 self.assertIs(shared['mgr'], first_manager)
                 self.assertTrue(first_manager.is_streaming)
                 self.assertEqual(shared['exposure_us'], 12_345.0)
+                self.assertTrue(shared['_camera_controls_enabled'])
+                self.assertEqual(
+                    shared['_background_stale_reasons'],
+                    ['exposure change'],
+                )
 
                 background = np.zeros((48, 64), dtype=np.float32)
                 reference = {'_manual': False, 'centroid_x': 10,
@@ -398,6 +459,10 @@ class TestGuiReconnect(unittest.TestCase):
                 await shared['_recovery_task']
                 self.assertIsNot(shared['mgr'], first_manager)
                 self.assertIs(shared['dark_frame'], background)
+                self.assertEqual(
+                    shared['_background_stale_reasons'],
+                    ['exposure change'],
+                )
                 self.assertEqual(shared['_snap'], reference)
 
                 FakeCamera.original_available = False

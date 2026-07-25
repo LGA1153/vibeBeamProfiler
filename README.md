@@ -238,8 +238,8 @@ coordinates, normalized to `[0°, 180°)`.
 |---------|----------|
 | **Results** | Metric dropdown (D4σ / FWHM / 1/e²) + unit selector. Displays Centroid, Major/Minor, rotation angle θ, ellipticity, peak, power, and R² (Gaussian fit only). A compact `AVG n/N` badge appears while rolling averaging is enabled. |
 | **Alignment** | Set Ref records current beam centroid + widths + peak. Delta (Δ) shows real-time displacement from reference — position, size, and angle — useful for two-beam alignment and focus finding. The overlay dropdown switches the large image text between ΔXY, ΔSize, and Δθ. Target X/Y places a manual crosshair. |
-| **Camera** | Exp (us) + Auto Exp — exposure control with auto-exposure to ~90% of dynamic range; acquisition pauses during adjustment without triggering disconnect recovery |
-| **Background** | Bg Capture / Clear for dark-frame subtraction. Thr (threshold) zeroes pixels below the given value *after* dark-frame subtraction — suppresses residual noise for cleaner D4σ and centroid. |
+| **Camera** | Exp (us) + Auto Exp — targets 90% of ADC full scale and accepts 85–95%; acquisition pauses during adjustment. No signal, exposure limits, capture failures, and iteration limits are reported separately instead of as success. |
+| **Background** | Bg Capture / Clear for dark-frame subtraction. Exposure, gain, readout, or pixel-format changes retain the dark frame but label it `Bg: ON (stale)` until recaptured or cleared. Thr (threshold) zeroes pixels below the given value *after* dark-frame subtraction. |
 | **FPS** | Cam / UI / Plot frame rates |
 | **Profiles / Histogram** | Collapsible X/Y slice profiles and intensity histogram |
 
@@ -254,7 +254,7 @@ coordinates, normalized to `[0°, 180°)`.
 ### Daily beam profiling workflow
 
 1. Start the app: `python live_profiler_web.py --camera 3` (omit `--camera` to pick from a list at runtime from the header bar)
-2. Click **Auto Exp** — exposure converges to ~90% of the sensor's dynamic range
+2. Click **Auto Exp** — exposure targets 90% of ADC full scale and succeeds within 85–95%. A blocked/absent beam restores the previous exposure; an unreachable target or camera error is shown as a warning/error rather than success
 3. Block the laser, click **Bg** in Background to capture a background frame at the same exposure, then unblock. Background subtraction is now active
 4. If D4σ is noisy, set **Thr** (threshold, next to Background controls) to suppress residual background noise — e.g. 3–5 counts. This zeroes out low-level pixels *after* dark-frame subtraction and improves D4σ accuracy. Threshold max auto-adjusts to the camera's bit depth (255 @ 8-bit, 4095 @ 12-bit, 65535 @ 16-bit)
 5. The unit defaults to µm (pixel size auto-detected from camera model). Switch to px or mm with the dropdown next to Results

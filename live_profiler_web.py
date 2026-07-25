@@ -18,8 +18,13 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(__file__))
 
-from beam_profiler.camera import (enumerate_all_devices_with_errors,
-                                   get_camera_class, available_backends)
+from beam_profiler.camera import (
+    AutoExposureResult,
+    AutoExposureStatus,
+    enumerate_all_devices_with_errors,
+    get_camera_class,
+    available_backends,
+)
 from beam_profiler.beam_analysis import analyze_frame
 from beam_profiler.measurement_statistics import (
     DEFAULT_AVERAGE_WINDOW_SIZE,
@@ -53,6 +58,49 @@ PIXEL_SIZE_UM = {
 RECONNECT_ATTEMPT_DELAYS = (0.0, 5.0, 15.0, 30.0, 60.0)
 _DEFAULT_WEB_PORT = 8080
 _WEB_PORT_SCAN_LIMIT = 100
+
+
+def auto_exposure_notification(
+    result: AutoExposureResult,
+) -> tuple[str, str]:
+    """Return a short UI message and NiceGUI notification type."""
+
+    exposure_text = f"{result.exposure_us:.0f} us"
+    peak_fraction = result.peak_fraction
+    peak_text = (
+        f", peak {100.0 * peak_fraction:.1f}%"
+        if peak_fraction is not None
+        else ""
+    )
+    if result.status is AutoExposureStatus.CONVERGED:
+        return (
+            f"Auto exposure: {exposure_text}{peak_text}",
+            "positive",
+        )
+    if result.status is AutoExposureStatus.NO_SIGNAL:
+        return (
+            f"Auto exposure: no signal; restored {exposure_text}",
+            "warning",
+        )
+    if result.status is AutoExposureStatus.TOO_BRIGHT_AT_MINIMUM:
+        return (
+            f"Auto exposure: still too bright at minimum {exposure_text}",
+            "warning",
+        )
+    if result.status is AutoExposureStatus.TOO_DIM_AT_MAXIMUM:
+        return (
+            f"Auto exposure: target not reached at maximum {exposure_text}",
+            "warning",
+        )
+    if result.status is AutoExposureStatus.ITERATION_LIMIT:
+        return (
+            f"Auto exposure: did not converge; using {exposure_text}",
+            "warning",
+        )
+    return (
+        f"Auto exposure failed; exposure is {exposure_text}",
+        "negative",
+    )
 
 
 def image_axis_angle_degrees(theta_radians: float) -> float:
@@ -353,6 +401,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                     'demo' if state['demo'] else
                     ('connected' if state.get('mgr') else 'disconnected')),
                 'connection_error': state.get('connection_error', ''),
+                '_background_stale_reasons': [],
             })
         mgr = state.get('mgr')
         if mgr and not state.get('_initialized'):
@@ -397,6 +446,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             'fps': 0.0, 'fps_samples': [], 'last_fps_update': time.time(),
             'frame_times': [], 'status_text': '',
             'delta_overlay_mode': 'position',
+            '_background_stale_reasons': [],
         }
     state.setdefault('delta_overlay_mode', 'position')
     state.setdefault('_devices', [])
@@ -407,6 +457,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
     state.setdefault('_recovery_generation', 0)
     state.setdefault('_camera_snapshots_by_stable_id', {})
     state.setdefault('_background_restored_from_cache', False)
+    state.setdefault('_background_stale_reasons', [])
     state.setdefault('average_enabled', False)
     state.setdefault('average_window_size', DEFAULT_AVERAGE_WINDOW_SIZE)
     state.setdefault('_average_reset_generation', 0)
@@ -436,9 +487,30 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         dark = state.get('dark_frame')
         if dark is None:
             return 'Bg: OFF'
+        if state.get('_background_stale_reasons'):
+            return 'Bg: ON (stale)'
         if state.get('_background_restored_from_cache'):
             return 'Bg: ON (restored)'
         return f'Bg: ON ({dark.mean():.0f})'
+
+    def _clear_background_stale():
+        state['_background_stale_reasons'] = []
+        state['_bg_status_dirty'] = True
+
+    def _mark_background_stale(reason: str):
+        if state.get('dark_frame') is None:
+            return
+        reasons = state.setdefault('_background_stale_reasons', [])
+        first_warning = not reasons
+        if reason not in reasons:
+            reasons.append(reason)
+        state['_background_restored_from_cache'] = False
+        state['_bg_status_dirty'] = True
+        if first_warning:
+            _notify(
+                f'Background may be stale after {reason}; recapture Bg',
+                type='warning',
+            )
 
     def _set_average_window_size(value):
         if value is None:
@@ -552,6 +624,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                     if not cropped and dark.shape[:2] != frame.shape[:2]:
                         state['dark_frame'] = None
                         state['_background_restored_from_cache'] = False
+                        state['_background_stale_reasons'] = []
                         state['_bg_status_dirty'] = True
                         _reset_average_statistics()
                         dark = None
@@ -693,45 +766,176 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                     ui.label('Pixel fmt:')
                     pf_select = ui.select(options={'Mono8': 'Mono8'}, value='Mono8').classes('w-36')
                     camera_controls.append(pf_select)
+                    async def _on_pixel_format_change():
+                        selected = pf_select.value
+                        manager = state.get('mgr')
+                        if (
+                            selected is None
+                            or manager is None
+                            or state.get('backend') == 'photometrics'
+                        ):
+                            return
+                        previous = state.get('_pixel_format')
+                        if selected == previous:
+                            return
+                        _set_camera_controls_enabled(False)
+
+                        def _change_pixel_format():
+                            was_streaming = manager.is_streaming
+                            if was_streaming:
+                                manager.stop_streaming()
+                            try:
+                                if manager.set_pixel_format(selected) is False:
+                                    raise RuntimeError(
+                                        'camera rejected the pixel format'
+                                    )
+                                return manager.get_status()
+                            finally:
+                                if was_streaming:
+                                    manager.start_streaming()
+
+                        try:
+                            async with operation_lock:
+                                if manager is not state.get('mgr'):
+                                    raise RuntimeError(
+                                        'camera changed before pixel format write'
+                                    )
+                                status = await run.io_bound(
+                                    _change_pixel_format
+                                )
+                            state['_pixel_format'] = status.pixel_format
+                            state['_bit_depth'] = status.bit_depth or 8
+                            pf_select.value = status.pixel_format
+                            from beam_profiler.utils import (
+                                max_value_for_bit_depth,
+                            )
+                            state['_thresh_max'] = (
+                                max_value_for_bit_depth(state['_bit_depth'])
+                            )
+                            threshold_input.max = state['_thresh_max']
+                            threshold_input.update()
+                            state.setdefault('_camera_profile', {}).update({
+                                'pixel_format': state['_pixel_format'],
+                                'bit_depth': state['_bit_depth'],
+                            })
+                            _mark_background_stale('pixel format change')
+                            _reset_average_statistics()
+                            _notify(
+                                f'Pixel format: {status.pixel_format}',
+                                type='positive',
+                            )
+                        except Exception as exc:
+                            pf_select.value = previous
+                            _camera_log(
+                                'pixel format change failed: '
+                                f'{exc.__class__.__name__}: {exc}'
+                            )
+                            _notify(
+                                'Pixel format change failed; see terminal',
+                                type='negative',
+                            )
+                        finally:
+                            if state.get('connection_state') == 'connected':
+                                _set_camera_controls_enabled(True)
+
+                    pf_select.on(
+                        'update:model-value',
+                        _on_pixel_format_change,
+                    )
                     # Readout config (sCMOS — populated in reconnect)
                     readout_label = ui.label('Readout:')
                     readout_select = ui.select(options={}, value=None).classes('w-56')
                     camera_controls.append(readout_select)
                     readout_label.set_visibility(False)
                     readout_select.set_visibility(False)
-                    def _on_readout_change():
+                    async def _on_readout_change():
                         label = readout_select.value
                         cfg = state.get('_rc_map', {}).get(label) if label else None
-                        if cfg:
-                            mgr = state.get('mgr')
-                            if mgr:
-                                mgr.stop_streaming()
-                                mgr.set_readout_config(port=cfg['port'], speed_index=cfg['speed_index'],
-                                                       gain_index=cfg['gain_index'])
-                                mgr.start_streaming()
-                                new_pf = mgr.get_pixel_format()
-                                if new_pf:
-                                    pf_select.set_options({new_pf['symbolic']: new_pf['symbolic']})
-                                    pf_select.value = new_pf['symbolic']
-                                # Update threshold max for new bit depth
-                                bd = cfg.get('bit_depth', 8)
-                                from beam_profiler.utils import max_value_for_bit_depth
-                                state['_thresh_max'] = max_value_for_bit_depth(bd)
-                                if threshold_input.max != state['_thresh_max']:
-                                    threshold_input.max = state['_thresh_max']
-                                st = mgr.get_status()
-                                state['_pixel_format'] = st.pixel_format
-                                state['_bit_depth'] = st.bit_depth or bd
-                                state['_readout_config'] = mgr.get_readout_config()
-                                state['_camera_profile'] = {
-                                    'roi': state.get('_roi'),
-                                    'pixel_format': state['_pixel_format'],
-                                    'bit_depth': state['_bit_depth'],
-                                    'readout_config': state['_readout_config'],
-                                }
-                                _reset_average_statistics()
-                                ui.notify(f'Readout: {cfg["speed_name"]} {cfg["gain_name"]} {cfg["bit_depth"]}-bit')
-                    readout_select.on('update:model-value', lambda _: _on_readout_change())
+                        manager = state.get('mgr')
+                        if cfg is None or manager is None:
+                            return
+                        _set_camera_controls_enabled(False)
+
+                        def _change_readout():
+                            was_streaming = manager.is_streaming
+                            if was_streaming:
+                                manager.stop_streaming()
+                            try:
+                                manager.set_readout_config(
+                                    port=cfg['port'],
+                                    speed_index=cfg['speed_index'],
+                                    gain_index=cfg['gain_index'],
+                                )
+                                return (
+                                    manager.get_pixel_format(),
+                                    manager.get_status(),
+                                    manager.get_readout_config(),
+                                )
+                            finally:
+                                if was_streaming:
+                                    manager.start_streaming()
+
+                        try:
+                            async with operation_lock:
+                                if manager is not state.get('mgr'):
+                                    raise RuntimeError(
+                                        'camera changed before readout write'
+                                    )
+                                new_pf, status, current_readout = (
+                                    await run.io_bound(_change_readout)
+                                )
+                            if new_pf:
+                                pf_select.set_options({
+                                    new_pf['symbolic']: new_pf['symbolic']
+                                })
+                                pf_select.value = new_pf['symbolic']
+                            bit_depth = (
+                                status.bit_depth
+                                or cfg.get('bit_depth', 8)
+                            )
+                            from beam_profiler.utils import (
+                                max_value_for_bit_depth,
+                            )
+                            state['_thresh_max'] = (
+                                max_value_for_bit_depth(bit_depth)
+                            )
+                            if threshold_input.max != state['_thresh_max']:
+                                threshold_input.max = state['_thresh_max']
+                                threshold_input.update()
+                            state['_pixel_format'] = status.pixel_format
+                            state['_bit_depth'] = bit_depth
+                            state['_readout_config'] = current_readout
+                            state['_camera_profile'] = {
+                                'roi': state.get('_roi'),
+                                'pixel_format': state['_pixel_format'],
+                                'bit_depth': state['_bit_depth'],
+                                'readout_config': current_readout,
+                            }
+                            _mark_background_stale('readout change')
+                            _reset_average_statistics()
+                            _notify(
+                                f'Readout: {cfg["speed_name"]} '
+                                f'{cfg["gain_name"]} '
+                                f'{cfg["bit_depth"]}-bit',
+                                type='positive',
+                            )
+                        except Exception as exc:
+                            _camera_log(
+                                'readout change failed: '
+                                f'{exc.__class__.__name__}: {exc}'
+                            )
+                            _notify(
+                                'Readout change failed; see terminal',
+                                type='negative',
+                            )
+                        finally:
+                            if state.get('connection_state') == 'connected':
+                                _set_camera_controls_enabled(True)
+
+                    readout_select.on(
+                        'update:model-value',
+                        _on_readout_change,
+                    )
                     gain_step = state.get('gain_step', 0.1)
                     gain_input = ui.number('Gain', value=state['gain_db'],
                                            min=state.get('gain_min', 0),
@@ -904,39 +1108,73 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             if manager is None:
                 return
             auto_exp_btn.props('loading')
-            auto_exp_btn.disable()
+            _set_camera_controls_enabled(False)
             target_id = state.get('_current_device_id') or 'unavailable'
+            initial_exposure = float(state.get('exposure_us', 0.0))
             _camera_log(f'auto exposure started: target={target_id}')
             try:
                 async with operation_lock:
                     if manager is not state.get('mgr'):
                         raise RuntimeError('camera changed before operation started')
-                    exposure_us = await run.io_bound(
+                    result = await run.io_bound(
                         manager.auto_exposure, target_pct=0.9)
                 if manager is not state.get('mgr'):
                     raise RuntimeError('camera changed during operation')
-                if exposure_us > 0:
-                    state['exposure_us'] = exposure_us
-                    exp_input.value = exposure_us
-                    _reset_average_statistics()
-                    state['_ae_done'] = (
-                        f'Auto exposure: {exposure_us:.0f} us')
-                    _camera_log(
-                        f'auto exposure completed: target={target_id}; '
-                        f'exposure_us={exposure_us:.1f}')
-                else:
-                    state['_ae_done'] = 'Auto exposure: no signal detected'
-                    _camera_log(
-                        f'auto exposure found no signal: target={target_id}')
+                state['exposure_us'] = result.exposure_us
+                exp_input.value = result.exposure_us
+                if not math.isclose(
+                    result.exposure_us,
+                    initial_exposure,
+                    rel_tol=1e-9,
+                    abs_tol=1e-6,
+                ):
+                    _mark_background_stale('exposure change')
+                _reset_average_statistics()
+                state['_ae_done'] = auto_exposure_notification(result)
+                peak_text = (
+                    f'{result.peak_value:.1f}'
+                    if result.peak_value is not None
+                    else 'unavailable'
+                )
+                _camera_log(
+                    f'auto exposure finished: target={target_id}; '
+                    f'status={result.status.value}; '
+                    f'exposure_us={result.exposure_us:.1f}; '
+                    f'peak={peak_text}/{result.max_value:.1f}; '
+                    f'iterations={result.iterations}; '
+                    f'detail={result.detail or "none"}')
             except Exception as exc:
-                state['_ae_done'] = f'Auto exposure failed: {exc}'
+                if manager is state.get('mgr'):
+                    try:
+                        actual_exposure = await run.io_bound(
+                            manager.get_exposure
+                        )
+                        if actual_exposure is not None:
+                            state['exposure_us'] = float(actual_exposure)
+                            exp_input.value = state['exposure_us']
+                            if not math.isclose(
+                                state['exposure_us'],
+                                initial_exposure,
+                                rel_tol=1e-9,
+                                abs_tol=1e-6,
+                            ):
+                                _mark_background_stale('exposure change')
+                    except Exception as read_exc:
+                        _camera_log(
+                            'failed to read exposure after auto-exposure '
+                            f'error: {read_exc}'
+                        )
+                state['_ae_done'] = (
+                    'Auto exposure failed; see terminal for details',
+                    'negative',
+                )
                 _camera_log(
                     f'auto exposure failed: target={target_id}; '
                     f'{exc.__class__.__name__}: {exc}')
             finally:
                 auto_exp_btn.props(remove='loading')
                 if state.get('connection_state') == 'connected':
-                    auto_exp_btn.enable()
+                    _set_camera_controls_enabled(True)
 
         state['_auto_expose'] = auto_expose
 
@@ -951,6 +1189,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                     if df is not None:
                         state['dark_frame'] = df
                         state['_background_restored_from_cache'] = False
+                        _clear_background_stale()
                         _reset_average_statistics()
                         bg_status.set_text(_background_status_text())
                     else:
@@ -962,6 +1201,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         def clear_bg():
             state['dark_frame'] = None
             state['_background_restored_from_cache'] = False
+            _clear_background_stale()
             _reset_average_statistics()
             bg_status.set_text(_background_status_text())
 
@@ -1142,23 +1382,53 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             ref_x_input.value = None
             ref_y_input.value = None
 
-    def apply_roi():
-        if state['demo'] or state['mgr'] is None:
+    async def apply_roi():
+        manager = state.get('mgr')
+        if state['demo'] or manager is None:
             return
         cx, cy, w, h = int(roi_x.value), int(roi_y.value), int(roi_w.value), int(roi_h.value)
-        sw, sh = state['mgr'].get_sensor_size()
+        sw, sh = manager.get_sensor_size()
         if w <= 0 or h <= 0:
-            ui.notify('ROI: width and height must be > 0', type='negative')
+            _notify('ROI: width and height must be > 0', type='negative')
             return
         ox, oy = cx - w // 2, cy - h // 2  # center → top-left offset
         if ox < 0 or oy < 0 or ox + w > sw or oy + h > sh:
-            ui.notify(f'ROI out of bounds (sensor {sw}x{sh})', type='negative')
+            _notify(
+                f'ROI out of bounds (sensor {sw}x{sh})',
+                type='negative',
+            )
             return
-        old_st = state['mgr'].get_status()
-        old_ox, old_oy = old_st.offset_x, old_st.offset_y
-        state['mgr'].stop_streaming()
-        ox, oy, w, h = state['mgr'].set_roi(ox, oy, w, h)
-        state['mgr'].start_streaming()
+
+        def _change_roi():
+            old_status = manager.get_status()
+            was_streaming = manager.is_streaming
+            if was_streaming:
+                manager.stop_streaming()
+            try:
+                actual_roi = manager.set_roi(ox, oy, w, h)
+            finally:
+                if was_streaming:
+                    manager.start_streaming()
+            return old_status, actual_roi
+
+        _set_camera_controls_enabled(False)
+        try:
+            async with operation_lock:
+                if manager is not state.get('mgr'):
+                    raise RuntimeError('camera changed before ROI write')
+                old_status, actual_roi = await run.io_bound(_change_roi)
+        except Exception as exc:
+            _camera_log(
+                f'ROI change failed: {exc.__class__.__name__}: {exc}'
+            )
+            _notify('ROI change failed; see terminal', type='negative')
+            return
+        finally:
+            if state.get('connection_state') == 'connected':
+                _set_camera_controls_enabled(True)
+
+        old_ox, old_oy = old_status.offset_x, old_status.offset_y
+        ox, oy, w, h = actual_roi
         _xform_ref(old_ox, old_oy, w, h)
         state['_roi'] = (ox, oy, w, h)
         state.setdefault('_camera_profile', {})['roi'] = state['_roi']
@@ -1167,21 +1437,50 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         _reset_average_statistics()
         actual_cx = ox + w // 2
         actual_cy = oy + h // 2
-        if state['mgr']._roi_aligned:
-            state['mgr']._roi_aligned = False
-            ui.notify(f'ROI aligned to hardware: {w}x{h} center ({actual_cx},{actual_cy})', type='warning')
+        if manager._roi_aligned:
+            manager._roi_aligned = False
+            _notify(
+                f'ROI aligned to hardware: {w}x{h} '
+                f'center ({actual_cx},{actual_cy})',
+                type='warning',
+            )
         else:
-            ui.notify(f'ROI: {w}x{h} center ({actual_cx},{actual_cy})')
+            _notify(f'ROI: {w}x{h} center ({actual_cx},{actual_cy})')
 
-    def reset_roi():
-        if state['demo'] or state['mgr'] is None:
+    async def reset_roi():
+        manager = state.get('mgr')
+        if state['demo'] or manager is None:
             return
-        old_st = state['mgr'].get_status()
-        old_ox, old_oy = old_st.offset_x, old_st.offset_y
-        state['mgr'].stop_streaming()
-        state['mgr'].reset_roi()
-        state['mgr'].start_streaming()
-        st = state['mgr'].get_status()
+
+        def _reset_camera_roi():
+            old_status = manager.get_status()
+            was_streaming = manager.is_streaming
+            if was_streaming:
+                manager.stop_streaming()
+            try:
+                manager.reset_roi()
+            finally:
+                if was_streaming:
+                    manager.start_streaming()
+            return old_status, manager.get_status()
+
+        _set_camera_controls_enabled(False)
+        try:
+            async with operation_lock:
+                if manager is not state.get('mgr'):
+                    raise RuntimeError('camera changed before ROI reset')
+                old_status, st = await run.io_bound(_reset_camera_roi)
+        except Exception as exc:
+            _camera_log(
+                f'ROI reset failed: {exc.__class__.__name__}: {exc}'
+            )
+            _notify('ROI reset failed; see terminal', type='negative')
+            return
+        finally:
+            if state.get('connection_state') == 'connected':
+                _set_camera_controls_enabled(True)
+
+        old_ox, old_oy = old_status.offset_x, old_status.offset_y
         roi_x.value = st.width // 2
         roi_y.value = st.height // 2
         roi_w.value = st.width
@@ -1192,9 +1491,10 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         state['max_analysis_width'] = 512
         anal_w.value = 512
         _reset_average_statistics()
-        ui.notify('ROI reset to full sensor')
+        _notify('ROI reset to full sensor')
 
     def _set_camera_controls_enabled(enabled: bool):
+        state['_camera_controls_enabled'] = enabled
         for control in camera_controls:
             if enabled:
                 control.enable()
@@ -1320,6 +1620,9 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             'dark_frame': state.get('dark_frame'),
             'background_restored_from_cache': state.get(
                 '_background_restored_from_cache', False),
+            'background_stale_reasons': list(
+                state.get('_background_stale_reasons', [])
+            ),
             'snap': dict(state['_snap']) if state.get('_snap') else None,
         })
         return profile
@@ -1467,6 +1770,9 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
 
             if background_compatible:
                 state['dark_frame'] = snapshot.get('dark_frame')
+                state['_background_stale_reasons'] = list(
+                    snapshot.get('background_stale_reasons', [])
+                )
                 state['_background_restored_from_cache'] = bool(
                     snapshot.get('dark_frame') is not None and
                     (restored_from_cache or snapshot.get(
@@ -1478,6 +1784,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             else:
                 state['dark_frame'] = None
                 state['_background_restored_from_cache'] = False
+                state['_background_stale_reasons'] = []
                 if snapshot.get('dark_frame') is not None:
                     cleared.append('background')
             if reference_compatible:
@@ -1491,6 +1798,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         else:
             state['dark_frame'] = None
             state['_background_restored_from_cache'] = False
+            state['_background_stale_reasons'] = []
             state['_snap'] = None
 
         if snapshot is None or camera_changed:
@@ -1869,26 +2177,83 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
 
     # ====== Sync exposure/gain to camera ======
 
-    def on_exp_input():
+    async def on_exp_input():
         v = exp_input.value
         if v is None:
             return
-        state['exposure_us'] = v
-        _apply_settings()
+        manager = state.get('mgr')
+        if manager is None:
+            return
+        previous = float(state.get('exposure_us', v))
+        _set_camera_controls_enabled(False)
+        try:
+            async with operation_lock:
+                if manager is not state.get('mgr'):
+                    raise RuntimeError('camera changed before exposure write')
+                actual = await run.io_bound(
+                    manager.set_exposure,
+                    float(v),
+                )
+            state['exposure_us'] = float(actual)
+            exp_input.value = state['exposure_us']
+            if not math.isclose(
+                state['exposure_us'],
+                previous,
+                rel_tol=1e-9,
+                abs_tol=1e-6,
+            ):
+                _mark_background_stale('exposure change')
+            _reset_average_statistics()
+        except Exception as exc:
+            exp_input.value = previous
+            _camera_log(
+                f'exposure write failed: {exc.__class__.__name__}: {exc}'
+            )
+            _notify(
+                'Exposure change failed; see terminal for details',
+                type='negative',
+            )
+        finally:
+            if state.get('connection_state') == 'connected':
+                _set_camera_controls_enabled(True)
 
-    def on_gain_input():
+    async def on_gain_input():
         v = gain_input.value
         if v is None:
             return
-        state['gain_db'] = v
-        _apply_settings()
-
-    def _apply_settings():
-        mgr = state.get('mgr')
-        if mgr:
-            mgr.set_exposure(float(state['exposure_us']))
-            mgr.set_gain(float(state['gain_db']))
+        manager = state.get('mgr')
+        if manager is None:
+            return
+        previous = float(state.get('gain_db', v))
+        _set_camera_controls_enabled(False)
+        try:
+            async with operation_lock:
+                if manager is not state.get('mgr'):
+                    raise RuntimeError('camera changed before gain write')
+                await run.io_bound(manager.set_gain, v)
+                actual = await run.io_bound(manager.get_gain)
+            state['gain_db'] = float(actual)
+            gain_input.value = state['gain_db']
+            if not math.isclose(
+                state['gain_db'],
+                previous,
+                rel_tol=1e-9,
+                abs_tol=1e-6,
+            ):
+                _mark_background_stale('gain change')
             _reset_average_statistics()
+        except Exception as exc:
+            gain_input.value = previous
+            _camera_log(
+                f'gain write failed: {exc.__class__.__name__}: {exc}'
+            )
+            _notify(
+                'Gain change failed; see terminal for details',
+                type='negative',
+            )
+        finally:
+            if state.get('connection_state') == 'connected':
+                _set_camera_controls_enabled(True)
 
     def _format_delta_overlay_text(result, snap):
         unit = state.get('display_unit', 'px')
@@ -1967,6 +2332,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             ui.notify('Config load failed; see terminal for details',
                       type='negative')
             return
+        _mark_background_stale('camera config load')
         _reset_average_statistics()
         ui.notify(f'Config loaded from {path.relative_to(PROJECT_ROOT)}',
                   type='positive')
@@ -2013,9 +2379,10 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         ui_fps_label.set_text(f'UI: {state.get("_ui_fps", 0):.1f}')
         plot_fps_label.set_text(f'Plot: {state.get("_plot_fps", 0):.1f}')
         # Auto-exposure notification (set by background thread)
-        ae_msg = state.pop('_ae_done', None)
-        if ae_msg:
-            ui.notify(ae_msg, type='positive' if 'failed' not in ae_msg else 'negative')
+        ae_notification = state.pop('_ae_done', None)
+        if ae_notification:
+            message, notification_type = ae_notification
+            ui.notify(message, type=notification_type)
         if state.pop('_bg_status_dirty', False):
             bg_status.set_text(_background_status_text())
         status_label.set_text(state['status_text'])

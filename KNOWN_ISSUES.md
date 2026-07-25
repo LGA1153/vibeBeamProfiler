@@ -148,7 +148,7 @@ or remove it as part of the same requested change.
 
 ## WARN-002 — Acquisition changes do not warn about stale background
 
-- **Status:** Deferred
+- **Status:** Resolved
 - **Type:** Measurement warning
 - **Observed behavior:** Exposure and gain changes retain the dark frame. Recovery
   clears it for incompatible geometry/format, but ordinary setting changes do
@@ -157,10 +157,16 @@ or remove it as part of the same requested change.
   reports background subtraction as active.
 - **Evidence:** Exposure/gain callbacks update the camera directly without
   checking or annotating `state['dark_frame']`.
-- **Related locations:** `live_profiler_web.py::_apply_settings`, pixel-format and
-  readout callbacks, background state handling.
+- **Related locations:** `live_profiler_web.py` exposure/gain, pixel-format, and
+  readout callbacks plus background state handling.
 - **Target semantics:** Retain the background, as requested, but show a visible
-  warning until it is recaptured or explicitly accepted.
+  warning until it is recaptured or cleared.
+- **Resolution:** Exposure, gain, readout, pixel-format, and camera-config
+  changes retain the dark frame, mark it as `Bg: ON (stale)`, and issue one
+  warning. Recapturing or clearing the background removes the stale state;
+  per-camera reconnect snapshots preserve it.
+- **Validation:** `tests.test_camera_recovery.TestGuiReconnect` covers
+  automatic-exposure invalidation and reconnect preservation.
 
 ## WARN-003 — Saturation and beam clipping are not detected
 

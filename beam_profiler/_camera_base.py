@@ -18,6 +18,12 @@ from typing import Optional
 
 import numpy as np
 
+from .auto_exposure import (
+    AutoExposureResult,
+    AutoExposureStatus,
+    run_auto_exposure,
+)
+
 
 # ============================================================================
 # Dataclasses
@@ -372,8 +378,8 @@ class BaseCamera:
 
     # ---- exposure / gain --------------------------------------------
 
-    def set_exposure(self, exposure_us: float):
-        """Set exposure time in microseconds."""
+    def set_exposure(self, exposure_us: float) -> float:
+        """Set exposure time and return the hardware value in microseconds."""
         raise NotImplementedError
 
     def get_exposure(self) -> Optional[float]:
@@ -557,13 +563,62 @@ class BaseCamera:
 
     # ---- auto-exposure ----------------------------------------------
 
-    def auto_exposure(self, target_pct: float = 0.9,
-                      max_iters: int = 12) -> float:
-        """Adjust exposure so peak pixel reaches target_pct of max value.
-
-        Subclasses may override for SDK-specific single-frame grab.
-        """
+    def _get_auto_exposure_max_value(self) -> float:
+        """Return the raw-frame ADC full-scale value for auto exposure."""
         raise NotImplementedError
+
+    def _grab_single_frame(
+        self,
+        timeout_ms: int,
+        expected_exposure_us: float | None = None,
+    ) -> np.ndarray:
+        """Capture one raw frame while continuous streaming is stopped."""
+        raise NotImplementedError
+
+    def auto_exposure(
+        self,
+        target_pct: float = 0.9,
+        max_iters: int = 16,
+    ) -> AutoExposureResult:
+        """Adjust exposure and return a verified, explicit terminal state."""
+
+        was_streaming = self._streaming
+        if was_streaming:
+            self.stop_streaming()
+            time.sleep(0.2)
+
+        try:
+            exposure = self.get_exposure()
+            if exposure is None:
+                return AutoExposureResult(
+                    status=AutoExposureStatus.EXPOSURE_WRITE_FAILED,
+                    exposure_us=0.0,
+                    peak_value=None,
+                    max_value=0.0,
+                    iterations=0,
+                    detail="failed to read the current exposure",
+                )
+            exposure_limits = self.get_exposure_limits()
+            max_value = self._get_auto_exposure_max_value()
+            return run_auto_exposure(
+                initial_exposure_us=exposure,
+                exposure_limits=exposure_limits,
+                max_value=max_value,
+                capture_frame=lambda expected_exposure_us, timeout_ms: (
+                    self._grab_single_frame(
+                        timeout_ms=timeout_ms,
+                        expected_exposure_us=expected_exposure_us,
+                    )
+                ),
+                apply_exposure=self.set_exposure,
+                target_fraction=target_pct,
+                success_min_fraction=max(0.0, target_pct - 0.05),
+                success_max_fraction=min(0.99, target_pct + 0.05),
+                max_iterations=max_iters,
+            )
+        finally:
+            if was_streaming:
+                self.start_streaming()
 
     # ---- context manager --------------------------------------------
 
