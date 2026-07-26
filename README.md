@@ -94,6 +94,12 @@ and are not hidden by the documentation.
   `WARN-001`.
 - `x` is the image column, `y` is the image row, and the top-left pixel of the
   active ROI is local coordinate `(0, 0)`.
+- Hovering over the image shows the ROI-local pixel in the **Cursor** section.
+  Position follows the Results unit and also includes integer px coordinates
+  when µm or mm is selected. `Gray Value` is the full-resolution
+  acquisition-frame ADC count before colormapping, JPEG encoding, background
+  subtraction, thresholding, or rolling averaging. The readout clears when the
+  pointer leaves the image.
 - Core positions and widths are in pixels. The UI multiplies them by pixel pitch
   for µm and by pixel pitch / 1000 for mm. These physical units describe the
   **camera sensor plane only**; no imaging magnification is included.
@@ -237,6 +243,7 @@ coordinates, normalized to `[0°, 180°)`.
 | Section | Controls |
 |---------|----------|
 | **Results** | Metric dropdown (D4σ / FWHM / 1/e²) + unit selector. Displays Centroid, Major/Minor, rotation angle θ, ellipticity, peak, power, and R² (Gaussian fit only). A compact `AVG n/N` badge appears while rolling averaging is enabled. |
+| **Cursor** | While the pointer is over the image, displays its ROI-local position in the Results unit (plus px for µm/mm) and the full-resolution raw ADC count. Clears on pointer leave or when no valid frame is available. |
 | **Alignment** | Set Ref records current beam centroid + widths + peak. Delta (Δ) shows real-time displacement from reference — position, size, and angle — useful for two-beam alignment and focus finding. The overlay dropdown switches the large image text between ΔXY, ΔSize, and Δθ. Target X/Y places a manual crosshair. |
 | **Camera** | Exp (us) + Auto Exp — targets 90% of ADC full scale and accepts 85–95%; acquisition pauses during adjustment. No signal, exposure limits, capture failures, and iteration limits are reported separately instead of as success. |
 | **Background** | Bg Capture / Clear for dark-frame subtraction. Exposure, gain, readout, or pixel-format changes retain the dark frame but label it `Bg: ON (stale)` until recaptured or cleared. Thr (threshold) zeroes pixels below the given value *after* dark-frame subtraction. |

@@ -23,6 +23,28 @@
 - Target Windows desktop Firefox and Chromium on 16:9 1080p and 4K displays.
 - One process opens at most one camera at a time.
 
+## Browser UI contracts
+
+- After every browser UI change, verify that the default daily-use workspace
+  remains usable within one viewport, without horizontal or vertical scrolling,
+  on the supported 16:9 1080p and 4K targets.
+- The default one-viewport check uses the default splitter position with
+  Settings collapsed. It includes the primary image, routine readouts and
+  controls, diagnostic plots, and camera status row.
+- Expanded settings, help, or other optional detail panels may introduce
+  vertical scrolling.
+- When space becomes insufficient, prefer responsive reflow and compacting
+  secondary visualizations before hiding information, shrinking primary
+  readouts, introducing fixed pixel widths, or making status elements float.
+- Keep changing live values from shifting adjacent fields. Separate field names
+  from values, use responsive grid tracks such as `fr` and `minmax()`, and use
+  tabular numerals for numeric readouts.
+- A presentation-only UI change must preserve existing measurement fields,
+  grouping, visibility behavior, numerical definitions, and update behavior.
+- Keep dense cursor readouts outside the image so they do not obscure alignment
+  overlays. Pointer and alignment indicators must remain visible over both
+  near-black backgrounds and saturated bright spots.
+
 ## Canonical workspace
 
 - Use `pyproject.toml` and `uv.lock` as the only dependency sources.

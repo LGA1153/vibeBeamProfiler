@@ -118,6 +118,112 @@ def image_axis_angle_difference_degrees(current_radians: float,
     return math.degrees(min(difference, math.pi - difference))
 
 
+def _map_display_image_position_to_raw_frame_pixel(
+    image_x: float,
+    image_y: float,
+    display_width: int,
+    display_height: int,
+    frame_width: int,
+    frame_height: int,
+) -> tuple[int, int] | None:
+    """Map display-image coordinates to a full-resolution ROI pixel.
+
+    ``image_x`` and ``image_y`` use the dimensions of the downscaled JPEG sent
+    to the browser. The returned integer pixel uses the raw ROI frame, with
+    ``x`` as the column and ``y`` as the row.
+    """
+    try:
+        image_x = float(image_x)
+        image_y = float(image_y)
+        display_width = int(display_width)
+        display_height = int(display_height)
+        frame_width = int(frame_width)
+        frame_height = int(frame_height)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if (
+        not math.isfinite(image_x)
+        or not math.isfinite(image_y)
+        or display_width <= 0
+        or display_height <= 0
+        or frame_width <= 0
+        or frame_height <= 0
+    ):
+        return None
+
+    frame_x = math.floor(image_x * frame_width / display_width)
+    frame_y = math.floor(image_y * frame_height / display_height)
+    frame_x = min(max(frame_x, 0), frame_width - 1)
+    frame_y = min(max(frame_y, 0), frame_height - 1)
+    return frame_x, frame_y
+
+
+def _sample_raw_frame_pixel_value(
+    raw_frame: np.ndarray | None,
+    frame_pixel: tuple[int, int] | None,
+) -> float | None:
+    """Return a finite raw ADC value at an ROI pixel, or ``None``."""
+    if raw_frame is None or frame_pixel is None or raw_frame.ndim != 2:
+        return None
+    frame_x, frame_y = frame_pixel
+    frame_height, frame_width = raw_frame.shape
+    if not (0 <= frame_x < frame_width and 0 <= frame_y < frame_height):
+        return None
+    raw_value = float(raw_frame[frame_y, frame_x])
+    return raw_value if math.isfinite(raw_value) else None
+
+
+def _convert_pixels_to_display_unit(
+    value_px: float,
+    display_unit: str,
+    pixel_size_um: float,
+) -> float:
+    """Convert a sensor-plane pixel value using the Results unit contract."""
+    if display_unit == 'px':
+        return float(value_px)
+    if display_unit == 'um':
+        return float(value_px) * float(pixel_size_um)
+    if display_unit == 'mm':
+        return float(value_px) * float(pixel_size_um) / 1000.0
+    raise ValueError(f'unsupported display unit: {display_unit}')
+
+
+def _format_cursor_position_values(
+    frame_pixel: tuple[int, int] | None,
+    display_unit: str,
+    pixel_size_um: float,
+) -> tuple[str, str, str]:
+    """Format X, Y, and secondary px values for the Cursor panel."""
+    if frame_pixel is None:
+        return '--', '--', ''
+
+    frame_x, frame_y = frame_pixel
+    if display_unit == 'px':
+        return f'{frame_x} px', f'{frame_y} px', ''
+
+    display_x = _convert_pixels_to_display_unit(
+        frame_x, display_unit, pixel_size_um
+    )
+    display_y = _convert_pixels_to_display_unit(
+        frame_y, display_unit, pixel_size_um
+    )
+    unit_label = 'µm' if display_unit == 'um' else 'mm'
+    return (
+        f'{display_x:.1f} {unit_label}',
+        f'{display_y:.1f} {unit_label}',
+        f'({frame_x}, {frame_y} px)',
+    )
+
+
+def _format_cursor_gray_value(raw_value: float | None) -> str:
+    """Format a raw ADC count for the Cursor panel."""
+    return (
+        f'{raw_value:.0f}'
+        if raw_value is not None and math.isfinite(raw_value)
+        else '--'
+    )
+
+
 def _camera_config_path(create_parent: bool = False) -> Path:
     """Return the local camera-config path, creating runtime/ on request."""
     if create_parent:
@@ -462,6 +568,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
     state.setdefault('average_window_size', DEFAULT_AVERAGE_WINDOW_SIZE)
     state.setdefault('_average_reset_generation', 0)
     state.setdefault('_average_snapshot', None)
+    state.setdefault('_cursor_frame_pixel', None)
+    state.setdefault('_cursor_display_geometry', None)
     average_statistics = state.get('_average_statistics')
     if average_statistics is None:
         average_statistics = RollingBeamStatistics(
@@ -1059,8 +1167,64 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             with ui.element('div').style('display:flex; justify-content:center; '
                                           'align-items:center; width:100%; height:100%'):
                 beam_image = ui.interactive_image(
-                    '', cross=True,
-                ).style('max-width: 100%; max-height: 100%')
+                    '',
+                    cross='white',
+                    events=['mousemove', 'mouseleave'],
+                ).classes('beam-cursor-contrast').style(
+                    'max-width: 100%; max-height: 100%'
+                )
+                ui.add_css('''
+                    .beam-cursor-contrast svg > g:first-of-type > line {
+                        stroke-width: 1.25px;
+                        filter:
+                            drop-shadow(1px 0 0 black)
+                            drop-shadow(-1px 0 0 black)
+                            drop-shadow(0 1px 0 black)
+                            drop-shadow(0 -1px 0 black);
+                    }
+                ''')
+
+                def _handle_beam_image_mouse(event):
+                    event_arguments = event.args
+                    if not isinstance(event_arguments, dict):
+                        state['_cursor_frame_pixel'] = None
+                        return
+                    if (
+                        not state['demo']
+                        and state.get('connection_state') != 'connected'
+                    ):
+                        state['_cursor_frame_pixel'] = None
+                        return
+                    if event_arguments.get('mouse_event_type') == 'mouseleave':
+                        state['_cursor_frame_pixel'] = None
+                        return
+                    if event_arguments.get('mouse_event_type') != 'mousemove':
+                        return
+                    display_geometry = state.get('_cursor_display_geometry')
+                    if display_geometry is None:
+                        state['_cursor_frame_pixel'] = None
+                        return
+                    display_width, display_height, frame_width, frame_height = (
+                        display_geometry
+                    )
+                    state['_cursor_frame_pixel'] = (
+                        _map_display_image_position_to_raw_frame_pixel(
+                            event_arguments.get('image_x'),
+                            event_arguments.get('image_y'),
+                            display_width,
+                            display_height,
+                            frame_width,
+                            frame_height,
+                        )
+                    )
+
+                beam_image.on(
+                    'mouse',
+                    _handle_beam_image_mouse,
+                    throttle=0.05,
+                    leading_events=True,
+                    trailing_events=True,
+                )
 
         # --- callback functions (must be defined before UI that references them) ---
         def snap_overlay():
@@ -1212,7 +1376,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
 
         # RIGHT: results, alignment, camera, tools, fps
         with splitter.after:
-            with ui.column().classes('gap-1 q-pa-sm'):
+            with ui.column().classes('w-full gap-1 q-pa-sm'):
                 # ====================== Results (2-column) ===============
                 state.setdefault('display_metric', 'D4σ')
                 state.setdefault('compute_fwhm', True)
@@ -1233,16 +1397,105 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                                    lambda: state.update({'display_unit':
                                        'um' if unit_select.value == 'µm' else unit_select.value}))
                 results_labels = {}
-                with ui.row().classes('gap-4'):
-                    with ui.column().classes('gap-0'):
-                        for _key in ['centroid', 'major', 'minor']:
-                            results_labels[_key] = ui.label('--').classes('text-body1')
-                    with ui.column().classes('gap-0'):
-                        for _key in ['theta', 'ellipt']:
-                            results_labels[_key] = ui.label('--').classes('text-body1')
-                    with ui.column().classes('gap-0'):
-                        for _key in ['peak', 'power', 'r2']:
-                            results_labels[_key] = ui.label('--').classes('text-body1')
+                results_name_labels = {}
+
+                def _add_result_readout(
+                    key,
+                    name,
+                    *,
+                    name_fraction,
+                    value_fraction,
+                ):
+                    with ui.element('div').style(
+                        'display: grid; '
+                        'align-items: baseline; '
+                        'column-gap: 0.25rem; '
+                        'width: 100%; '
+                        f'grid-template-columns: minmax(0, {name_fraction}fr) '
+                        f'minmax(0, {value_fraction}fr)'
+                    ).style(
+                        'min-width: 0'
+                    ):
+                        results_name_labels[key] = ui.label(name).classes(
+                            'text-caption text-grey'
+                        ).style(
+                            'min-width: 0; white-space: nowrap'
+                        )
+                        results_labels[key] = ui.label('--').classes(
+                            'text-body1'
+                        ).style(
+                            'min-width: 0; '
+                            'font-variant-numeric: tabular-nums; '
+                            'white-space: nowrap'
+                        )
+
+                with ui.element('div').style(
+                    'display: grid; '
+                    'grid-template-columns: '
+                    'minmax(0, 1.65fr) minmax(0, 0.7fr) minmax(0, 1fr); '
+                    'column-gap: 1rem; '
+                    'align-items: start; '
+                    'width: 100%'
+                ):
+                    with ui.column().classes('gap-0').style(
+                        'width: 100%; min-width: 0'
+                    ):
+                        _add_result_readout(
+                            'centroid',
+                            'Centroid',
+                            name_fraction=1,
+                            value_fraction=1.2,
+                        )
+                        _add_result_readout(
+                            'major',
+                            'Major',
+                            name_fraction=1,
+                            value_fraction=1.2,
+                        )
+                        _add_result_readout(
+                            'minor',
+                            'Minor',
+                            name_fraction=1,
+                            value_fraction=1.2,
+                        )
+                    with ui.column().classes('gap-0').style(
+                        'width: 100%; min-width: 0'
+                    ):
+                        _add_result_readout(
+                            'theta',
+                            'θ',
+                            name_fraction=0.9,
+                            value_fraction=1,
+                        )
+                        _add_result_readout(
+                            'ellipt',
+                            'Ellipticity',
+                            name_fraction=0.9,
+                            value_fraction=1,
+                        )
+                    with ui.column().classes('gap-0').style(
+                        'width: 100%; min-width: 0'
+                    ):
+                        _add_result_readout(
+                            'peak',
+                            'Peak',
+                            name_fraction=0.95,
+                            value_fraction=1,
+                        )
+                        _add_result_readout(
+                            'power',
+                            'Power (a.u.)',
+                            name_fraction=0.95,
+                            value_fraction=1,
+                        )
+                        _add_result_readout(
+                            'r2',
+                            'R²' if state.get('do_gaussian', False) else '',
+                            name_fraction=0.95,
+                            value_fraction=1,
+                        )
+                if not state.get('do_gaussian', False):
+                    results_labels['r2'].set_text('')
 
                 def _update_metric():
                     metric = metric_select.value
@@ -1254,6 +1507,71 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                     metric_select.options = opts
                     metric_select.value = metric if metric in opts else opts[0]
                     metric_select.update()
+
+                ui.separator()
+
+                # ====================== Cursor ==========================
+                ui.label('Cursor').classes('text-subtitle2 text-bold')
+                with ui.element('div').style(
+                    'display: grid; '
+                    'grid-template-columns: '
+                    'max-content max-content minmax(0, 1fr) '
+                    'max-content minmax(0, 1fr) minmax(0, 1.25fr) '
+                    'auto max-content minmax(0, 0.65fr); '
+                    'column-gap: 0.5rem; '
+                    'align-items: baseline; '
+                    'width: 100%'
+                ):
+                    ui.label('Position').classes(
+                        'text-caption text-grey'
+                    )
+                    ui.label('X').classes('text-caption text-grey')
+                    cursor_x_value_label = ui.label('--').classes(
+                        'text-body1'
+                    ).style(
+                        'min-width: 0; '
+                        'font-variant-numeric: tabular-nums; '
+                        'white-space: nowrap'
+                    )
+                    ui.label('Y').classes('text-caption text-grey')
+                    cursor_y_value_label = ui.label('--').classes(
+                        'text-body1'
+                    ).style(
+                        'min-width: 0; '
+                        'font-variant-numeric: tabular-nums; '
+                        'white-space: nowrap'
+                    )
+                    cursor_pixel_value_label = ui.label('').classes(
+                        'text-caption text-grey'
+                    ).style(
+                        'min-width: 0; '
+                        'font-variant-numeric: tabular-nums; '
+                        'white-space: nowrap'
+                    )
+                    ui.separator().props('vertical')
+                    ui.label('Gray Value').classes('text-caption text-grey')
+                    cursor_gray_value_label = ui.label('--').classes(
+                        'text-body1'
+                    ).style(
+                        'min-width: 0; '
+                        'font-variant-numeric: tabular-nums; '
+                        'white-space: nowrap'
+                    )
+
+                def _set_cursor_readout_labels(frame_pixel, raw_value):
+                    cursor_x_value, cursor_y_value, cursor_pixel_value = (
+                        _format_cursor_position_values(
+                            frame_pixel,
+                            state.get('display_unit', 'px'),
+                            state.get('pixel_size_um', 2.4),
+                        )
+                    )
+                    cursor_x_value_label.set_text(cursor_x_value)
+                    cursor_y_value_label.set_text(cursor_y_value)
+                    cursor_pixel_value_label.set_text(cursor_pixel_value)
+                    cursor_gray_value_label.set_text(
+                        _format_cursor_gray_value(raw_value)
+                    )
 
                 ui.separator()
 
@@ -1348,12 +1666,20 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 ui.separator()
 
                 # X/Y slice profiles (collapsible)
-                with ui.expansion('X / Y Profiles', icon='analytics', value=True).classes('w-full q-pa-none'):
-                    xy_profile_plot = ui.pyplot(close=False, figsize=(6, 1.8)).classes('w-full')
+                with ui.expansion(
+                    'X / Y Profiles', icon='analytics', value=True
+                ).props('dense').classes('w-full q-pa-none'):
+                    xy_profile_plot = ui.pyplot(
+                        close=False, figsize=(6, 1.35)
+                    ).classes('w-full')
 
                 # Histogram (collapsible)
-                with ui.expansion('Histogram', icon='bar_chart', value=True).classes('w-full q-pa-none'):
-                    hist_plot = ui.pyplot(close=False, figsize=(6, 1.8)).classes('w-full')
+                with ui.expansion(
+                    'Histogram', icon='bar_chart', value=True
+                ).props('dense').classes('w-full q-pa-none'):
+                    hist_plot = ui.pyplot(
+                        close=False, figsize=(6, 1.35)
+                    ).classes('w-full')
 
     # Status bar
     with ui.row().classes('w-full text-grey text-caption'):
@@ -1431,6 +1757,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         ox, oy, w, h = actual_roi
         _xform_ref(old_ox, old_oy, w, h)
         state['_roi'] = (ox, oy, w, h)
+        state['_cursor_frame_pixel'] = None
+        state['_cursor_display_geometry'] = None
         state.setdefault('_camera_profile', {})['roi'] = state['_roi']
         state['max_analysis_width'] = min(512, w)
         anal_w.value = state['max_analysis_width']
@@ -1487,6 +1815,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         roi_h.value = st.height
         _xform_ref(old_ox, old_oy, st.width, st.height)
         state['_roi'] = (0, 0, st.width, st.height)
+        state['_cursor_frame_pixel'] = None
+        state['_cursor_display_geometry'] = None
         state.setdefault('_camera_profile', {})['roi'] = state['_roi']
         state['max_analysis_width'] = 512
         anal_w.value = 512
@@ -1511,6 +1841,9 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         old_state = state.get('connection_state')
         if old_state == 'connected' and new_state != 'connected':
             _reset_average_statistics()
+        if new_state != 'connected':
+            state['_cursor_frame_pixel'] = None
+            state['_cursor_display_geometry'] = None
         state['connection_state'] = new_state
         state['connection_error'] = detail if new_state != 'connected' else ''
         text = {
@@ -1803,6 +2136,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
 
         if snapshot is None or camera_changed:
             state['_latest_result'] = None
+        state['_cursor_frame_pixel'] = None
+        state['_cursor_display_geometry'] = None
 
         bg_status.set_text(_background_status_text())
         _restore_reference_widgets(snapshot)
@@ -2401,6 +2736,9 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
 
         if result is None:
             state['_presented_result'] = None
+            state['_cursor_frame_pixel'] = None
+            state['_cursor_display_geometry'] = None
+            _set_cursor_readout_labels(None, None)
             return
         if average_enabled and average_snapshot is not None:
             result = apply_averaged_statistics(result, average_snapshot)
@@ -2409,12 +2747,18 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         # Downscale frame for display
         frame = result.frame
         if frame is None:
+            state['_cursor_frame_pixel'] = None
+            state['_cursor_display_geometry'] = None
+            _set_cursor_readout_labels(None, None)
             return
         # Fit within both width and height limits — choose the tighter constraint
         import cv2
         max_w = state.get('_display_max_w')
         max_h = state.get('_display_max_h')
         if max_w is None or max_h is None:
+            state['_cursor_frame_pixel'] = None
+            state['_cursor_display_geometry'] = None
+            _set_cursor_readout_labels(None, None)
             return  # measurement not done yet — show nothing
         h, w = frame.shape
         scale = min(max_w / w, max_h / h)
@@ -2426,6 +2770,28 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         else:
             ds = frame
         ds_h, ds_w = ds.shape[:2]
+
+        display_geometry = (ds_w, ds_h, w, h)
+        if display_geometry != state.get('_cursor_display_geometry'):
+            state['_cursor_frame_pixel'] = None
+        state['_cursor_display_geometry'] = display_geometry
+
+        cursor_readout_enabled = (
+            state['demo']
+            or state.get('connection_state') == 'connected'
+        )
+        if cursor_readout_enabled:
+            cursor_frame_pixel = state.get('_cursor_frame_pixel')
+            cursor_raw_value = _sample_raw_frame_pixel_value(
+                frame, cursor_frame_pixel
+            )
+            _set_cursor_readout_labels(
+                cursor_frame_pixel,
+                cursor_raw_value,
+            )
+        else:
+            state['_cursor_frame_pixel'] = None
+            _set_cursor_readout_labels(None, None)
 
         # Scale analysis coordinates to display size
         scale_x = ds_w / frame.shape[1]
@@ -2496,58 +2862,80 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             svg = make_svg_overlay(scaled, ds_w, ds_h)
         beam_image.set_content(svg)
 
-        # Update results — metric-driven 2-column format
+        # Update Results values separately from their visual field labels.
         r = result
         unit = state.get('display_unit', 'px')
         factor = state.get('pixel_size_um', 2.4)
         unit_label = 'µm' if unit == 'um' else unit
         def _conv(val_px):
-            if unit == 'px': return val_px
-            return (val_px * factor) if unit == 'um' else (val_px * factor / 1000.0)
+            return _convert_pixels_to_display_unit(val_px, unit, factor)
 
         metric = state.get('display_metric', 'D4σ')
         show_gauss = state.get('do_gaussian', False)
 
         # Centroid
         results_labels['centroid'].set_text(
-            f'Centroid ({_conv(r.centroid_x):.1f}, {_conv(r.centroid_y):.1f}) {unit_label}')
+            f'({_conv(r.centroid_x):.1f}, '
+            f'{_conv(r.centroid_y):.1f}) {unit_label}'
+        )
 
         # Major/Minor/Theta — format depends on metric
         if metric == 'FWHM':
-            results_labels['major'].set_text(f'FWHM X {_conv(r.fwhm_x):.2f} {unit_label}')
-            results_labels['minor'].set_text(f'FWHM Y {_conv(r.fwhm_y):.2f} {unit_label}')
+            results_name_labels['major'].set_text('FWHM X')
+            results_name_labels['minor'].set_text('FWHM Y')
+            results_labels['major'].set_text(
+                f'{_conv(r.fwhm_x):.2f} {unit_label}'
+            )
+            results_labels['minor'].set_text(
+                f'{_conv(r.fwhm_y):.2f} {unit_label}'
+            )
+            results_name_labels['theta'].set_text('')
             results_labels['theta'].set_text('')
         elif metric == '1/e²' and show_gauss:
+            results_name_labels['major'].set_text(
+                '1/e² Diameter Major'
+            )
+            results_name_labels['minor'].set_text(
+                '1/e² Diameter Minor'
+            )
+            results_name_labels['theta'].set_text('θ')
             if r.gauss_r2 > 0:
                 results_labels['major'].set_text(
-                    f'1/e² Diameter Major '
                     f'{_conv(2.0 * r.gauss_wx):.2f} {unit_label}')
                 results_labels['minor'].set_text(
-                    f'1/e² Diameter Minor '
                     f'{_conv(2.0 * r.gauss_wy):.2f} {unit_label}')
                 results_labels['theta'].set_text(
-                    f'θ {image_axis_angle_degrees(r.gauss_theta):.1f}°')
+                    f'{image_axis_angle_degrees(r.gauss_theta):.1f}°')
             else:
-                results_labels['major'].set_text(
-                    '1/e² Diameter Major N/A')
-                results_labels['minor'].set_text(
-                    '1/e² Diameter Minor N/A')
-                results_labels['theta'].set_text('θ N/A')
+                results_labels['major'].set_text('N/A')
+                results_labels['minor'].set_text('N/A')
+                results_labels['theta'].set_text('N/A')
         else:  # D4σ
-            results_labels['major'].set_text(f'Major {_conv(r.d4sigma_wx):.2f} {unit_label}')
-            results_labels['minor'].set_text(f'Minor {_conv(r.d4sigma_wy):.2f} {unit_label}')
+            results_name_labels['major'].set_text('Major')
+            results_name_labels['minor'].set_text('Minor')
+            results_name_labels['theta'].set_text('θ')
+            results_labels['major'].set_text(
+                f'{_conv(r.d4sigma_wx):.2f} {unit_label}'
+            )
+            results_labels['minor'].set_text(
+                f'{_conv(r.d4sigma_wy):.2f} {unit_label}'
+            )
             results_labels['theta'].set_text(
-                f'θ {image_axis_angle_degrees(r.d4sigma_theta):.1f}°')
+                f'{image_axis_angle_degrees(r.d4sigma_theta):.1f}°')
 
         # Ellipticity + Peak + Power
-        results_labels['ellipt'].set_text(f'Ellipt {r.ellipticity:.4f}')
-        results_labels['peak'].set_text(f'Peak {r.peak_fluence:.0f}')
-        results_labels['power'].set_text(f'Power (a.u.) {r.total_power:.0f}')
+        results_labels['ellipt'].set_text(f'{r.ellipticity:.4f}')
+        results_labels['peak'].set_text(f'{r.peak_fluence:.0f}')
+        results_labels['power'].set_text(f'{r.total_power:.0f}')
 
         # R² (only Gaussian fit)
         if show_gauss:
-            results_labels['r2'].set_text(f'R² {r.gauss_r2:.4f}' if r.gauss_r2 > 0 else 'R² N/A')
+            results_name_labels['r2'].set_text('R²')
+            results_labels['r2'].set_text(
+                f'{r.gauss_r2:.4f}' if r.gauss_r2 > 0 else 'N/A'
+            )
         else:
+            results_name_labels['r2'].set_text('')
             results_labels['r2'].set_text('')
 
         # Update alignment info
@@ -2708,10 +3096,9 @@ def _update_histogram(result, hist_plot):
             ax.axvline(result.peak_fluence, color='lime', linewidth=0.5, linestyle='--')
             ax.set_xlim(0, x_lim)
             ax.xaxis.set_major_locator(plt.MaxNLocator(integer=True))
-            ax.set_title('Intensity Histogram', fontsize=13, fontweight='bold')
-            ax.set_xlabel('Pixel value', fontsize=11)
-            ax.tick_params(labelsize=10, width=1)
-            fig.tight_layout(pad=0.3)
+            ax.set_xlabel('Pixel value', fontsize=9)
+            ax.tick_params(labelsize=8, width=1)
+            fig.tight_layout(pad=0.15)
     except Exception as e:
         print(f'[histogram] {e}')
 
@@ -2737,10 +3124,10 @@ def _update_profiles(result, xy_plot, factor=1.0, plabel='px'):
                     hw = result.fwhm_x / 2 * factor
                     ax1.axvline(cx - hw, color='cyan', linewidth=1, linestyle=':')
                     ax1.axvline(cx + hw, color='cyan', linewidth=1, linestyle=':')
-            ax1.set_title('X Profile', fontsize=13, fontweight='bold')
-            ax1.set_xlabel(plabel, fontsize=11)
-            ax1.set_ylabel('Intensity', fontsize=10)
-            ax1.tick_params(labelsize=10, width=1)
+            ax1.set_title('X Profile', fontsize=10, fontweight='bold')
+            ax1.set_xlabel(plabel, fontsize=9)
+            ax1.set_ylabel('Intensity', fontsize=9)
+            ax1.tick_params(labelsize=8, width=1)
 
             if result.row_profile_y is not None and result.row_profile_values is not None:
                 y = result.row_profile_y * factor
@@ -2753,12 +3140,12 @@ def _update_profiles(result, xy_plot, factor=1.0, plabel='px'):
                     hw = result.fwhm_y / 2 * factor
                     ax2.axvline(cy - hw, color='cyan', linewidth=1, linestyle=':')
                     ax2.axvline(cy + hw, color='cyan', linewidth=1, linestyle=':')
-            ax2.set_title('Y Profile', fontsize=13, fontweight='bold')
-            ax2.set_xlabel(plabel, fontsize=11)
-            ax2.set_ylabel('Intensity', fontsize=10)
-            ax2.tick_params(labelsize=10, width=1)
+            ax2.set_title('Y Profile', fontsize=10, fontweight='bold')
+            ax2.set_xlabel(plabel, fontsize=9)
+            ax2.set_ylabel('Intensity', fontsize=9)
+            ax2.tick_params(labelsize=8, width=1)
 
-            fig.tight_layout(pad=0.3)
+            fig.tight_layout(pad=0.15)
     except Exception as e:
         print(f'[profiles] {e}')
 
