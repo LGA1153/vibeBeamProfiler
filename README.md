@@ -222,7 +222,13 @@ coordinates, normalized to `[0°, 180°)`.
 - The main image and histogram show raw counts even when background subtraction
   and thresholding affect the reported measurements.
 - Saturation and beam clipping at an ROI/sensor edge can bias every metric,
-  especially D4σ. Automatic warnings are not implemented yet (`WARN-003`).
+  especially D4σ. The live status row reports them independently:
+  - `SAT WARN` means at least one full-resolution raw pixel has reached the
+    current ADC full scale.
+  - `EDGE WARN` means the background-subtracted, thresholded analysis signal
+    reaches at least 5% of its peak on an ROI or sensor edge. This is a
+    conservative indication of possible clipping, not proof of it.
+  Both warnings leave all measurement values visible.
 - For pulsed beams, the user is responsible for trigger synchronization,
   repetition rate, and choosing an exposure that integrates an appropriate
   number of pulses. The program does not align exposure to pulse periods.
@@ -247,7 +253,7 @@ coordinates, normalized to `[0°, 180°)`.
 | **Alignment** | Set Ref records current beam centroid + widths + peak. Delta (Δ) shows real-time displacement from reference — position, size, and angle — useful for two-beam alignment and focus finding. The overlay dropdown switches the large image text between ΔXY, ΔSize, and Δθ. Target X/Y places a manual crosshair. |
 | **Camera** | Exp (us) + Auto Exp — targets 90% of ADC full scale and accepts 85–95%; acquisition pauses during adjustment. No signal, exposure limits, capture failures, and iteration limits are reported separately instead of as success. |
 | **Background** | Bg Capture / Clear for dark-frame subtraction. Exposure, gain, readout, or pixel-format changes retain the dark frame but label it `Bg: ON (stale)` until recaptured or cleared. Thr (threshold) zeroes pixels below the given value *after* dark-frame subtraction. |
-| **FPS** | Cam / UI / Plot frame rates |
+| **FPS / warnings** | Cam / UI / Plot frame rates plus independent `SAT` and `EDGE` live-frame reliability states |
 | **Profiles / Histogram** | Collapsible X/Y slice profiles and intensity histogram |
 
 **Settings panel** (toggle via header ⚙ button, 4 tabs):

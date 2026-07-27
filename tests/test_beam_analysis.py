@@ -14,6 +14,7 @@ from live_profiler_web import (
     image_axis_angle_degrees,
     image_axis_angle_difference_degrees,
     make_svg_overlay,
+    measurement_warning_badge_content,
 )
 
 
@@ -119,6 +120,179 @@ class TestScalarSemantics(unittest.TestCase):
         self.assertEqual(without_threshold.total_power, 288.0)
         self.assertEqual(with_threshold.total_power, 288.0)
         self.assertEqual(np.count_nonzero(with_threshold.frame), 0)
+
+
+class TestMeasurementWarnings(unittest.TestCase):
+    def test_saturation_uses_full_resolution_raw_adc_maximum(self):
+        analysis_frame = np.zeros((5, 5), dtype=np.float64)
+        analysis_frame[2, 2] = 20.0
+
+        for raw_adc_max_value in (255, 4095, 65535):
+            with self.subTest(raw_adc_max_value=raw_adc_max_value):
+                raw_frame = np.zeros((9, 9), dtype=np.float64)
+                raw_frame[4, 4] = raw_adc_max_value
+
+                result = analyze_frame(
+                    analysis_frame,
+                    do_gaussian_fit=False,
+                    threshold=50.0,
+                    full_resolution_raw_frame=raw_frame,
+                    raw_adc_max_value=raw_adc_max_value,
+                )
+
+                self.assertEqual(result.saturated_pixel_count, 1)
+                self.assertEqual(result.clipped_edges, ())
+
+    def test_saturation_distinguishes_unknown_and_just_below_full_scale(self):
+        frame = np.zeros((7, 7), dtype=np.float64)
+        frame[3, 3] = 254.0
+
+        unknown = analyze_frame(
+            frame,
+            do_gaussian_fit=False,
+        )
+        known = analyze_frame(
+            frame,
+            do_gaussian_fit=False,
+            raw_adc_max_value=255,
+        )
+
+        self.assertIsNone(unknown.saturated_pixel_count)
+        self.assertEqual(known.saturated_pixel_count, 0)
+
+    def test_each_significant_analysis_edge_is_reported_in_stable_order(self):
+        edge_positions = {
+            "top": (0, 4),
+            "right": (4, -1),
+            "bottom": (-1, 4),
+            "left": (4, 0),
+        }
+        for edge_name, edge_position in edge_positions.items():
+            with self.subTest(edge_name=edge_name):
+                one_edge_frame = np.zeros((9, 9), dtype=np.float64)
+                one_edge_frame[4, 4] = 100.0
+                one_edge_frame[edge_position] = 5.0
+                one_edge_result = analyze_frame(
+                    one_edge_frame,
+                    do_gaussian_fit=False,
+                    raw_adc_max_value=255,
+                )
+                self.assertEqual(
+                    one_edge_result.clipped_edges,
+                    (edge_name,),
+                )
+
+        frame = np.zeros((9, 9), dtype=np.float64)
+        frame[4, 4] = 100.0
+        frame[0, 4] = 5.0
+        frame[4, -1] = 6.0
+        frame[-1, 4] = 7.0
+        frame[4, 0] = 8.0
+
+        result = analyze_frame(
+            frame,
+            do_gaussian_fit=False,
+            raw_adc_max_value=255,
+        )
+
+        self.assertEqual(
+            result.clipped_edges,
+            ("top", "right", "bottom", "left"),
+        )
+        self.assertEqual(result.saturated_pixel_count, 0)
+
+    def test_saturation_and_edge_warnings_can_coexist(self):
+        frame = np.zeros((9, 9), dtype=np.float64)
+        frame[4, 4] = 100.0
+        frame[0, 4] = 255.0
+
+        result = analyze_frame(
+            frame,
+            do_gaussian_fit=False,
+            raw_adc_max_value=255,
+        )
+
+        self.assertEqual(result.saturated_pixel_count, 1)
+        self.assertEqual(result.clipped_edges, ("top",))
+
+    def test_centered_and_zero_signal_frames_do_not_warn_about_edges(self):
+        centered = np.zeros((9, 9), dtype=np.float64)
+        centered[4, 4] = 100.0
+
+        centered_result = analyze_frame(
+            centered,
+            do_gaussian_fit=False,
+            raw_adc_max_value=255,
+        )
+        zero_result = analyze_frame(
+            np.zeros((9, 9), dtype=np.float64),
+            do_gaussian_fit=False,
+            raw_adc_max_value=255,
+        )
+
+        self.assertEqual(centered_result.clipped_edges, ())
+        self.assertEqual(zero_result.clipped_edges, ())
+        self.assertEqual(zero_result.saturated_pixel_count, 0)
+
+    def test_edge_warning_follows_background_and_threshold_processing(self):
+        frame = np.zeros((9, 9), dtype=np.float64)
+        frame[4, 4] = 100.0
+        frame[0, 4] = 6.0
+        dark_frame = np.zeros_like(frame)
+        dark_frame[0, 4] = 6.0
+
+        raw_warning = analyze_frame(
+            frame,
+            do_gaussian_fit=False,
+            raw_adc_max_value=255,
+        )
+        background_removed = analyze_frame(
+            frame,
+            dark_frame=dark_frame,
+            do_gaussian_fit=False,
+            raw_adc_max_value=255,
+        )
+        threshold_removed = analyze_frame(
+            frame,
+            do_gaussian_fit=False,
+            threshold=7.0,
+            raw_adc_max_value=255,
+        )
+
+        self.assertEqual(raw_warning.clipped_edges, ("top",))
+        self.assertEqual(background_removed.clipped_edges, ())
+        self.assertEqual(threshold_removed.clipped_edges, ())
+
+    def test_badge_content_distinguishes_sensor_and_roi_edges(self):
+        result = analyze_frame(
+            np.pad(
+                np.array([[255.0]], dtype=np.float64),
+                pad_width=4,
+            ),
+            do_gaussian_fit=False,
+            raw_adc_max_value=255,
+        )
+        result.saturated_pixel_count = 3
+        result.clipped_edges = ("top", "right")
+
+        saturation, edge = measurement_warning_badge_content(
+            result,
+            roi=(10, 0, 20, 20),
+            sensor_size=(100, 100),
+        )
+        unavailable = measurement_warning_badge_content(
+            None,
+            roi=None,
+            sensor_size=None,
+        )
+
+        self.assertEqual(saturation[:2], ("SAT WARN", "warning"))
+        self.assertIn("3 raw full-scale pixel(s)", saturation[2])
+        self.assertEqual(edge[:2], ("EDGE WARN", "warning"))
+        self.assertIn("top sensor edge", edge[2])
+        self.assertIn("right ROI edge", edge[2])
+        self.assertEqual(unavailable[0][0], "SAT --")
+        self.assertEqual(unavailable[1][0], "EDGE --")
 
 
 class TestAngleAndGaussianDisplaySemantics(unittest.TestCase):

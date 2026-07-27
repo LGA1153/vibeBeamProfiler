@@ -25,7 +25,7 @@ from beam_profiler.camera import (
     get_camera_class,
     available_backends,
 )
-from beam_profiler.beam_analysis import analyze_frame
+from beam_profiler.beam_analysis import BeamResult, analyze_frame
 from beam_profiler.measurement_statistics import (
     DEFAULT_AVERAGE_WINDOW_SIZE,
     MAX_AVERAGE_WINDOW_SIZE,
@@ -33,6 +33,7 @@ from beam_profiler.measurement_statistics import (
     RollingBeamStatistics,
     apply_averaged_statistics,
 )
+from beam_profiler.utils import max_value_for_bit_depth
 
 # ---------------------------------------------------------------------------
 # Display helpers
@@ -116,6 +117,81 @@ def image_axis_angle_difference_degrees(current_radians: float,
     """Return the smallest unsigned difference between two unoriented axes."""
     difference = abs((current_radians - reference_radians) % math.pi)
     return math.degrees(min(difference, math.pi - difference))
+
+
+def measurement_warning_badge_content(
+    result: BeamResult | None,
+    roi: tuple[int, int, int, int] | None,
+    sensor_size: tuple[int, int] | None,
+) -> tuple[tuple[str, str, str], tuple[str, str, str]]:
+    """Return fixed badge text, color, and tooltip for live frame warnings."""
+    if result is None:
+        return (
+            ("SAT --", "grey-6", "No live frame is available."),
+            ("EDGE --", "grey-6", "No live frame is available."),
+        )
+
+    saturated_pixel_count = result.saturated_pixel_count
+    if saturated_pixel_count is None:
+        saturation_badge = (
+            "SAT --",
+            "grey-6",
+            "ADC full scale is unavailable.",
+        )
+    elif saturated_pixel_count > 0:
+        saturation_badge = (
+            "SAT WARN",
+            "warning",
+            f"{saturated_pixel_count} raw full-scale pixel(s); "
+            "measurements may be unreliable.",
+        )
+    else:
+        saturation_badge = (
+            "SAT OK",
+            "grey-7",
+            "No raw pixels are at ADC full scale.",
+        )
+
+    clipped_edges = result.clipped_edges
+    if not clipped_edges:
+        edge_badge = (
+            "EDGE OK",
+            "grey-7",
+            "No significant analysis signal reaches an image edge.",
+        )
+    else:
+        roi_values = roi if roi and len(roi) == 4 else None
+        sensor_values = (
+            sensor_size
+            if sensor_size and len(sensor_size) == 2
+            else None
+        )
+
+        def _boundary_name(edge_name: str) -> str:
+            if roi_values is None or sensor_values is None:
+                return f"{edge_name} image edge"
+            offset_x, offset_y, width, height = roi_values
+            sensor_width, sensor_height = sensor_values
+            at_sensor_edge = {
+                "top": offset_y <= 0,
+                "right": offset_x + width >= sensor_width,
+                "bottom": offset_y + height >= sensor_height,
+                "left": offset_x <= 0,
+            }[edge_name]
+            boundary_type = "sensor" if at_sensor_edge else "ROI"
+            return f"{edge_name} {boundary_type} edge"
+
+        boundary_text = ", ".join(
+            _boundary_name(edge_name) for edge_name in clipped_edges
+        )
+        edge_badge = (
+            "EDGE WARN",
+            "warning",
+            f"Significant analysis signal reaches the {boundary_text}; "
+            "the beam may be clipped.",
+        )
+
+    return saturation_badge, edge_badge
 
 
 def _map_display_image_position_to_raw_frame_pixel(
@@ -522,6 +598,10 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 f"{st.pixel_format} | {st.transport}"
             )
             state['_roi'] = (st.offset_x, st.offset_y, st.width, st.height)
+            state['_sensor_size'] = (
+                st.sensor_width or st.width,
+                st.sensor_height or st.height,
+            )
             state['_pixel_format'] = st.pixel_format
             state['_bit_depth'] = st.bit_depth or 8
             try:
@@ -570,6 +650,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
     state.setdefault('_average_snapshot', None)
     state.setdefault('_cursor_frame_pixel', None)
     state.setdefault('_cursor_display_geometry', None)
+    state.setdefault('_sensor_size', None)
     average_statistics = state.get('_average_statistics')
     if average_statistics is None:
         average_statistics = RollingBeamStatistics(
@@ -747,6 +828,9 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 do_gaussian_fit=state['do_gaussian'],
                 threshold=state.get('threshold', 0.0),
                 full_resolution_raw_frame=frame,
+                raw_adc_max_value=max_value_for_bit_depth(
+                    state.get('_bit_depth') or 8
+                ),
             )
             # Scale results back to original coordinates
             if small is not frame:
@@ -801,7 +885,12 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         frame = 200 * np.exp(-arg) + 5
         frame += np.random.normal(0, 2, (h, w))
         frame = np.maximum(frame, 0).astype(np.float32)
-        result = analyze_frame(frame, dark_frame=None, do_gaussian_fit=True)
+        result = analyze_frame(
+            frame,
+            dark_frame=None,
+            do_gaussian_fit=True,
+            raw_adc_max_value=255,
+        )
         result.frame = frame
         return result
 
@@ -1658,10 +1747,31 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
 
                 # ====================== FPS =============================
                 ui.separator()
-                with ui.row().classes('gap-2'):
+                with ui.row().classes('gap-2 items-center'):
                     fps_label = ui.label('Cam: --').classes('text-bold')
                     ui_fps_label = ui.label('UI: --').classes('text-grey')
                     plot_fps_label = ui.label('Plot: --').classes('text-grey')
+                    ui.separator().props('vertical').classes('h-5')
+                    saturation_badge = ui.badge(
+                        'SAT --', color='grey-6'
+                    ).classes('text-caption').style(
+                        'min-width: 5.5rem; justify-content: center'
+                    )
+                    saturation_tooltip = ui.tooltip(
+                        'No live frame is available.'
+                    )
+                    saturation_tooltip.props['target'] = (
+                        f'#{saturation_badge.html_id}'
+                    )
+                    edge_badge = ui.badge(
+                        'EDGE --', color='grey-6'
+                    ).classes('text-caption').style(
+                        'min-width: 6rem; justify-content: center'
+                    )
+                    edge_tooltip = ui.tooltip(
+                        'No live frame is available.'
+                    )
+                    edge_tooltip.props['target'] = f'#{edge_badge.html_id}'
 
                 ui.separator()
 
@@ -2093,6 +2203,10 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         state['_bit_depth'] = st.bit_depth or 8
         state['_readout_config'] = result['current_readout']
         state['_readout_configs'] = result['readout_configs']
+        state['_sensor_size'] = (
+            st.sensor_width or st.width,
+            st.sensor_height or st.height,
+        )
         state['sensor_label'] = f'Sensor: {st.sensor_width}×{st.sensor_height}'
 
         cleared = []
@@ -2713,6 +2827,31 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         fps_label.set_text(f'Cam: {state["fps"]:.1f} fps')
         ui_fps_label.set_text(f'UI: {state.get("_ui_fps", 0):.1f}')
         plot_fps_label.set_text(f'Plot: {state.get("_plot_fps", 0):.1f}')
+        live_warning_result = (
+            result
+            if state['demo']
+            or state.get('connection_state') == 'connected'
+            else None
+        )
+        saturation_content, edge_content = (
+            measurement_warning_badge_content(
+                live_warning_result,
+                state.get('_roi'),
+                state.get('_sensor_size'),
+            )
+        )
+        saturation_text, saturation_color, saturation_help = (
+            saturation_content
+        )
+        edge_text, edge_color, edge_help = edge_content
+        saturation_badge.set_text(saturation_text)
+        saturation_badge._props['color'] = saturation_color
+        saturation_badge.update()
+        saturation_tooltip.set_text(saturation_help)
+        edge_badge.set_text(edge_text)
+        edge_badge._props['color'] = edge_color
+        edge_badge.update()
+        edge_tooltip.set_text(edge_help)
         # Auto-exposure notification (set by background thread)
         ae_notification = state.pop('_ae_done', None)
         if ae_notification:
@@ -2818,6 +2957,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             peak_fluence=result.peak_fluence,
             total_power=result.total_power,
             ellipticity=result.ellipticity,
+            saturated_pixel_count=result.saturated_pixel_count,
+            clipped_edges=result.clipped_edges,
         )
 
         # Render 2D display

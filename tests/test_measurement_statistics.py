@@ -17,6 +17,8 @@ def beam_result(
         gauss_theta_degrees: float = 0.0,
         gaussian_valid: bool = True,
         frame: np.ndarray | None = None,
+        saturated_pixel_count: int | None = None,
+        clipped_edges: tuple[str, ...] = (),
 ) -> BeamResult:
     return BeamResult(
         centroid_x=value,
@@ -37,6 +39,8 @@ def beam_result(
         peak_fluence=value + 12.0,
         total_power=value + 13.0,
         ellipticity=value / 100.0,
+        saturated_pixel_count=saturated_pixel_count,
+        clipped_edges=clipped_edges,
         row_profile_y=np.array([1.0, 2.0]),
         row_profile_values=np.array([3.0, 4.0]),
         col_profile_x=np.array([5.0, 6.0]),
@@ -158,6 +162,31 @@ class TestRollingBeamStatistics(unittest.TestCase):
                       live.col_profile_values)
         self.assertEqual(presentation.gauss_amplitude,
                          live.gauss_amplitude)
+
+    def test_presentation_result_retains_latest_frame_warnings(self):
+        statistics = RollingBeamStatistics(window_size=2)
+        statistics.add(
+            1,
+            beam_result(
+                10.0,
+                saturated_pixel_count=4,
+                clipped_edges=("top",),
+            ),
+        )
+        averaged = statistics.add(2, beam_result(30.0))
+        live = beam_result(
+            100.0,
+            saturated_pixel_count=2,
+            clipped_edges=("right", "bottom"),
+        )
+
+        presentation = apply_averaged_statistics(live, averaged)
+
+        self.assertEqual(presentation.saturated_pixel_count, 2)
+        self.assertEqual(
+            presentation.clipped_edges,
+            ("right", "bottom"),
+        )
 
     def test_single_no_signal_sample_preserves_existing_sentinel(self):
         no_signal = analyze_frame(

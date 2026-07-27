@@ -170,9 +170,9 @@ or remove it as part of the same requested change.
 
 ## WARN-003 — Saturation and beam clipping are not detected
 
-- **Status:** Deferred
+- **Status:** Resolved
 - **Type:** Measurement warning
-- **Observed behavior:** The application reports widths and centroid without
+- **Previous behavior:** The application reports widths and centroid without
   warning when pixels saturate or significant beam intensity reaches an ROI or
   sensor boundary.
 - **Impact:** Peak, centroid, FWHM, Gaussian, and especially second-moment widths
@@ -183,6 +183,14 @@ or remove it as part of the same requested change.
   `live_profiler_web.py::update_loop`.
 - **Target semantics:** Continue displaying values but add a clear reliability
   warning for saturation or likely edge clipping.
+- **Resolution:** `SAT` now counts full-scale pixels in the full-resolution raw
+  frame, while `EDGE` independently identifies analysis-image edges reaching
+  at least 5% of the processed peak. The live FPS/status row shows both states
+  without suppressing results or averaging the warning state.
+- **Validation:** `tests.test_beam_analysis.TestMeasurementWarnings` covers ADC
+  full scales, background/threshold processing, no-signal behavior, edge
+  direction and UI content. `tests.test_measurement_statistics` verifies that
+  averaged presentation retains the latest frame warnings.
 
 ## STATE-001 — Config load does not resynchronize application state
 

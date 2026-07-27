@@ -55,6 +55,10 @@ class BeamResult:
     total_power: float
     ellipticity: float       # minor/major (always ≤ 1)
 
+    # Measurement reliability warnings for the latest frame
+    saturated_pixel_count: int | None = None
+    clipped_edges: tuple[str, ...] = ()
+
     # Slice profiles for display
     row_profile_y: np.ndarray | None = None
     row_profile_values: np.ndarray | None = None
@@ -89,6 +93,51 @@ def _prepare(img: np.ndarray, dark_frame: np.ndarray | None,
         img[img < threshold] = 0.0
 
     return img
+
+
+def _count_saturated_pixels(
+    raw_frame: np.ndarray,
+    raw_adc_max_value: float | None,
+    *,
+    raw_peak_value: float,
+) -> int | None:
+    """Count full-scale raw pixels, or return None when full scale is unknown."""
+    if raw_adc_max_value is None:
+        return None
+    raw_adc_max_value = float(raw_adc_max_value)
+    if not np.isfinite(raw_adc_max_value) or raw_adc_max_value <= 0.0:
+        raise ValueError("raw_adc_max_value must be finite and positive")
+    if raw_peak_value < raw_adc_max_value:
+        return 0
+    return int(np.count_nonzero(raw_frame >= raw_adc_max_value))
+
+
+def _find_clipped_edges(
+    analysis_image: np.ndarray,
+    relative_edge_threshold: float = 0.05,
+) -> tuple[str, ...]:
+    """Return image edges carrying significant processed analysis signal.
+
+    The check follows the same background-subtracted, thresholded image used by
+    the measurement metrics. An edge is reported when any pixel on it reaches
+    ``relative_edge_threshold`` of that image's peak. This is a conservative
+    reliability warning, not proof that the optical beam is clipped.
+    """
+    peak = float(np.max(analysis_image))
+    if peak <= 0.0:
+        return ()
+    edge_threshold = relative_edge_threshold * peak
+    edge_arrays = (
+        ("top", analysis_image[0, :]),
+        ("right", analysis_image[:, -1]),
+        ("bottom", analysis_image[-1, :]),
+        ("left", analysis_image[:, 0]),
+    )
+    return tuple(
+        edge_name
+        for edge_name, edge_values in edge_arrays
+        if bool(np.any(edge_values >= edge_threshold))
+    )
 
 
 def _gaussian_2d(coords: np.ndarray, cx: float, cy: float,
@@ -347,6 +396,7 @@ def analyze_frame(frame: np.ndarray,
                   threshold: float = 0.0,
                   *,
                   full_resolution_raw_frame: np.ndarray | None = None,
+                  raw_adc_max_value: float | None = None,
                   ) -> BeamResult:
     """Run full beam analysis on a single frame.
 
@@ -362,6 +412,9 @@ def analyze_frame(frame: np.ndarray,
                    analysis downsampling. Its maximum supplies Peak, and its
                    pixel-count ratio compensates Power for downsampling. When
                    omitted, ``frame`` is treated as the full-resolution input.
+        raw_adc_max_value: Optional ADC full-scale count for the raw frame.
+                   When provided, raw full-scale pixels are counted for the
+                   saturation warning. ``None`` means full scale is unknown.
 
     Returns:
         BeamResult with all metrics.
@@ -380,6 +433,12 @@ def analyze_frame(frame: np.ndarray,
     raw_frame = (frame if full_resolution_raw_frame is None
                  else full_resolution_raw_frame)
     peak = float(np.max(raw_frame))
+    saturated_pixel_count = _count_saturated_pixels(
+        raw_frame,
+        raw_adc_max_value,
+        raw_peak_value=peak,
+    )
+    clipped_edges = _find_clipped_edges(img)
     pixel_area_ratio = raw_frame.size / frame.size
     power = float(np.sum(prethreshold_img) * pixel_area_ratio)
     ellip = (min(wx_d4, wy_d4) / max(wx_d4, wy_d4)
@@ -416,6 +475,8 @@ def analyze_frame(frame: np.ndarray,
         peak_fluence=peak,
         total_power=power,
         ellipticity=ellip,
+        saturated_pixel_count=saturated_pixel_count,
+        clipped_edges=clipped_edges,
         row_profile_y=np.arange(h, dtype=np.float64),
         row_profile_values=col_profile,
         col_profile_x=np.arange(w, dtype=np.float64),
