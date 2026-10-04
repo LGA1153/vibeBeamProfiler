@@ -269,7 +269,7 @@ class PhotometricsCamera(BaseCamera):
 
     def close(self):
         """Disconnect from the camera."""
-        if self._streaming:
+        if self._streaming or self._thread is not None:
             self.stop_streaming()
         if self._cam and self._opened:
             try:
@@ -294,6 +294,7 @@ class PhotometricsCamera(BaseCamera):
         sCMOS cameras.  Sequence mode with max frame count
         provides equivalent functionality for beam profiling.
         """
+        self._check_start_allowed()
         if not self._opened or self._streaming:
             return
         self._exit = False
@@ -304,18 +305,12 @@ class PhotometricsCamera(BaseCamera):
 
     def stop_streaming(self):
         """Stop acquisition and join the grab thread."""
-        if not self._streaming:
+        if not self._streaming and self._thread is None:
             return
         self._exit = True
-        if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=3.0)
-        self._thread = None
-        if self._cam is not None:
-            try:
-                self._cam.finish()  # type: ignore
-            except Exception:
-                pass
-        self._streaming = False
+        # finish() belongs to _grab_loop. Never call into a live polling handle
+        # from the stopping thread when a timed join has not confirmed exit.
+        self._join_acquisition_thread()
 
     # ==================================================================
     # Grab loop (internal)
@@ -844,19 +839,6 @@ class PhotometricsCamera(BaseCamera):
     # Thread management
     # ==================================================================
 
-    @staticmethod
-    def _force_stop_thread(thread: threading.Thread):
-        """Raise SystemExit in *thread* to unblock it."""
-        if not thread.is_alive():
-            return
-        tid = ctypes.c_long(thread.ident)
-        res = ctypes.pythonapi.PyThreadState_SetAsyncExc(
-            tid, ctypes.py_object(SystemExit)
-        )
-        if res == 0:
-            raise ValueError("Invalid thread id")
-        if res != 1:
-            ctypes.pythonapi.PyThreadState_SetAsyncExc(tid, None)
 
 
 # ---------------------------------------------------------------------------

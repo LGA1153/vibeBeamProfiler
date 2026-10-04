@@ -163,6 +163,26 @@ class CameraStatus:
 
 
 @dataclass(frozen=True)
+class FrameSnapshot:
+    """Owned pixels and metadata from one publication; token is camera-local.
+
+    Consumers must also track manager/connection identity. SDK frame numbers are
+    metadata only: they can repeat or restart. Published arrays must not be
+    modified by the producer after _publish_frame returns.
+    """
+
+    frame: np.ndarray
+    metadata: dict
+    acquisition_generation: int
+    sequence: int
+    timestamp: float
+
+    @property
+    def token(self) -> tuple[int, int]:
+        return self.acquisition_generation, self.sequence
+
+
+@dataclass(frozen=True)
 class AcquisitionHealth:
     """Thread-safe snapshot of a camera's acquisition health."""
 
@@ -189,6 +209,10 @@ class CameraNotAvailable(CameraError):
     """SDK not installed or no camera connected."""
 
 
+class CameraStopError(CameraError):
+    """Acquisition termination was not confirmed; keep hardware ownership."""
+
+
 # ============================================================================
 # BaseCamera
 # ============================================================================
@@ -211,6 +235,9 @@ class BaseCamera:
 
     def __init__(self):
         self._lock = threading.Lock()
+        self._frame_condition = threading.Condition(self._lock)
+        self._acquisition_generation = 0
+        self._publication_sequence = 0
         self._latest_frame: Optional[np.ndarray] = None
         self._latest_frame_info: Optional[dict] = None
         self._frame_count: int = 0
@@ -296,6 +323,47 @@ class BaseCamera:
 
     # ---- frame access (default impls — may override) ----------------
 
+    def get_frame_snapshot(
+        self, after_token: tuple[int, int] | None = None,
+        timeout: float = 0.0,
+    ) -> FrameSnapshot | None:
+        """Atomically read a new publication; unchanged polls never copy pixels.
+
+        A condition (rather than the legacy single-consumer event) permits
+        analysis and background capture to wait independently for fresh frames.
+        """
+        with self._frame_condition:
+            def available():
+                return self._latest_frame is not None and (
+                    self._acquisition_generation, self._publication_sequence
+                ) != after_token
+
+            if not self._frame_condition.wait_for(available, timeout=timeout):
+                return None
+            return FrameSnapshot(
+                frame=self._latest_frame.copy(),
+                metadata=dict(self._latest_frame_info or {}),
+                acquisition_generation=self._acquisition_generation,
+                sequence=self._publication_sequence,
+                timestamp=self._last_frame_time,
+            )
+
+    def _check_start_allowed(self):
+        if self._exit and self._thread is not None:
+            raise CameraStopError('Previous acquisition stop is not confirmed; retry stop')
+
+    def _join_acquisition_thread(self, timeout: float = 3.0):
+        """Retain the handle and streaming state on failure, including retry."""
+        worker = self._thread
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=timeout)
+            if worker.is_alive():
+                message = 'Acquisition thread did not stop; close/restart is blocked'
+                self._record_acquisition_error(message)
+                raise CameraStopError(message)
+        self._thread = None
+        self._streaming = False
+
     def get_latest_frame(self, timeout: Optional[float] = None
                          ) -> Optional[np.ndarray]:
         """Return the most recent frame as a float32 numpy array (H, W).
@@ -335,6 +403,7 @@ class BaseCamera:
     def _mark_stream_started(self):
         """Reset frame/error health when a new acquisition starts."""
         with self._lock:
+            self._acquisition_generation += 1
             self._stream_started_time = time.monotonic()
             self._last_frame_time = None
             self._last_acquisition_error = None
@@ -351,6 +420,7 @@ class BaseCamera:
         with self._lock:
             self._latest_frame = frame
             self._latest_frame_info = dict(info)
+            self._publication_sequence += 1
             if frame_count is None:
                 self._frame_count += 1
             else:
@@ -359,6 +429,7 @@ class BaseCamera:
             self._last_acquisition_error = None
             self._last_acquisition_error_time = None
             self._consecutive_acquisition_errors = 0
+            self._frame_condition.notify_all()
         self._new_frame_event.set()
 
     def _record_acquisition_error(self, error):
@@ -546,20 +617,26 @@ class BaseCamera:
         cv2.imwrite(path, frame_u8)
 
     def capture_dark_frame(self, n_frames: int = 10) -> Optional[np.ndarray]:
-        """Average N frames for background subtraction.
-
-        Block the laser beam before calling.
-        """
-        frames = []
+        """Average distinct new frames; timeout/geometry change rejects the capture."""
+        if n_frames < 1:
+            raise ValueError('Background frame count must be positive')
+        with self._lock:
+            token = (self._acquisition_generation, self._publication_sequence)
+        exposure_us = self.get_exposure() or 0.0
+        timeout = max(1.0, 2.0 * exposure_us / 1_000_000.0 + 1.0)
+        total = None
         for _ in range(n_frames):
-            f = self.get_latest_frame(timeout=1.0)
-            if f is not None:
-                frames.append(f)
+            snapshot = self.get_frame_snapshot(token, timeout=timeout)
+            if snapshot is None or snapshot.acquisition_generation != token[0]:
+                return None
+            token = snapshot.token
+            if total is None:
+                total = snapshot.frame.astype(np.float64)
+            elif snapshot.frame.shape == total.shape:
+                total += snapshot.frame
             else:
-                time.sleep(0.05)
-        if not frames:
-            return None
-        return np.mean(frames, axis=0).astype(np.float32)
+                return None
+        return (total / n_frames).astype(np.float32)
 
     # ---- auto-exposure ----------------------------------------------
 

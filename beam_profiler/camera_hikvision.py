@@ -330,7 +330,7 @@ class HikvisionCamera(BaseCamera):
         self._opened = True
 
     def close(self):
-        if self._streaming:
+        if self._streaming or self._thread is not None:
             self.stop_streaming()
         if self._cam and self._opened:
             self._cam.MV_CC_CloseDevice()
@@ -383,6 +383,7 @@ class HikvisionCamera(BaseCamera):
     # ==================================================================
 
     def start_streaming(self):
+        self._check_start_allowed()
         if not self._opened or self._streaming:
             return
         self._exit = False
@@ -397,21 +398,17 @@ class HikvisionCamera(BaseCamera):
         self._thread.start()
 
     def stop_streaming(self):
-        if not self._streaming:
+        if not self._streaming and self._thread is None:
             return
         self._exit = True
         if self._cam:
             try:
-                self._cam.MV_CC_StopGrabbing()
-            except Exception:
-                pass
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=2.0)
-            if self._thread.is_alive():
-                self._force_stop_thread(self._thread)
-                self._thread.join(timeout=1.0)
-        self._thread = None
-        self._streaming = False
+                ret = self._cam.MV_CC_StopGrabbing()
+                if ret != 0:
+                    self._record_acquisition_error(f'StopGrabbing returned 0x{ret:08X}')
+            except Exception as exc:
+                self._record_acquisition_error(exc)
+        self._join_acquisition_thread()
 
     # ==================================================================
     # Frame access
@@ -866,17 +863,7 @@ class HikvisionCamera(BaseCamera):
         cv2.imwrite(path, frame_u8)
 
     def capture_dark_frame(self, n_frames: int = 10) -> np.ndarray | None:
-        """Average N frames for background subtraction. Block laser first."""
-        frames = []
-        for _ in range(n_frames):
-            f = self.get_latest_frame(timeout=1.0)
-            if f is not None:
-                frames.append(f)
-            else:
-                time.sleep(0.05)
-        if not frames:
-            return None
-        return np.mean(frames, axis=0).astype(np.float32)
+        return super().capture_dark_frame(n_frames)
 
     # ==================================================================
     # Auto-exposure
@@ -1047,19 +1034,6 @@ class HikvisionCamera(BaseCamera):
     # Thread management
     # ==================================================================
 
-    @staticmethod
-    def _force_stop_thread(thread: threading.Thread):
-        if not thread.is_alive():
-            return
-        tid = ctypes.c_long(thread.ident)
-        res = ctypes.pythonapi.PyThreadState_SetAsyncExc(
-            tid, ctypes.py_object(SystemExit)
-        )
-        if res == 0:
-            raise ValueError("Invalid thread id")
-        if res != 1:
-            ctypes.pythonapi.PyThreadState_SetAsyncExc(tid, None)
-
     def __enter__(self):
         return self
 
@@ -1067,7 +1041,10 @@ class HikvisionCamera(BaseCamera):
         self.close()
 
     def __del__(self):
-        self.close()
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
