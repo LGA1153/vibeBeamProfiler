@@ -39,6 +39,7 @@ from .utils import (
     buffer_to_numpy,
     is_hb_format,
     is_mono_format,
+    is_hb_mono,
     max_for_pixel_format,
 )
 
@@ -980,6 +981,9 @@ class HikvisionCamera(BaseCamera):
                     "width": fi.nWidth,
                     "height": fi.nHeight,
                     "pixel_type": fi.enPixelType,
+                    "color_converted_to_mono": not (
+                        is_mono_format(fi.enPixelType) or is_hb_mono(fi.enPixelType)
+                    ),
                     "frame_num": fi.nFrameNum,
                     "timestamp": fi.nDevTimeStampHigh * (2 ** 32) + fi.nDevTimeStampLow,
                     "exposure": fi.fExposureTime,

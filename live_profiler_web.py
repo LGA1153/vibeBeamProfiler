@@ -34,6 +34,7 @@ from beam_profiler.measurement_statistics import (
     apply_averaged_statistics,
 )
 from beam_profiler.utils import max_value_for_bit_depth
+from beam_profiler.analysis_service import frame_conversion_warning
 from beam_profiler._camera_base import CameraStopError
 from beam_profiler.camera_session import (
     get_camera_session, read_camera_configuration, valid_pixel_pitch,
@@ -1631,6 +1632,10 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                         'No live frame is available.'
                     )
                     edge_tooltip.props['target'] = f'#{edge_badge.html_id}'
+                    color_badge = ui.badge('COLOR: mono', color='warning').classes('text-caption')
+                    color_badge.set_visibility(False)
+                    color_tooltip = ui.tooltip('')
+                    color_tooltip.props['target'] = f'#{color_badge.html_id}'
 
                 ui.separator()
 
@@ -2608,6 +2613,10 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         edge_badge._props['color'] = edge_color
         edge_badge.update()
         edge_tooltip.set_text(edge_help)
+        conversion_warning = frame_conversion_warning(
+            publication.frame_snapshot.metadata if publication is not None else {})
+        color_badge.set_visibility(bool(conversion_warning))
+        color_tooltip.set_text(conversion_warning)
         # Auto-exposure notification (set by background thread)
         ae_notification = state.pop('_ae_done', None)
         if ae_notification:

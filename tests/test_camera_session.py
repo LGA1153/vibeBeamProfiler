@@ -11,6 +11,7 @@ import numpy as np
 from beam_profiler._camera_base import BaseCamera, CameraError, CameraStopError, CameraStatus, FrameSnapshot
 from beam_profiler.camera_hikvision import HikvisionCamera
 from beam_profiler.camera_session import get_camera_session, read_camera_configuration
+from beam_profiler.analysis_service import frame_conversion_warning
 
 
 class SessionCamera(BaseCamera):
@@ -350,6 +351,11 @@ class TestCalibrationAndColor(unittest.TestCase):
         session.apply_connection(device, read_camera_configuration(camera), None, {})
         self.assertEqual(session.state['pixel_size_um'], 3.45)
 
+    def test_only_converted_color_frames_warn(self):
+        self.assertEqual(frame_conversion_warning({}), '')
+        self.assertEqual(frame_conversion_warning({'color_converted_to_mono': False}), '')
+        warning = frame_conversion_warning({'color_converted_to_mono': True})
+        self.assertIn('sampling and spectral response', warning)
 
 
 if __name__ == '__main__':

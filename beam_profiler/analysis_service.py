@@ -104,6 +104,11 @@ def make_demo_frame() -> np.ndarray:
     return np.maximum(frame, 0).astype(np.float32)
 
 
+def frame_conversion_warning(metadata: dict) -> str:
+    if metadata.get('color_converted_to_mono'):
+        return ('Color/Bayer converted to mono: sampling and spectral response '
+                'may affect measurements; quantitative results are unvalidated.')
+    return ''
 
 
 class AnalysisService:

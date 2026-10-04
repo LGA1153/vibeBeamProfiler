@@ -90,8 +90,8 @@ and are not hidden by the documentation.
 - A camera frame is a 2D array of ADC counts. Supported MVS monochrome formats
   preserve their native count values and enter the application as `float32`.
 - Non-monochrome MVS formats use a best-effort SDK conversion to Mono8. Bayer
-  sampling and wavelength-dependent color response are not calibrated; see
-  `WARN-001`.
+  sampling and wavelength-dependent color response are not calibrated. Converted
+  frames show a `COLOR: mono` badge with a sampling/spectral-response warning.
 - `x` is the image column, `y` is the image row, and the top-left pixel of the
   active ROI is local coordinate `(0, 0)`.
 - Hovering over the image shows the ROI-local pixel in the **Cursor** section.
@@ -259,7 +259,7 @@ coordinates, normalized to `[0°, 180°)`.
 | **Alignment** | Set Ref records current beam centroid + widths + peak. Delta (Δ) shows real-time displacement from reference — position, size, and angle — useful for two-beam alignment and focus finding. The overlay dropdown switches the large image text between ΔXY, ΔSize, and Δθ. Target X/Y places a manual crosshair. |
 | **Camera** | Exp (us) + Auto Exp — targets 90% of ADC full scale and accepts 85–95%; acquisition pauses during adjustment. No signal, exposure limits, capture failures, and iteration limits are reported separately instead of as success. |
 | **Background** | Bg Capture / Clear for dark-frame subtraction. Exposure, gain, readout, or pixel-format changes retain the dark frame but label it `Bg: ON (stale)` until recaptured or cleared. Thr (threshold) zeroes pixels below the given value *after* dark-frame subtraction. |
-| **FPS / warnings** | Cam / UI / Plot frame rates plus independent `SAT` and `EDGE` live-frame reliability states |
+| **FPS / warnings** | Cam / UI / Plot frame rates plus independent `SAT` and `EDGE` live-frame reliability states and a `COLOR: mono` warning for converted color/Bayer frames |
 | **Profiles / Histogram** | Collapsible X/Y slice profiles and intensity histogram |
 
 **Settings panel** (toggle via header ⚙ button, 4 tabs):
