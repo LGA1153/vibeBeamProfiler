@@ -1,0 +1,179 @@
+"""Application-owned analysis, with explicit immutable job/publication contracts."""
+
+from dataclasses import dataclass
+import math
+import threading
+import time
+import traceback
+from typing import Callable
+
+import cv2
+import numpy as np
+
+from ._camera_base import FrameSnapshot
+from .beam_analysis import BeamResult, analyze_frame
+from .measurement_statistics import AveragedBeamStatistics
+from .utils import max_value_for_bit_depth
+
+
+@dataclass(frozen=True)
+class AnalysisSettings:
+    max_width: int = 512
+    threshold: float = 0.0
+    gaussian: bool = False
+    bit_depth: int = 8
+    background: np.ndarray | None = None
+
+
+@dataclass(frozen=True)
+class AnalysisSnapshot:
+    frame_snapshot: FrameSnapshot
+    result: BeamResult
+    statistics: AveragedBeamStatistics | None
+    configuration_token: tuple
+
+
+def analyze_snapshot(frame_snapshot: FrameSnapshot,
+                     settings: AnalysisSettings) -> BeamResult:
+    """Analyze raw ROI pixels; restore ROI-local centers, retain width semantics."""
+    frame = frame_snapshot.frame
+    height, width = frame.shape
+    if height < 1 or width < 1:
+        raise ValueError('Empty camera frame')
+    analysis_width = max(1, min(width, settings.max_width))
+    analysis_height = max(1, int(height * analysis_width / width))
+    small = frame
+    dark = settings.background
+    if dark is not None and dark.shape != frame.shape:
+        raise ValueError('Background geometry does not match current ROI')
+    if analysis_width != width:
+        small = cv2.resize(frame, (analysis_width, analysis_height),
+                           interpolation=cv2.INTER_AREA)
+        if dark is not None:
+            dark = cv2.resize(dark, (analysis_width, analysis_height),
+                              interpolation=cv2.INTER_AREA)
+    result = analyze_frame(
+        small, dark_frame=dark, threshold=settings.threshold,
+        do_gaussian_fit=settings.gaussian, full_resolution_raw_frame=frame,
+        raw_adc_max_value=max_value_for_bit_depth(settings.bit_depth),
+    )
+    if small is not frame:
+        scale_x, scale_y = width / analysis_width, height / analysis_height
+        result.centroid_x *= scale_x
+        result.centroid_y *= scale_x
+        result.gauss_cx *= scale_x
+        result.gauss_cy *= scale_x
+        for name in ('gauss_wx', 'gauss_wy', 'd4sigma_wx', 'd4sigma_wy',
+                     'fwhm_x', 'fwhm_y'):
+            setattr(result, name, getattr(result, name) * scale_x)
+    if small is not frame:
+        x = int(round(np.clip(result.centroid_x, 0, width - 1)))
+        y = int(round(np.clip(result.centroid_y, 0, height - 1)))
+        result.row_profile_y = np.arange(height, dtype=np.float64)
+        result.row_profile_values = frame[:, x].astype(np.float64).copy()
+        result.col_profile_x = np.arange(width, dtype=np.float64)
+        result.col_profile_values = frame[y, :].astype(np.float64).copy()
+    result.frame = frame
+    return result
+
+
+def make_demo_frame() -> np.ndarray:
+    """Shared synthetic acquisition, generated once per application tick."""
+    timestamp = time.monotonic()
+    y, x = np.indices((1024, 1280))
+    center_x = 640 + 40 * math.sin(timestamp * 0.5)
+    center_y = 512 + 30 * math.cos(timestamp * 0.7)
+    sigma_x = 25 + 8 * math.sin(timestamp * 0.3)
+    sigma_y = 20 + 6 * math.cos(timestamp * 0.4)
+    cosine, sine = math.cos(timestamp * 0.2), math.sin(timestamp * 0.2)
+    dx, dy = x - center_x, y - center_y
+    exponent = ((cosine * dx - sine * dy) ** 2 / (2 * sigma_x ** 2)
+                + (sine * dx + cosine * dy) ** 2 / (2 * sigma_y ** 2))
+    frame = 200 * np.exp(-exponent) + 5
+    frame += np.random.normal(0, 2, frame.shape)
+    return np.maximum(frame, 0).astype(np.float32)
+
+
+
+
+class AnalysisService:
+    """One thread, no page/UI references; session validates every publication."""
+
+    def __init__(self, session, analyzer: Callable = analyze_snapshot):
+        self.session = session
+        self.analyzer = analyzer
+        self._stop = threading.Event()
+        self._thread = None
+        self._lifecycle_lock = threading.Lock()
+        self.error = None
+        self._last_manager = None
+        self._last_token = None
+        self._demo_sequence = 0
+
+    @property
+    def is_alive(self):
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self):
+        with self._lifecycle_lock:
+            if self.is_alive:
+                return
+            self._stop.clear()
+            self._thread = threading.Thread(
+                target=self._run, name='beam-analysis', daemon=True)
+            self._thread.start()
+
+    def stop(self, timeout=3.0):
+        with self._lifecycle_lock:
+            self._stop.set()
+            if self._thread is not None:
+                self._thread.join(timeout)
+                if self._thread.is_alive():
+                    raise RuntimeError('Analysis thread did not stop')
+                self._thread = None
+
+    def process_next(self):
+        """Single production iteration, also used by deterministic integration tests."""
+        job = self.session.analysis_job()
+        if job is None:
+            return False
+        manager, configuration_token, settings = job
+        if manager is not self._last_manager:
+            self._last_manager, self._last_token = manager, None
+        snapshot = None
+        try:
+            if self.session.state.get('demo'):
+                self._demo_sequence += 1
+                snapshot = FrameSnapshot(make_demo_frame(), {}, 0,
+                                         self._demo_sequence, time.monotonic())
+            elif manager is not None:
+                snapshot = manager.get_frame_snapshot(self._last_token)
+            if snapshot is None:
+                return False
+            self._last_token = snapshot.token
+            result = self.analyzer(snapshot, settings)
+            if self.session.publish(configuration_token, snapshot, result):
+                self.error = None
+                return True
+        except Exception as exc:
+            if self.session.report_analysis_error(configuration_token, str(exc)):
+                if self.error != str(exc):
+                    print(f'[analysis] manager={manager!r}, frame='
+                          f'{snapshot.token if snapshot else None}: {exc}', flush=True)
+                    traceback.print_exc()
+                self.error = str(exc)
+        return False
+
+    def _run(self):
+        while not self._stop.is_set() and self.session.state.get('_running', True):
+            try:
+                self.process_next()
+            except Exception as exc:
+                # Invalid transient settings must not kill the service itself.
+                if self.error != str(exc):
+                    traceback.print_exc()
+                self.error = str(exc)
+                with self.session.lock:
+                    self.session.state['_analysis_error'] = str(exc)
+                    self.session.state['_analysis_snapshot'] = None
+            self._stop.wait(0.1 if self.session.state.get('demo') else 0.01)

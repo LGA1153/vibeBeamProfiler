@@ -104,20 +104,22 @@ and are not hidden by the documentation.
   for µm and by pixel pitch / 1000 for mm. These physical units describe the
   **camera sensor plane only**; no imaging magnification is included.
 - Known camera models use the `PIXEL_SIZE_UM` table. Unknown models initially
-  display px; the current hidden 2.4 µm fallback is tracked as `CAL-001`.
+  display px and have no assumed pitch. Physical units remain unavailable until
+  a verified finite positive pitch is entered; manual values are cached per camera identity.
 
 ### Per-frame processing order
 
 For each new camera frame, the live analysis worker performs these steps:
 
-1. Read the newest raw frame and its frame number. A frame number already
-   analyzed is skipped. The full-resolution raw maximum supplies `Peak`.
+1. Atomically read the newest raw pixels, metadata, acquisition generation and
+   publication sequence. Unchanged publications are skipped without copying pixels. The full-resolution raw maximum supplies `Peak`.
 2. If the frame is wider than **Analysis resolution** (512 px by default), resize
-   it with OpenCV `INTER_AREA` while preserving aspect ratio.
-3. Match the saved dark frame to the acquisition: use it directly when shapes
-   match, crop a full-sensor dark frame to the current ROI when possible, then
-   resize it to the analysis shape with `INTER_AREA`. An incompatible dark frame
-   is cleared.
+   it with OpenCV `INTER_AREA`, preserving aspect ratio subject to integer rounding
+   and a minimum height of one pixel.
+3. Match the saved dark frame by camera identity and sensor ROI coordinates.
+   Crop a covering capture to the current ROI, then resize it to the analysis
+   shape with `INTER_AREA`. During ROI changes an incompatible capture is retained
+   but not subtracted; the status requests recapture. Equal shapes alone do not match.
 4. Convert the analysis image to `float64`, replace NaN and ±Inf with zero, and
    clamp negative input values to zero.
 5. If a dark frame is active, subtract it pixel by pixel and clamp negative
@@ -133,10 +135,10 @@ For each new camera frame, the live analysis worker performs these steps:
    frame. X/Y profile source currently changes depending on whether analysis was
    resized; see `DATA-001`.
 
-Dark capture averages up to 10 acquired frames. It is physically comparable only
-while exposure, gain, readout mode, pixel format, ROI, and relevant camera state
-remain compatible. The current missing warning for ordinary setting changes is
-tracked as `WARN-002`.
+Dark capture requires 10 distinct new frames; timeout fails without averaging cached
+frames. Clear invalidates a pending capture immediately. Background subtraction is
+physically comparable only while acquisition conditions remain compatible. Exposure,
+gain, readout and pixel-format changes retain the capture with `Bg: ON (stale)`.
 
 ### Rolling measurement average
 
@@ -241,6 +243,10 @@ coordinates, normalized to `[0°, 180°)`.
 - **Refresh** rescans every installed camera backend without interrupting a healthy stream. Enumeration failures are reported separately from an empty device list.
 - If acquisition stops or repeated SDK errors occur, the app rescans and reconnects the same serial-number/MAC camera at 0, 5, 15, 30, and 60 seconds. It never silently switches to another camera. Detection and every recovery attempt are logged to the shell.
 - After five failures, the status remains **Disconnected** and manual Refresh/Reconnect stays available. Starting with no camera also remains recoverable; it no longer forces Demo mode.
+- All browser pages share one analysis service and camera session. Refreshing a page
+  does not reset measurements. Obsolete results are discarded after settings or
+  connection changes; a retained image is explicitly marked stale. Failed camera
+  stop retains ownership and requires a confirmed stop before reconnect or SDK cleanup.
 - Same-camera recovery restores exposure, gain, readout mode, pixel format, ROI, background, and alignment reference when compatible. Unsafe background/reference state is cleared with a warning.
 - Manual camera switching keeps a separate in-memory state for each camera with a unique serial-number/MAC identity. A camera opens with no reference or background the first time it is selected; returning to it restores only its own acquisition settings, alignment reference, and compatible background. Restored state shows a warning because the setup may have changed, and a restored background is labelled `Bg: ON (restored)` until it is captured again or cleared. State is not retained for cameras with missing or ambiguous identity.
 
@@ -257,7 +263,7 @@ coordinates, normalized to `[0°, 180°)`.
 | **Profiles / Histogram** | Collapsible X/Y slice profiles and intensity histogram |
 
 **Settings panel** (toggle via header ⚙ button, 4 tabs):
-- **Camera:** pixel format, readout config (sCMOS), gain, exposure limits, config save/load (`runtime/camera_config.cfg`; acquisition pauses briefly during the SDK operation; see `STATE-001` for the current post-load UI synchronization limitation)
+- **Camera:** pixel format, readout config (sCMOS), gain, exposure limits, config save/load (`runtime/camera_config.cfg`; acquisition pauses briefly during the SDK operation; actual hardware settings are read back and synchronized to all pages even after a partial load failure)
 - **ROI:** center CX/CY + W/H in px, validated against sensor
 - **Display:** colormap, max px
 - **Analysis:** compute checkboxes (D4σ, FWHM, Gaussian fit), analysis resolution, pixel size, delta font, and rolling-average enable/window/reset controls
@@ -270,7 +276,7 @@ coordinates, normalized to `[0°, 180°)`.
 2. Click **Auto Exp** — exposure targets 90% of ADC full scale and succeeds within 85–95%. A blocked/absent beam restores the previous exposure; an unreachable target or camera error is shown as a warning/error rather than success
 3. Block the laser, click **Bg** in Background to capture a background frame at the same exposure, then unblock. Background subtraction is now active
 4. If D4σ is noisy, set **Thr** (threshold, next to Background controls) to suppress residual background noise — e.g. 3–5 counts. This zeroes out low-level pixels *after* dark-frame subtraction and improves D4σ accuracy. Threshold max auto-adjusts to the camera's bit depth (255 @ 8-bit, 4095 @ 12-bit, 65535 @ 16-bit)
-5. The unit defaults to µm (pixel size auto-detected from camera model). Switch to px or mm with the dropdown next to Results
+5. Known models default to µm using their model pitch. Unknown models remain in px until a verified pixel size is entered. Use the dropdown next to Results to select available units
 6. Read beam widths from the Results panel. Switch the **metric dropdown** (D4σ / FWHM / 1/e²) to compare different width measures. Enable Gaussian fit in Settings → Analysis to see 1/e² and R²
 7. For a steadier readout, enable **Average** in Settings → Analysis, choose the frame window, and watch `AVG n/N` fill. Use **Reset** before starting a new comparison.
 
@@ -300,6 +306,8 @@ beam_profiler/               # Core library
 ├── camera_hikvision.py      # Hikvision MVS backend
 ├── camera_photometrics.py   # Teledyne PVCAM backend
 ├── beam_analysis.py         # Centroid, Gaussian fit, D4σ, FWHM
+├── analysis_service.py      # Shared analysis jobs and versioned publications
+├── camera_session.py        # Camera operations, background provenance and state
 ├── measurement_statistics.py # Rolling scalar measurement average
 └── utils.py                 # Pixel format conversion utilities
 tests/                       # Standard-library unittest suite

@@ -34,6 +34,10 @@ from beam_profiler.measurement_statistics import (
     apply_averaged_statistics,
 )
 from beam_profiler.utils import max_value_for_bit_depth
+from beam_profiler._camera_base import CameraStopError
+from beam_profiler.camera_session import (
+    get_camera_session, read_camera_configuration, valid_pixel_pitch,
+)
 
 # ---------------------------------------------------------------------------
 # Display helpers
@@ -46,8 +50,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 RUNTIME_DIR = PROJECT_ROOT / 'runtime'
 CAMERA_CONFIG_FILENAME = 'camera_config.cfg'
 
-# Camera model → pixel size (µm).  Models not listed here default to 2.4 µm
-# and the user must set the correct value in Settings.
+# Known sensor pixel pitches (um); unknown models require verified user input.
 PIXEL_SIZE_UM = {
     # Hikvision
     'MV-CS200-10UM': 2.4,
@@ -257,6 +260,8 @@ def _convert_pixels_to_display_unit(
     """Convert a sensor-plane pixel value using the Results unit contract."""
     if display_unit == 'px':
         return float(value_px)
+    if display_unit != 'px' and not valid_pixel_pitch(pixel_size_um):
+        raise ValueError('Physical units require a verified pixel size')
     if display_unit == 'um':
         return float(value_px) * float(pixel_size_um)
     if display_unit == 'mm':
@@ -543,21 +548,14 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
     page_client = context.client
 
     def _notify(message, *, type='info'):
-        """Send a notification safely from UI timers/background tasks."""
-        try:
-            with page_client:
-                ui.notify(message, type=type)
-        except Exception as exc:
-            # Notifications are advisory and must never abort camera recovery.
-            _camera_log(f'UI notification skipped: {exc}')
+        session.notify(message, type)
 
     # If shared state provided, use it; otherwise create local (for standalone test)
     if shared is not None:
         state = shared
         # _display_max_w/h set by on_connect JS measurement;
         # before it fires: show image 1:1 (no resize)
-        if 'dark_frame' not in state:
-            state.update({
+        default_state = {
                 'dark_frame': None,
                 'do_gaussian': False,   # Default: fast D4σ, toggle with 'g'
                 'exposure_us': 10000.0,
@@ -571,7 +569,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 'last_fps_update': time.time(),
                 'frame_times': [],
                 'status_text': state.get('status_text', ''),
-                'pixel_size_um': 2.4,
+                'pixel_size_um': None,
                 'display_unit': 'px',
                 'delta_overlay_mode': 'position',
                 'threshold': 0.0,
@@ -584,14 +582,15 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                     ('connected' if state.get('mgr') else 'disconnected')),
                 'connection_error': state.get('connection_error', ''),
                 '_background_stale_reasons': [],
-            })
+        }
+        for key, value in default_state.items():
+            state.setdefault(key, value)
         mgr = state.get('mgr')
         if mgr and not state.get('_initialized'):
             st = mgr.get_status()
             state['exposure_us'] = st.exposure_us or 10000
             state['gain_db'] = st.gain_db or 0
             state['frame_rate'] = st.frame_rate or 0
-            from beam_profiler.utils import max_value_for_bit_depth
             state['_thresh_max'] = max_value_for_bit_depth(st.bit_depth or 8)
             state['status_text'] = (
                 f"{st.device_model} | {st.width}x{st.height} | "
@@ -634,6 +633,10 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             'delta_overlay_mode': 'position',
             '_background_stale_reasons': [],
         }
+    state.setdefault('pixel_size_um', None)
+    state.setdefault('display_unit', 'px')
+    state.setdefault('max_analysis_width', 512)
+    state.setdefault('threshold', 0.0)
     state.setdefault('delta_overlay_mode', 'position')
     state.setdefault('_devices', [])
     state.setdefault('_device_errors', {})
@@ -648,8 +651,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
     state.setdefault('average_window_size', DEFAULT_AVERAGE_WINDOW_SIZE)
     state.setdefault('_average_reset_generation', 0)
     state.setdefault('_average_snapshot', None)
-    state.setdefault('_cursor_frame_pixel', None)
-    state.setdefault('_cursor_display_geometry', None)
+    page_state = {'_cursor_frame_pixel': None, '_cursor_display_geometry': None,
+                  '_display_max_w': 900, '_display_max_h': 700}
     state.setdefault('_sensor_size', None)
     average_statistics = state.get('_average_statistics')
     if average_statistics is None:
@@ -659,23 +662,18 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         state['_average_statistics'] = average_statistics
     elif average_statistics.window_size != state['average_window_size']:
         average_statistics.set_window_size(state['average_window_size'])
-    operation_lock = state.get('_camera_operation_lock')
-    if operation_lock is None:
-        operation_lock = asyncio.Lock()
-        state['_camera_operation_lock'] = operation_lock
+    session = get_camera_session(state)
+    operation_lock = session.operation_lock
 
     def _reset_average_statistics():
-        """Start a new averaging generation after a measurement change."""
-        state['_average_reset_generation'] = (
-            state.get('_average_reset_generation', 0) + 1
-        )
-        average_statistics.reset()
-        state['_average_snapshot'] = None
+        session.invalidate()
 
     def _background_status_text():
         dark = state.get('dark_frame')
         if dark is None:
             return 'Bg: OFF'
+        if state.get('_background_geometry_error'):
+            return 'Bg: OFF (ROI changed; recapture)'
         if state.get('_background_stale_reasons'):
             return 'Bg: ON (stale)'
         if state.get('_background_restored_from_cache'):
@@ -712,30 +710,16 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             MIN_AVERAGE_WINDOW_SIZE,
             min(MAX_AVERAGE_WINDOW_SIZE, size),
         )
-        if size != state.get('average_window_size'):
-            state['average_window_size'] = size
-            average_statistics.set_window_size(size)
-            state['_average_reset_generation'] = (
-                state.get('_average_reset_generation', 0) + 1
-            )
-            state['_average_snapshot'] = None
+        with session.lock:
+            if size != state.get('average_window_size'):
+                state['average_window_size'] = size
+                average_statistics.set_window_size(size)
+                session.invalidate()
         return size
 
-    def _record_average_result(sample_key, result, reset_generation):
-        """Publish an average only when the frame matches current settings."""
-        if not state.get('average_enabled', False):
-            return None
-        if reset_generation != state.get('_average_reset_generation', 0):
-            return None
-        snapshot = average_statistics.add(
-            sample_key, result
-        )
-        state['_average_snapshot'] = snapshot
-        return snapshot
-
     # ---- FPS tracker (real camera frames, not display refresh) ----
-    state['_frame_count'] = 0
-    state['_fps_start'] = time.time()
+    state.setdefault('_frame_count', 0)
+    state.setdefault('_fps_start', time.time())
 
     def update_fps():
         now = time.time()
@@ -746,153 +730,9 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             state['_frame_count'] = 0
             state['_fps_start'] = now
 
-    # ---- Analysis (runs in bg thread so UI stays responsive) ----
+    # The application session owns this service; page builds are idempotent.
     import threading as _thr
-
-    def _analysis_worker():
-        """Background thread: grab frame, analyze, cache result.
-        Only re-analyzes when a NEW frame arrives (checks frame number)."""
-        last_frame_num = -1
-        while True:
-            if not state.get('_running', True):
-                break
-            if state['demo']:
-                time.sleep(0.1)
-                continue
-            mgr = state.get('mgr')
-            if mgr is None:
-                time.sleep(0.2)
-                continue
-            frame = mgr.get_latest_frame()
-            if frame is None:
-                time.sleep(0.01)
-                continue
-
-            # Check if this is actually a new frame from the camera
-            info = mgr.get_latest_frame_info()
-            fn = info.get('frame_num', -1) if info else -1
-            if fn == last_frame_num:
-                time.sleep(0.005)  # no new frame yet, brief sleep
-                continue
-            last_frame_num = fn
-            average_reset_generation = state.get(
-                '_average_reset_generation', 0
-            )
-
-            # Update FPS based on real new frames
-            state['_frame_count'] = state.get('_frame_count', 0) + 1
-
-            # Downscale for analysis (huge speedup for 20MP sensors)
-            aw = state.get('max_analysis_width', 512)
-            h, w = frame.shape
-            if w > aw:
-                import cv2
-                scale = aw / w
-                small = cv2.resize(frame, (aw, int(h * scale)),
-                                   interpolation=cv2.INTER_AREA)
-            else:
-                small = frame
-
-            # Match dark frame to the current camera frame before analysis.
-            # Most SDKs already return ROI-sized frames; only crop when the
-            # saved background is still a full-sensor image.
-            dark = state['dark_frame']
-            if dark is not None:
-                if dark.shape[:2] != frame.shape[:2]:
-                    roi = state.get('_roi')
-                    cropped = False
-                    if roi is not None:
-                        ox, oy, rw, rh = roi
-                        h_dark, w_dark = dark.shape[:2]
-                        frame_h, frame_w = frame.shape[:2]
-                        roi_matches_frame = (rw, rh) == (frame_w, frame_h)
-                        roi_fits_dark = ox + rw <= w_dark and oy + rh <= h_dark
-                        if roi_matches_frame and roi_fits_dark:
-                            dark = dark[oy:oy+rh, ox:ox+rw]
-                            cropped = True
-                    if not cropped and dark.shape[:2] != frame.shape[:2]:
-                        state['dark_frame'] = None
-                        state['_background_restored_from_cache'] = False
-                        state['_background_stale_reasons'] = []
-                        state['_bg_status_dirty'] = True
-                        _reset_average_statistics()
-                        dark = None
-                if dark is not None and dark.shape[:2] != small.shape[:2]:
-                    import cv2
-                    dark = cv2.resize(dark, (small.shape[1], small.shape[0]),
-                                      interpolation=cv2.INTER_AREA)
-
-            result = analyze_frame(
-                small,
-                dark_frame=dark,
-                do_gaussian_fit=state['do_gaussian'],
-                threshold=state.get('threshold', 0.0),
-                full_resolution_raw_frame=frame,
-                raw_adc_max_value=max_value_for_bit_depth(
-                    state.get('_bit_depth') or 8
-                ),
-            )
-            # Scale results back to original coordinates
-            if small is not frame:
-                s = w / aw
-                result.centroid_x *= s
-                result.centroid_y *= s
-                result.gauss_cx *= s
-                result.gauss_cy *= s
-                result.gauss_wx *= s
-                result.gauss_wy *= s
-                result.d4sigma_wx *= s
-                result.d4sigma_wy *= s
-                result.fwhm_x *= s
-                result.fwhm_y *= s
-                # Recompute slice profiles on full-res frame (fast — 2 slices)
-                h_full, w_full = frame.shape
-                cx_i = int(round(np.clip(result.centroid_x, 0, w_full - 1)))
-                cy_i = int(round(np.clip(result.centroid_y, 0, h_full - 1)))
-                result.row_profile_y = np.arange(h_full, dtype=np.float64)
-                result.row_profile_values = frame[:, cx_i].astype(np.float64).copy()
-                result.col_profile_x = np.arange(w_full, dtype=np.float64)
-                result.col_profile_values = frame[cy_i, :].astype(np.float64).copy()
-
-            result.frame = frame
-            _record_average_result(
-                (id(mgr), fn),
-                result,
-                average_reset_generation,
-            )
-            state['_latest_result'] = result
-            state['_latest_frame'] = frame
-
-    state['_running'] = True
-    _worker_thread = _thr.Thread(target=_analysis_worker, daemon=True)
-    _worker_thread.start()
-
-    def demo_frame():
-        t = time.time()
-        w, h = 1280, 1024
-        y, x = np.indices((h, w))
-        cx = w / 2 + 40 * math.sin(t * 0.5)
-        cy = h / 2 + 30 * math.cos(t * 0.7)
-        sx = 25 + 8 * math.sin(t * 0.3)
-        sy = 20 + 6 * math.cos(t * 0.4)
-        th = t * 0.2
-        ct, st = math.cos(th), math.sin(th)
-        dx, dy = x - cx, y - cy
-        a = ct * ct / (2 * sx ** 2) + st * st / (2 * sy ** 2)
-        b = -st * ct / (2 * sx ** 2) + st * ct / (2 * sy ** 2)
-        c0 = st * st / (2 * sx ** 2) + ct * ct / (2 * sy ** 2)
-        arg = a * dx * dx + 2 * b * dx * dy + c0 * dy * dy
-        frame = 200 * np.exp(-arg) + 5
-        frame += np.random.normal(0, 2, (h, w))
-        frame = np.maximum(frame, 0).astype(np.float32)
-        result = analyze_frame(
-            frame,
-            dark_frame=None,
-            do_gaussian_fit=True,
-            raw_adc_max_value=255,
-        )
-        result.frame = frame
-        return result
+    session.analysis.start()
 
     # ---- UI construction ----
     device_map = {}
@@ -997,7 +837,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                                     raise RuntimeError(
                                         'camera changed before pixel format write'
                                     )
-                                status = await run.io_bound(
+                                status = await session.run_io(
                                     _change_pixel_format
                                 )
                             state['_pixel_format'] = status.pixel_format
@@ -1079,7 +919,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                                         'camera changed before readout write'
                                     )
                                 new_pf, status, current_readout = (
-                                    await run.io_bound(_change_readout)
+                                    await session.run_io(_change_readout)
                                 )
                             if new_pf:
                                 pf_select.set_options({
@@ -1163,13 +1003,13 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                     cmap_select = ui.select(options=COLORMAPS, value=state['cmap']).classes('w-28')
                     cmap_select.on('update:model-value', lambda: state.update({'cmap': cmap_select.value}))
                     ui.label('Max px:')
-                    disp_w = ui.number(value=state.get('_display_max_w', 900), min=200, max=4000,
+                    disp_w = ui.number(value=page_state.get('_display_max_w', 900), min=200, max=4000,
                                        format='%d').classes('w-18')
                     def _on_disp_change():
                         v = disp_w.value
                         if v:
-                            state['_display_max_w'] = v
-                            state['_display_max_h'] = int(v * 0.85)
+                            page_state['_display_max_w'] = v
+                            page_state['_display_max_h'] = int(v * 0.85)
                     disp_w.on('blur', _on_disp_change)
             with ui.tab_panel(anal_tab):
                 with ui.row().classes('items-center gap-3'):
@@ -1179,7 +1019,23 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                     ui.label('Pixel size (µm):')
                     pixel_size_input = ui.number(value=state['pixel_size_um'],
                                                  min=0.1, max=100.0, format='%.2f').classes('w-24')
-                    pixel_size_input.on('blur', lambda: state.update({'pixel_size_um': pixel_size_input.value}))
+                    def _on_pixel_pitch():
+                        try:
+                            session.set_pixel_pitch(pixel_size_input.value)
+                        except ValueError as exc:
+                            pixel_size_input.value = state.get('pixel_size_um')
+                            _notify(str(exc), type='warning')
+                    pixel_size_input.on('blur', _on_pixel_pitch)
+
+                    def _on_analysis_width():
+                        value = anal_w.value
+                        if value is None or not math.isfinite(float(value)):
+                            anal_w.value = state['max_analysis_width']
+                            return
+                        state['max_analysis_width'] = max(128, min(2048, int(value)))
+                        anal_w.value = state['max_analysis_width']
+                        session.invalidate()
+                    anal_w.on('blur', _on_analysis_width)
                     ui.label('Delta font:')
                     delta_font_input = ui.number(value=state.setdefault('delta_font', 84),
                                                  min=12, max=200, format='%d').classes('w-18')
@@ -1250,7 +1106,6 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
 
     # ====== Main content: left-right splitter ======
     with ui.splitter(value=state.get('_splitter_pct', 65)).classes('w-full') as splitter:
-        shared['_splitter'] = splitter  # so on_connect can update it
         # LEFT: 2D beam display
         with splitter.before:
             with ui.element('div').style('display:flex; justify-content:center; '
@@ -1276,27 +1131,27 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 def _handle_beam_image_mouse(event):
                     event_arguments = event.args
                     if not isinstance(event_arguments, dict):
-                        state['_cursor_frame_pixel'] = None
+                        page_state['_cursor_frame_pixel'] = None
                         return
                     if (
                         not state['demo']
                         and state.get('connection_state') != 'connected'
                     ):
-                        state['_cursor_frame_pixel'] = None
+                        page_state['_cursor_frame_pixel'] = None
                         return
                     if event_arguments.get('mouse_event_type') == 'mouseleave':
-                        state['_cursor_frame_pixel'] = None
+                        page_state['_cursor_frame_pixel'] = None
                         return
                     if event_arguments.get('mouse_event_type') != 'mousemove':
                         return
-                    display_geometry = state.get('_cursor_display_geometry')
+                    display_geometry = page_state.get('_cursor_display_geometry')
                     if display_geometry is None:
-                        state['_cursor_frame_pixel'] = None
+                        page_state['_cursor_frame_pixel'] = None
                         return
                     display_width, display_height, frame_width, frame_height = (
                         display_geometry
                     )
-                    state['_cursor_frame_pixel'] = (
+                    page_state['_cursor_frame_pixel'] = (
                         _map_display_image_position_to_raw_frame_pixel(
                             event_arguments.get('image_x'),
                             event_arguments.get('image_y'),
@@ -1318,8 +1173,10 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         # --- callback functions (must be defined before UI that references them) ---
         def snap_overlay():
             """Set Ref — always records current beam measurement."""
-            r = (state.get('_presented_result')
-                 or state.get('_latest_result'))
+            current = session.latest_analysis()
+            r = current.result if current else None
+            if current and current.statistics is not None:
+                r = apply_averaged_statistics(r, current.statistics)
             if r is None:
                 return
             state['_snap'] = {'centroid_x': r.centroid_x, 'centroid_y': r.centroid_y,
@@ -1369,7 +1226,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 async with operation_lock:
                     if manager is not state.get('mgr'):
                         raise RuntimeError('camera changed before operation started')
-                    result = await run.io_bound(
+                    result = await session.run_io(
                         manager.auto_exposure, target_pct=0.9)
                 if manager is not state.get('mgr'):
                     raise RuntimeError('camera changed during operation')
@@ -1399,7 +1256,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             except Exception as exc:
                 if manager is state.get('mgr'):
                     try:
-                        actual_exposure = await run.io_bound(
+                        actual_exposure = await session.run_io(
                             manager.get_exposure
                         )
                         if actual_exposure is not None:
@@ -1431,32 +1288,29 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
 
         state['_auto_expose'] = auto_expose
 
-        def capture_bg():
-            mgr = state.get('mgr')
-            if mgr is None or state['demo']: return
+        async def capture_bg():
+            if state.get('mgr') is None or state['demo']:
+                return
             bg_cap_btn.props('loading')
-            def _run():
-                try:
-                    time.sleep(0.5)
-                    df = mgr.capture_dark_frame(n_frames=10)
-                    if df is not None:
-                        state['dark_frame'] = df
-                        state['_background_restored_from_cache'] = False
-                        _clear_background_stale()
-                        _reset_average_statistics()
-                        bg_status.set_text(_background_status_text())
-                    else:
-                        ui.notify('Background capture failed', type='negative')
-                finally:
+            _set_camera_controls_enabled(False)
+            try:
+                captured = await session.capture_background()
+                if not captured:
+                    _notify('Background capture cancelled or timed out', type='warning')
+            except Exception as exc:
+                _camera_log(f'Background capture failed: {exc}')
+                _notify('Background capture failed; see terminal', type='negative')
+            finally:
+                if bg_cap_btn.id in page_client.elements:
                     bg_cap_btn.props(remove='loading')
-            _thr.Thread(target=_run, daemon=True).start()
+                    _set_camera_controls_enabled(state.get('connection_state') == 'connected')
 
         def clear_bg():
-            state['dark_frame'] = None
-            state['_background_restored_from_cache'] = False
-            _clear_background_stale()
-            _reset_average_statistics()
+            session.clear_background()
             bg_status.set_text(_background_status_text())
+
+        state['_capture_background'] = capture_bg
+        state['_clear_background'] = clear_bg
 
         def toggle_method():
             state['do_gaussian'] = not state['do_gaussian']
@@ -1479,12 +1333,17 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                     ).classes('w-20').props('dense')
                     metric_select.on('update:model-value', lambda: _update_metric())
                     unit_select = ui.select(
-                        options=['px', 'µm', 'mm'],
+                        options=['px', 'µm', 'mm'] if valid_pixel_pitch(state.get('pixel_size_um')) else ['px'],
                         value='µm' if state['display_unit'] == 'um' else state['display_unit'],
                     ).classes('w-20').props('dense')
-                    unit_select.on('update:model-value',
-                                   lambda: state.update({'display_unit':
-                                       'um' if unit_select.value == 'µm' else unit_select.value}))
+                    def _on_display_unit():
+                        try:
+                            session.set_display_unit('um' if unit_select.value == 'µm' else unit_select.value)
+                        except ValueError as exc:
+                            state['display_unit'] = 'px'
+                            unit_select.value = 'px'
+                            _notify(str(exc), type='warning')
+                    unit_select.on('update:model-value', _on_display_unit)
                 results_labels = {}
                 results_name_labels = {}
 
@@ -1652,7 +1511,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                         _format_cursor_position_values(
                             frame_pixel,
                             state.get('display_unit', 'px'),
-                            state.get('pixel_size_um', 2.4),
+                            state.get('pixel_size_um'),
                         )
                     )
                     cursor_x_value_label.set_text(cursor_x_value)
@@ -1852,7 +1711,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             async with operation_lock:
                 if manager is not state.get('mgr'):
                     raise RuntimeError('camera changed before ROI write')
-                old_status, actual_roi = await run.io_bound(_change_roi)
+                old_status, actual_roi = await session.run_io(_change_roi)
         except Exception as exc:
             _camera_log(
                 f'ROI change failed: {exc.__class__.__name__}: {exc}'
@@ -1867,8 +1726,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         ox, oy, w, h = actual_roi
         _xform_ref(old_ox, old_oy, w, h)
         state['_roi'] = (ox, oy, w, h)
-        state['_cursor_frame_pixel'] = None
-        state['_cursor_display_geometry'] = None
+        page_state['_cursor_frame_pixel'] = None
+        page_state['_cursor_display_geometry'] = None
         state.setdefault('_camera_profile', {})['roi'] = state['_roi']
         state['max_analysis_width'] = min(512, w)
         anal_w.value = state['max_analysis_width']
@@ -1907,7 +1766,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             async with operation_lock:
                 if manager is not state.get('mgr'):
                     raise RuntimeError('camera changed before ROI reset')
-                old_status, st = await run.io_bound(_reset_camera_roi)
+                old_status, st = await session.run_io(_reset_camera_roi)
         except Exception as exc:
             _camera_log(
                 f'ROI reset failed: {exc.__class__.__name__}: {exc}'
@@ -1925,8 +1784,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         roi_h.value = st.height
         _xform_ref(old_ox, old_oy, st.width, st.height)
         state['_roi'] = (0, 0, st.width, st.height)
-        state['_cursor_frame_pixel'] = None
-        state['_cursor_display_geometry'] = None
+        page_state['_cursor_frame_pixel'] = None
+        page_state['_cursor_display_geometry'] = None
         state.setdefault('_camera_profile', {})['roi'] = state['_roi']
         state['max_analysis_width'] = 512
         anal_w.value = 512
@@ -1935,6 +1794,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
 
     def _set_camera_controls_enabled(enabled: bool):
         state['_camera_controls_enabled'] = enabled
+        if getattr(page_client, '_deleted', False):
+            return
         for control in camera_controls:
             if enabled:
                 control.enable()
@@ -1952,8 +1813,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         if old_state == 'connected' and new_state != 'connected':
             _reset_average_statistics()
         if new_state != 'connected':
-            state['_cursor_frame_pixel'] = None
-            state['_cursor_display_geometry'] = None
+            page_state['_cursor_frame_pixel'] = None
+            page_state['_cursor_display_geometry'] = None
         state['connection_state'] = new_state
         state['connection_error'] = detail if new_state != 'connected' else ''
         text = {
@@ -1963,13 +1824,6 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         badge_text = text
         if new_state == 'reconnecting' and detail:
             badge_text = f"Reconnecting {detail.split(' —', 1)[0]}"
-        color = {
-            'demo': 'info', 'connected': 'positive', 'checking': 'warning',
-            'reconnecting': 'warning', 'disconnected': 'negative',
-        }.get(new_state, 'grey')
-        connection_badge.set_text(badge_text)
-        connection_badge._props['color'] = color
-        connection_badge.update()
         if new_state != 'connected':
             state['fps'] = 0.0
             state['_frame_count'] = 0
@@ -1977,8 +1831,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             state['status_text'] = f'{text}: {detail}' if detail else text
         elif detail:
             state['status_text'] = detail
-        status_label.set_text(state['status_text'])
-        _set_camera_controls_enabled(new_state == 'connected')
+        state['_camera_controls_enabled'] = new_state == 'connected'
         if old_state != new_state:
             suffix = f': {detail}' if detail else ''
             _camera_log(f'state {old_state or "unknown"} -> {new_state}{suffix}')
@@ -1986,6 +1839,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             _notify(notify_message, type=notify_type)
 
     def _update_device_options(devices, preserve_id=None):
+        if getattr(page_client, '_deleted', False):
+            return
         device_map.clear()
         labels = []
         for device in devices:
@@ -2017,7 +1872,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         _camera_log('device scan started')
         try:
             async with operation_lock:
-                devices, errors = await run.io_bound(
+                devices, errors = await session.run_io(
                     enumerate_all_devices_with_errors)
             state['_devices'] = devices
             state['_device_errors'] = errors
@@ -2061,6 +1916,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             'bit_depth': state.get('_bit_depth'),
             'readout_config': state.get('_readout_config'),
             'dark_frame': state.get('dark_frame'),
+            'background_snapshot': state.get('_background_snapshot'),
             'background_restored_from_cache': state.get(
                 '_background_restored_from_cache', False),
             'background_stale_reasons': list(
@@ -2071,19 +1927,12 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         return profile
 
     def _safe_close(manager):
-        if manager is None:
-            return
-        try:
-            manager.stop_streaming()
-        except Exception as exc:
-            print(f'Camera stop failed during reconnect: {exc}')
-        try:
-            manager.close()
-        except Exception as exc:
-            print(f'Camera close failed during reconnect: {exc}')
+        session.close_camera(manager)
 
     def _open_camera(device, snapshot=None):
         """Blocking SDK work; called through ``run.io_bound``."""
+        if session.retained_manager is not None:
+            raise CameraStopError("Previous camera has not stopped")
         manager = get_camera_class(device.backend)()
         warnings = []
         reference_restore_ok = True
@@ -2173,6 +2022,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             raise
 
     def _restore_reference_widgets(snapshot):
+        if getattr(page_client, '_deleted', False):
+            return
         snap = state.get('_snap')
         if snap:
             ref_btn.props('color=secondary')
@@ -2187,173 +2038,103 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             ref_x_input.value = None
             ref_y_input.value = None
 
-    def _apply_connected_camera(device, result, snapshot=None, *,
-                                camera_changed=False,
-                                restored_from_cache=False):
-        _reset_average_statistics()
-        manager = result['manager']
-        st = result['status']
-        state['mgr'] = manager
-        state['camera_index'] = device.index
-        state['backend'] = device.backend
-        state['_current_device_id'] = device.stable_id
-        state['_current_device_info'] = device
-        state['_roi'] = (st.offset_x, st.offset_y, st.width, st.height)
-        state['_pixel_format'] = st.pixel_format
-        state['_bit_depth'] = st.bit_depth or 8
-        state['_readout_config'] = result['current_readout']
-        state['_readout_configs'] = result['readout_configs']
-        state['_sensor_size'] = (
-            st.sensor_width or st.width,
-            st.sensor_height or st.height,
-        )
-        state['sensor_label'] = f'Sensor: {st.sensor_width}×{st.sensor_height}'
+    page_seen = {'hardware': -1, 'connection': None, 'units': None,
+                 'notification': session.notification_sequence, 'reference': None}
 
-        cleared = []
-        restored = []
-        if snapshot:
-            reference_compatible = result['reference_compatible']
-            background_compatible = result['background_compatible']
-
-            if background_compatible:
-                state['dark_frame'] = snapshot.get('dark_frame')
-                state['_background_stale_reasons'] = list(
-                    snapshot.get('background_stale_reasons', [])
-                )
-                state['_background_restored_from_cache'] = bool(
-                    snapshot.get('dark_frame') is not None and
-                    (restored_from_cache or snapshot.get(
-                        'background_restored_from_cache', False))
-                )
-                if (restored_from_cache and
-                        snapshot.get('dark_frame') is not None):
-                    restored.append('background')
-            else:
-                state['dark_frame'] = None
-                state['_background_restored_from_cache'] = False
-                state['_background_stale_reasons'] = []
-                if snapshot.get('dark_frame') is not None:
-                    cleared.append('background')
-            if reference_compatible:
-                state['_snap'] = snapshot.get('snap')
-                if restored_from_cache and snapshot.get('snap') is not None:
-                    restored.append('alignment reference')
-            else:
-                state['_snap'] = None
-                if snapshot.get('snap') is not None:
-                    cleared.append('alignment reference')
-        else:
-            state['dark_frame'] = None
-            state['_background_restored_from_cache'] = False
-            state['_background_stale_reasons'] = []
-            state['_snap'] = None
-
-        if snapshot is None or camera_changed:
-            state['_latest_result'] = None
-        state['_cursor_frame_pixel'] = None
-        state['_cursor_display_geometry'] = None
-
-        bg_status.set_text(_background_status_text())
-        _restore_reference_widgets(snapshot)
-
-        from beam_profiler.utils import max_value_for_bit_depth
-        state['_thresh_max'] = max_value_for_bit_depth(state['_bit_depth'])
-        threshold_input.max = state['_thresh_max']
-        threshold_input.update()
-
-        state['exposure_us'] = st.exposure_us or state.get('exposure_us', 10000)
-        exp_input.value = state['exposure_us']
-        exp_min, exp_max = result['exposure_limits']
-        state['exp_min'], state['exp_max'] = exp_min, exp_max
-        exp_input.min, exp_input.max = exp_min, exp_max
-        exp_input.update()
-        exp_range_label.set_text(f'{exp_min:.0f}–{exp_max:.0f}')
-
-        gain_info = result['gain_info']
-        state['gain_db'] = float(gain_info.get('value', 0))
-        state['gain_step'] = gain_info.get('step', 0.1)
-        state['gain_min'] = gain_info.get('min', 0)
-        state['gain_max'] = gain_info.get('max', 30)
-        gain_input.value = state['gain_db']
-        gain_input.min, gain_input.max = state['gain_min'], state['gain_max']
-        step = state['gain_step']
-        gain_input.precision = 0 if step >= 1 else 1
-        gain_input.format = '%d' if step >= 1 else '%.1f'
-        gain_input._props['step'] = step
-        gain_input.update()
-
-        roi_data = result['roi']
-        roi_x.value = roi_data['offset_x'] + roi_data['width'] // 2
-        roi_y.value = roi_data['offset_y'] + roi_data['height'] // 2
-        roi_w.value = roi_data['width']
-        roi_h.value = roi_data['height']
-        formats = result['formats']
-        pf_select.set_options({item['symbolic']: item['symbolic'] for item in formats},
-                              value=st.pixel_format)
-
-        readout_cfgs = result['readout_configs']
-        state['_rc_map'] = {}
-        if readout_cfgs:
-            rc_labels = []
-            for config in readout_cfgs:
-                label = (f"{config['speed_name']} | {config['gain_name']} | "
-                         f"{config['bit_depth']}-bit")
-                rc_labels.append(label)
-                state['_rc_map'][label] = config
-            current = result['current_readout']
+    def _sync_page_camera_controls():
+        if getattr(page_client, '_deleted', False):
+            return
+        state_name = state.get('connection_state', 'disconnected')
+        enabled = state_name == 'connected' and not operation_lock.locked()
+        connection = (state_name, enabled, state.get('connection_error'))
+        if connection != page_seen['connection']:
+            connection_badge.set_text(state_name.title())
+            connection_badge._props['color'] = {
+                'connected': 'positive', 'demo': 'info', 'disconnected': 'negative',
+            }.get(state_name, 'warning')
+            connection_badge.update()
+            _set_camera_controls_enabled(enabled)
+            page_seen['connection'] = connection
+        revision = state.get('_hardware_revision', 0)
+        configuration = state.get('_hardware_configuration')
+        if revision != page_seen['hardware'] and configuration and not operation_lock.locked():
+            status = configuration['status']
+            exp_input.min, exp_input.max = configuration['exposure_limits']
+            exp_input.value = state['exposure_us']
+            exp_input.update()
+            exp_range_label.set_text(f'{exp_input.min:.0f}–{exp_input.max:.0f}')
+            gain = configuration['gain_info']
+            state['gain_min'], state['gain_max'] = gain.get('min', 0), gain.get('max', 30)
+            state['gain_step'] = gain.get('step', 0.1)
+            gain_input.min, gain_input.max = state['gain_min'], state['gain_max']
+            gain_input.value = state['gain_db']
+            gain_input.precision = 0 if state['gain_step'] >= 1 else 1
+            gain_input.format = '%d' if state['gain_step'] >= 1 else '%.1f'
+            gain_input._props['step'] = state['gain_step']
+            gain_input.update()
+            roi_x.value = status.offset_x + status.width // 2
+            roi_y.value = status.offset_y + status.height // 2
+            roi_w.value, roi_h.value = status.width, status.height
+            pf_select.set_options({item['symbolic']: item['symbolic']
+                                   for item in configuration['formats']}, value=status.pixel_format)
+            state['_thresh_max'] = max_value_for_bit_depth(state.get('_bit_depth') or 8)
+            threshold_input.max = state['_thresh_max']
+            threshold_input.update()
+            state['_readout_configs'] = configuration['readout_configs']
+            state['_rc_map'] = {
+                f"{item['speed_name']} | {item['gain_name']} | {item['bit_depth']}-bit": item
+                for item in configuration['readout_configs']
+            }
+            current = configuration['current_readout']
             current_label = (f"{current.get('speed_name', '')} | "
-                             f"{current.get('gain_name', '')} | "
-                             f"{current.get('bit_depth', '')}-bit")
-            readout_select.set_options(
-                rc_labels,
-                value=current_label if current_label in rc_labels else rc_labels[0],
-            )
-            readout_label.set_visibility(True)
-            readout_select.set_visibility(True)
-        else:
-            readout_label.set_visibility(False)
-            readout_select.set_visibility(False)
+                             f"{current.get('gain_name', '')} | {current.get('bit_depth', '')}-bit")
+            if state['_rc_map']:
+                readout_select.set_options(list(state['_rc_map']),
+                    value=current_label if current_label in state['_rc_map'] else next(iter(state['_rc_map'])))
+            readout_label.set_visibility(bool(state['_rc_map']))
+            readout_select.set_visibility(bool(state['_rc_map']))
+            page_seen['hardware'] = revision
+            _set_camera_controls_enabled(enabled)
+        units = (state.get('pixel_size_um'), state.get('display_unit', 'px'))
+        if units != page_seen['units']:
+            pitch, unit = units
+            if not valid_pixel_pitch(pitch):
+                unit = state['display_unit'] = 'px'
+            pixel_size_input.value = pitch
+            unit_select.set_options(['px', 'µm', 'mm'] if valid_pixel_pitch(pitch) else ['px'],
+                                    value='µm' if unit == 'um' else unit)
+            page_seen['units'] = (pitch, unit)
+        reference = repr(state.get('_snap'))
+        if reference != page_seen['reference']:
+            _restore_reference_widgets(None)
+            page_seen['reference'] = reference
+        bg_status.set_text(_background_status_text())
+        for sequence, message, kind in list(session.notifications):
+            if sequence > page_seen['notification']:
+                with page_client:
+                    ui.notify(message, type=kind)
+                page_seen['notification'] = sequence
 
-        if not snapshot or camera_changed:
-            pixel_size = PIXEL_SIZE_UM.get(st.device_model)
-            if pixel_size is not None:
-                state['pixel_size_um'] = pixel_size
-                state['display_unit'] = 'um'
-                pixel_size_input.value = pixel_size
-                unit_select.value = 'µm'
-            else:
-                state['pixel_size_um'] = 2.4
-                state['display_unit'] = 'px'
-                pixel_size_input.value = 2.4
-                unit_select.value = 'px'
-
-        state['_camera_profile'] = {
-            'roi': state['_roi'], 'pixel_format': st.pixel_format,
-            'bit_depth': state['_bit_depth'],
-            'readout_config': result['current_readout'],
-        }
-        status_text = (f"[{st.backend}] {st.device_model} | {st.width}x{st.height} | "
-                       f"{st.pixel_format} | {st.transport}")
-        _set_connection_state('connected', status_text)
-        state['_frame_count'] = 0
-        state['_fps_start'] = time.time()
+    def _apply_connected_camera(device, result, snapshot=None, *,
+                                camera_changed=False, restored_from_cache=False):
+        cleared, restored = session.apply_connection(
+            device, result, snapshot, PIXEL_SIZE_UM,
+            camera_changed=camera_changed, restored_from_cache=restored_from_cache)
+        status = result['status']
+        text = (f"[{status.backend}] {status.device_model} | {status.width}x{status.height} | "
+                f"{status.pixel_format} | {status.transport}")
+        _set_connection_state('connected', text)
+        session.invalidate()
+        _sync_page_camera_controls()
         _update_device_options(state.get('_devices', []), device.stable_id)
-        if device.stable_id is None and _device_label(device) in device_map:
-            device_select.value = _device_label(device)
-            reconnect_button.enable()
-        print(f'Camera ready: {st.device_model}  S/N:{st.device_serial}  '
-              f'{st.width}x{st.height}  {st.pixel_format}  {st.transport}')
+        print(f'Camera ready: {status.device_model} S/N:{status.device_serial} '
+              f'{status.width}x{status.height} {status.pixel_format} {status.transport}')
         if result['warnings']:
-            _notify('Connected with restore warnings: ' + '; '.join(result['warnings']),
-                    type='warning')
+            _notify('Connected with restore warnings: ' + '; '.join(result['warnings']), type='warning')
         if restored_from_cache:
-            target_id = device.stable_id or 'unavailable'
-            restored_text = ', '.join(restored) if restored else 'none'
-            cleared_text = ', '.join(cleared) if cleared else 'none'
-            _camera_log(
-                f'manual camera state restore: target={target_id}; '
-                f'restored={restored_text}; '
-                f'cleared={cleared_text}')
+            _camera_log(f'manual camera state restore: target={device.stable_id}; '
+                        f'restored={", ".join(restored) or "none"}; '
+                        f'cleared={", ".join(cleared) or "none"}')
             warning = camera_state_restore_warning(restored, cleared)
             if warning:
                 _notify(warning, type='warning')
@@ -2418,8 +2199,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             async with operation_lock:
                 old_manager = state.get('mgr')
                 state['mgr'] = None
-                await run.io_bound(_safe_close, old_manager)
-                result = await run.io_bound(
+                await session.run_io(_safe_close, old_manager)
+                result = await session.run_io(
                     _open_camera, device, target_snapshot)
             _apply_connected_camera(
                 device, result, target_snapshot,
@@ -2438,7 +2219,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             failed_manager = result.get('manager') if result else state.get('mgr')
             if failed_manager is not None:
                 state['mgr'] = None
-                await run.io_bound(_safe_close, failed_manager)
+                await session.run_io(_safe_close, failed_manager)
             _camera_log(f'manual reconnect failed: {exc}')
             _set_connection_state(
                 'disconnected', str(exc),
@@ -2460,7 +2241,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             async with operation_lock:
                 old_manager = state.get('mgr')
                 state['mgr'] = None
-                await run.io_bound(_safe_close, old_manager)
+                await session.run_io(_safe_close, old_manager)
             _set_connection_state(
                 'disconnected', 'camera has no stable serial number or MAC',
                 'Camera disconnected; automatic reconnect is unavailable for this device',
@@ -2480,7 +2261,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             async with operation_lock:
                 old_manager = state.get('mgr')
                 state['mgr'] = None
-                await run.io_bound(_safe_close, old_manager)
+                await session.run_io(_safe_close, old_manager)
             _camera_log('stale camera handle closed')
             previous_delay = 0.0
             last_error = reason
@@ -2519,9 +2300,9 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                         f'original camera found at [{device.backend}] index '
                         f'{device.index}; opening')
                     async with operation_lock:
-                        result = await run.io_bound(_open_camera, device, snapshot)
+                        result = await session.run_io(_open_camera, device, snapshot)
                     if generation != state.get('_recovery_generation'):
-                        await run.io_bound(_safe_close, result['manager'])
+                        await session.run_io(_safe_close, result['manager'])
                         return
                     _apply_connected_camera(device, result, snapshot)
                     _camera_log(
@@ -2534,7 +2315,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                                       state.get('mgr'))
                     if failed_manager is not None:
                         state['mgr'] = None
-                        await run.io_bound(_safe_close, failed_manager)
+                        await session.run_io(_safe_close, failed_manager)
                     last_error = str(exc)
                     _camera_log(
                         f'automatic reconnect attempt {attempt}/{total_attempts} '
@@ -2595,32 +2376,11 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         task.add_done_callback(_recovery_done)
 
     state['_check_camera_health'] = _check_camera_health
-    health_timer = ui.timer(1.0, _check_camera_health)
+    # A single application timer is registered in main, never per page.
 
-    # Populate camera-specific controls for the manager opened at startup.
-    initial_manager = state.get('mgr')
-    initial_device = state.get('_current_device_info')
-    if initial_manager is not None and initial_device is not None:
-        try:
-            initial_status = initial_manager.get_status()
-            initial_result = {
-                'manager': initial_manager,
-                'status': initial_status,
-                'roi': initial_manager.get_roi(),
-                'formats': initial_manager.get_supported_pixel_formats(),
-                'readout_configs': initial_manager.get_supported_readout_configs(),
-                'current_readout': initial_manager.get_readout_config(),
-                'exposure_limits': initial_manager.get_exposure_limits(),
-                'gain_info': initial_manager.get_gain_info(),
-                'reference_compatible': True,
-                'background_compatible': True,
-                'warnings': [],
-            }
-            initial_snapshot = _make_reconnect_snapshot()
-            _apply_connected_camera(initial_device, initial_result, initial_snapshot)
-        except Exception as exc:
-            print(f'Failed to initialise camera controls: {exc}')
-            _set_connection_state('connected', state.get('status_text', 'Connected'))
+    # A new page observes the existing session without mutating hardware or averages.
+    if state.get('_hardware_configuration'):
+        _sync_page_camera_controls()
     else:
         _set_camera_controls_enabled(False)
 
@@ -2639,7 +2399,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             async with operation_lock:
                 if manager is not state.get('mgr'):
                     raise RuntimeError('camera changed before exposure write')
-                actual = await run.io_bound(
+                actual = await session.run_io(
                     manager.set_exposure,
                     float(v),
                 )
@@ -2679,8 +2439,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             async with operation_lock:
                 if manager is not state.get('mgr'):
                     raise RuntimeError('camera changed before gain write')
-                await run.io_bound(manager.set_gain, v)
-                actual = await run.io_bound(manager.get_gain)
+                await session.run_io(manager.set_gain, v)
+                actual = await session.run_io(manager.get_gain)
             state['gain_db'] = float(actual)
             gain_input.value = state['gain_db']
             if not math.isclose(
@@ -2706,7 +2466,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
 
     def _format_delta_overlay_text(result, snap):
         unit = state.get('display_unit', 'px')
-        factor = state.get('pixel_size_um', 2.4)
+        factor = state.get('pixel_size_um')
         unit_label = 'µm' if unit == 'um' else unit
 
         def _conv(val_px):
@@ -2756,35 +2516,44 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         dy = result.centroid_y - snap['centroid_y']
         return f'ΔXY {_conv(dx):+.1f}, {_conv(dy):+.1f} {unit_label}'
 
-    def _save_config():
-        mgr = state.get('mgr')
-        if not mgr:
+    async def _save_config():
+        manager = state.get('mgr')
+        if manager is None:
             return
         try:
-            path = _save_camera_config(mgr)
+            async with operation_lock:
+                if manager is not state.get('mgr'):
+                    raise RuntimeError('Camera changed before config save')
+                path = await session.run_io(_save_camera_config, manager)
+            _notify(f'Config saved to {path.relative_to(PROJECT_ROOT)}', type='positive')
         except Exception as exc:
-            print(f'[config] save failed: {exc}', flush=True)
-            ui.notify('Config save failed; see terminal for details',
-                      type='negative')
-            return
-        ui.notify(f'Config saved to {path.relative_to(PROJECT_ROOT)}',
-                  type='positive')
+            _camera_log(f'Config save failed: {exc}')
+            _notify('Config save failed; see terminal', type='negative')
 
-    def _load_config():
-        mgr = state.get('mgr')
-        if not mgr:
+    async def _load_config():
+        manager = state.get('mgr')
+        if manager is None:
             return
+        before = _make_reconnect_snapshot()
         try:
-            path = _load_camera_config(mgr)
+            async with operation_lock:
+                if manager is not state.get('mgr'):
+                    raise RuntimeError('Camera changed before config load')
+                path = await session.run_io(_load_camera_config, manager)
+            _notify(f'Config loaded from {path.relative_to(PROJECT_ROOT)}', type='positive')
         except Exception as exc:
-            print(f'[config] load failed: {exc}', flush=True)
-            ui.notify('Config load failed; see terminal for details',
-                      type='negative')
-            return
-        _mark_background_stale('camera config load')
-        _reset_average_statistics()
-        ui.notify(f'Config loaded from {path.relative_to(PROJECT_ROOT)}',
-                  type='positive')
+            _camera_log(f'Config load failed: {exc}')
+            _notify('Config load failed; actual settings re-read. See terminal.', type='negative')
+        finally:
+            # Readback is performed by the operation context even after partial failure.
+            _mark_background_stale('camera config load')
+            actual = state.get('_hardware_configuration')
+            if actual and not camera_reference_snapshot_compatible(before, actual['status']):
+                state['_snap'] = None
+                _restore_reference_widgets(None)
+            session.invalidate()
+
+    state['_load_config'] = _load_config
 
     exp_input.on('blur', on_exp_input)
     gain_input.on('blur', on_gain_input)
@@ -2794,39 +2563,26 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
     # ==================================================================
 
     def update_loop():
+        _sync_page_camera_controls()
         # Track UI refresh rate (exponential moving average)
         now = time.time()
-        last_ui = state.get('_last_ui_time')
+        last_ui = page_state.get('_last_ui_time')
         if last_ui is not None:
             dt = now - last_ui
             if dt > 0:
                 alpha = 0.3
-                prev = state.get('_ui_fps', 0.0)
+                prev = page_state.get('_ui_fps', 0.0)
                 inst = 1.0 / dt
-                state['_ui_fps'] = alpha * inst + (1 - alpha) * prev if prev > 0 else inst
-        state['_last_ui_time'] = now
+                page_state['_ui_fps'] = alpha * inst + (1 - alpha) * prev if prev > 0 else inst
+        page_state['_last_ui_time'] = now
 
-        # Read latest analysis result from background thread
-        if state['demo']:
-            average_reset_generation = state.get(
-                '_average_reset_generation', 0
-            )
-            result = demo_frame()
-            state['_demo_average_sequence'] = (
-                state.get('_demo_average_sequence', 0) + 1
-            )
-            _record_average_result(
-                ('demo', state['_demo_average_sequence']),
-                result,
-                average_reset_generation,
-            )
-        else:
-            result = state.get('_latest_result')
+        publication = session.latest_analysis()
+        result = publication.result if publication is not None else None
         update_fps()
 
         fps_label.set_text(f'Cam: {state["fps"]:.1f} fps')
-        ui_fps_label.set_text(f'UI: {state.get("_ui_fps", 0):.1f}')
-        plot_fps_label.set_text(f'Plot: {state.get("_plot_fps", 0):.1f}')
+        ui_fps_label.set_text(f'UI: {page_state.get("_ui_fps", 0):.1f}')
+        plot_fps_label.set_text(f'Plot: {page_state.get("_plot_fps", 0):.1f}')
         live_warning_result = (
             result
             if state['demo']
@@ -2859,10 +2615,15 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             ui.notify(message, type=notification_type)
         if state.pop('_bg_status_dirty', False):
             bg_status.set_text(_background_status_text())
-        status_label.set_text(state['status_text'])
+        detail = state['status_text']
+        if state.get('_analysis_error'):
+            detail += ' | Analysis failed; retrying on new frames. See terminal.'
+        if publication is None:
+            detail += ' | Measurements unavailable; image and plots may be stale'
+        status_label.set_text(detail)
 
         average_enabled = state.get('average_enabled', False)
-        average_snapshot = state.get('_average_snapshot')
+        average_snapshot = publication.statistics if publication is not None else None
         average_badge.set_visibility(average_enabled)
         if average_enabled:
             sample_count = (
@@ -2874,9 +2635,14 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             )
 
         if result is None:
+            for label in results_labels.values():
+                label.set_text('—')
+            for key in ('dx', 'dy', 'dsz_maj', 'dsz_min', 'dtheta'):
+                align_labels[key].set_text('—')
+            beam_image.set_content('')
             state['_presented_result'] = None
-            state['_cursor_frame_pixel'] = None
-            state['_cursor_display_geometry'] = None
+            page_state['_cursor_frame_pixel'] = None
+            page_state['_cursor_display_geometry'] = None
             _set_cursor_readout_labels(None, None)
             return
         if average_enabled and average_snapshot is not None:
@@ -2886,17 +2652,17 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         # Downscale frame for display
         frame = result.frame
         if frame is None:
-            state['_cursor_frame_pixel'] = None
-            state['_cursor_display_geometry'] = None
+            page_state['_cursor_frame_pixel'] = None
+            page_state['_cursor_display_geometry'] = None
             _set_cursor_readout_labels(None, None)
             return
         # Fit within both width and height limits — choose the tighter constraint
         import cv2
-        max_w = state.get('_display_max_w')
-        max_h = state.get('_display_max_h')
+        max_w = page_state.get('_display_max_w')
+        max_h = page_state.get('_display_max_h')
         if max_w is None or max_h is None:
-            state['_cursor_frame_pixel'] = None
-            state['_cursor_display_geometry'] = None
+            page_state['_cursor_frame_pixel'] = None
+            page_state['_cursor_display_geometry'] = None
             _set_cursor_readout_labels(None, None)
             return  # measurement not done yet — show nothing
         h, w = frame.shape
@@ -2911,16 +2677,16 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         ds_h, ds_w = ds.shape[:2]
 
         display_geometry = (ds_w, ds_h, w, h)
-        if display_geometry != state.get('_cursor_display_geometry'):
-            state['_cursor_frame_pixel'] = None
-        state['_cursor_display_geometry'] = display_geometry
+        if display_geometry != page_state.get('_cursor_display_geometry'):
+            page_state['_cursor_frame_pixel'] = None
+        page_state['_cursor_display_geometry'] = display_geometry
 
         cursor_readout_enabled = (
             state['demo']
             or state.get('connection_state') == 'connected'
         )
         if cursor_readout_enabled:
-            cursor_frame_pixel = state.get('_cursor_frame_pixel')
+            cursor_frame_pixel = page_state.get('_cursor_frame_pixel')
             cursor_raw_value = _sample_raw_frame_pixel_value(
                 frame, cursor_frame_pixel
             )
@@ -2929,7 +2695,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 cursor_raw_value,
             )
         else:
-            state['_cursor_frame_pixel'] = None
+            page_state['_cursor_frame_pixel'] = None
             _set_cursor_readout_labels(None, None)
 
         # Scale analysis coordinates to display size
@@ -3006,7 +2772,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         # Update Results values separately from their visual field labels.
         r = result
         unit = state.get('display_unit', 'px')
-        factor = state.get('pixel_size_um', 2.4)
+        factor = state.get('pixel_size_um')
         unit_label = 'µm' if unit == 'um' else unit
         def _conv(val_px):
             return _convert_pixels_to_display_unit(val_px, unit, factor)
@@ -3166,7 +2932,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
     def update_plots():
         if _plot_running[0]:
             return  # skip if previous plot update still in progress
-        result = state.get('_latest_result') if not state['demo'] else demo_frame()
+        publication = session.latest_analysis()
+        result = publication.result if publication is not None else None
         if result is None:
             return
         _plot_running[0] = True
@@ -3174,7 +2941,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         def _render():
             try:
                 unit = state.get('display_unit', 'px')
-                ps = state.get('pixel_size_um', 2.4)
+                ps = state.get('pixel_size_um')
                 if unit == 'px':
                     pf = 1.0
                     plabel = 'px'
@@ -3188,16 +2955,33 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 _update_histogram(result, hist_plot)
                 # Track plot FPS
                 dt = time.time() - _plot_start
-                prev = state.get('_plot_fps', 0.0)
+                prev = page_state.get('_plot_fps', 0.0)
                 if dt > 0:
-                    state['_plot_fps'] = 0.3 / dt + 0.7 * prev if prev > 0 else 1.0 / dt
+                    page_state['_plot_fps'] = 0.3 / dt + 0.7 * prev if prev > 0 else 1.0 / dt
             finally:
                 _plot_running[0] = False
         _thr.Thread(target=_render, daemon=True).start()
 
     plot_timer = ui.timer(0.35, update_plots)  # fire often, _plot_running skips overlap
 
-    # Auto-scale: _display_max_w/h set by on_connect JS measurement
+    async def measure_page():
+        if getattr(page_client, '_deleted', False):
+            return
+        try:
+            rect = await page_client.run_javascript(
+                'const el = document.querySelector(".q-splitter__before");'
+                '({w: (el ? el.getBoundingClientRect().width : 950) * 0.95,'
+                'h: window.innerHeight - 100})', timeout=8.0)
+            if rect and rect['w'] > 0 and rect['h'] > 0:
+                page_state['_display_max_w'] = max(200, min(int(rect['w']), 4000))
+                page_state['_display_max_h'] = max(200, min(int(rect['h']), 4000))
+        except Exception as exc:
+            if not getattr(page_client, '_deleted', False):
+                print(f'Panel measurement failed; using page fallback: {exc}', flush=True)
+
+    # Each browser viewport owns its display geometry; refresh never resets analysis.
+    page_client.on_connect(measure_page)
+
 
 
 def _update_histogram(result, hist_plot):
@@ -3382,35 +3166,33 @@ def main():
         'mgr': None,
         'demo': demo,
         'camera_index': camera_index,
-        '_panel_measured': False,
         '_cleanup_done': False,
     }
+
+    application_session = get_camera_session(shared)
 
     def cleanup_camera():
         if shared.get('_cleanup_done'):
             return
-        shared['_cleanup_done'] = True
         shared['_running'] = False
         shared['_recovery_generation'] = shared.get('_recovery_generation', 0) + 1
-        recovery_task = shared.get('_recovery_task')
-        if recovery_task is not None and not recovery_task.done():
-            recovery_task.cancel()
-        mgr = shared.get('mgr')
-        if mgr:
-            try:
-                mgr.stop_streaming()
-            except Exception as e:
-                print(f'Camera stop failed during shutdown: {e}')
-            try:
-                mgr.close()
-            except Exception as e:
-                print(f'Camera close failed during shutdown: {e}')
-            shared['mgr'] = None
+        # Do not cancel an in-flight SDK operation and release its ownership.
+        if application_session.operation_lock.locked():
+            print('Shutdown deferred: camera operation is still running', flush=True)
+            return
+        try:
+            application_session.analysis.stop()
+            application_session.close_camera(shared.get('mgr'))
+        except Exception as exc:
+            print(f'Shutdown could not confirm stop; SDK remains owned: {exc}', flush=True)
+            return
+        shared['mgr'] = None
+        shared['_cleanup_done'] = True
         for name in available_backends():
             try:
                 get_camera_class(name).finalize_sdk()
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f'SDK finalization failed: {exc}', flush=True)
 
     atexit.register(cleanup_camera)
 
@@ -3422,6 +3204,7 @@ def main():
     @app.on_startup
     def init_camera():
         """Open camera once at server startup — multi-backend."""
+        application_session.analysis.start()
         if demo:
             return
         # Init all available SDKs
@@ -3458,6 +3241,8 @@ def main():
             shared['connection_state'] = 'connected'
             shared['connection_error'] = ''
             st = mgr.get_status()
+            application_session.apply_connection(
+                d, read_camera_configuration(mgr), None, PIXEL_SIZE_UM)
             shared['status_text'] = (
                 f"[{st.backend}] {st.device_model} | {st.width}x{st.height} | "
                 f"{st.pixel_format} | {st.transport}")
@@ -3465,9 +3250,9 @@ def main():
         except Exception as exc:
             print(f'Camera startup failed: {exc}')
             try:
-                mgr.close()
-            except Exception:
-                pass
+                application_session.close_camera(mgr)
+            except Exception as close_error:
+                print(f'Camera retained after startup failure: {close_error}', flush=True)
             shared['mgr'] = None
             shared['_current_device_id'] = d.stable_id
             shared['_current_device_info'] = d
@@ -3475,47 +3260,23 @@ def main():
             shared['connection_error'] = str(exc)
             shared['status_text'] = f'Disconnected: {exc}'
 
+    from nicegui.timer import Timer as ApplicationTimer
+
+    def monitor_camera():
+        callback = shared.get('_check_camera_health')
+        if callback and shared.get('_running', True):
+            callback()
+
+    shared['_health_timer'] = ApplicationTimer(1.0, monitor_camera)
+
     @app.on_shutdown
-    def shutdown():
+    async def shutdown():
+        shared['_running'] = False
+        shared['_recovery_generation'] = shared.get('_recovery_generation', 0) + 1
+        # Await native work before closing its handle or finalizing the SDK.
+        async with application_session.operation_lock:
+            pass
         cleanup_camera()
-
-    @app.on_connect
-    async def on_connect(client):
-        if shared.get('_panel_measured'):
-            return  # already measured — skip (NiceGUI fires twice: HTTP + WS)
-        # Wait for page to render, then measure the actual image container
-        await asyncio.sleep(1.5)  # wait for page layout to settle
-        # QSplitter reports correct width; height from viewport minus header/status
-        js = ('const el = document.querySelector(".q-splitter__before");'
-              'const w = (el ? el.getBoundingClientRect().width : 800) * 0.95;'
-              'const h = window.innerHeight - 100;'
-              'JSON.stringify({w:w, h:h})')
-        try:
-            result = await client.run_javascript(js, timeout=8.0)
-            if result and result != 'null':
-                import json
-                rect = json.loads(result)
-                pw, ph = int(rect['w']), int(rect['h'])
-                if pw > 0 and ph > 0:
-                    shared['_panel_w'] = pw
-                    shared['_panel_h'] = ph
-                    shared['_display_max_w'] = max(400, min(pw, 3000))
-                    shared['_display_max_h'] = max(300, min(ph, 3000))
-                    print(f'Panel: {pw}x{ph} → '
-                          f'display max {shared["_display_max_w"]}x{shared["_display_max_h"]}')
-                else:
-                    _set_fallback()
-            else:
-                _set_fallback()
-        except Exception as e:
-            print(f'Panel measurement failed: {e} — using fallback')
-            _set_fallback()
-        shared['_panel_measured'] = True
-
-    def _set_fallback():
-        shared['_display_max_w'] = 900
-        shared['_display_max_h'] = 700
-        print(f'Panel: using fallback {shared["_display_max_w"]}x{shared["_display_max_h"]}')
 
     @ui.page('/')
     def index():
