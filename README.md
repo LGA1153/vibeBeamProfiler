@@ -129,8 +129,9 @@ For each new camera frame, the live analysis worker performs these steps:
    threshold in absolute ADC counts: values below the threshold become zero.
 7. Calculate centroid, D4σ, horizontal/vertical FWHM, profiles, and optionally
    the 2D Gaussian fit from this thresholded analysis image.
-8. When live analysis was resized, multiply positions and widths by the spatial
-   scale to map them back to raw-frame/ROI pixel coordinates.
+8. Restore signal centers with `(coordinate + 0.5) * axis_scale - 0.5`, using
+   the actual x/y scale separately. Widths retain the existing x-scale conversion;
+   the no-signal sentinel and angle definitions are unchanged.
 9. Display the raw full-resolution frame and build the histogram from that raw
    frame. X/Y profile source currently changes depending on whether analysis was
    resized; see `DATA-001`.

@@ -59,10 +59,21 @@ def analyze_snapshot(frame_snapshot: FrameSnapshot,
     )
     if small is not frame:
         scale_x, scale_y = width / analysis_width, height / analysis_height
-        result.centroid_x *= scale_x
-        result.centroid_y *= scale_x
-        result.gauss_cx *= scale_x
-        result.gauss_cy *= scale_x
+        # Prepared image is retained by analyze_frame until replaced below.
+        has_signal = bool(np.any(result.frame > 0))
+        if has_signal:
+            result.centroid_x = (result.centroid_x + 0.5) * scale_x - 0.5
+            result.centroid_y = (result.centroid_y + 0.5) * scale_y - 0.5
+        else:
+            # Preserve the existing multiplication-only no-signal sentinel.
+            result.centroid_x *= scale_x
+            result.centroid_y *= scale_x
+        if result.gauss_r2 > 0 and result.gauss_wx > 0 and result.gauss_wy > 0:
+            result.gauss_cx = (result.gauss_cx + 0.5) * scale_x - 0.5
+            result.gauss_cy = (result.gauss_cy + 0.5) * scale_y - 0.5
+        else:
+            result.gauss_cx *= scale_x
+            result.gauss_cy *= scale_x
         for name in ('gauss_wx', 'gauss_wy', 'd4sigma_wx', 'd4sigma_wy',
                      'fwhm_x', 'fwhm_y'):
             setattr(result, name, getattr(result, name) * scale_x)

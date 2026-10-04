@@ -108,7 +108,27 @@ class TestAnalysisGeometry(unittest.TestCase):
         snapshot = FrameSnapshot(frame, {'frame_num': 1}, 1, 1, 0)
         return analyze_snapshot(snapshot, AnalysisSettings(max_width=width, **kwargs))
 
+    def test_pixel_center_restoration(self):
+        y, x = np.indices((1024, 1024))
+        frame = (200 * np.exp(-((x - 520) ** 2 + (y - 480) ** 2) / 800)).astype(np.float32)
+        for width in (1024, 512, 256):
+            result = self.analyze(frame, width)
+            self.assertAlmostEqual(result.centroid_x, 520, places=4)
+            self.assertAlmostEqual(result.centroid_y, 480, places=4)
 
+    def test_noninteger_axis_scales_and_gaussian_centers(self):
+        y, x = np.indices((731, 2053))
+        for center_x, center_y in ((1026, 365), (1123.25, 310.75)):
+            frame = (200 * np.exp(-((x - center_x) ** 2 / 1800
+                                    + (y - center_y) ** 2 / 800))).astype(np.float32)
+            for width in (2048, 512, 256):
+                with self.subTest(center=(center_x, center_y), width=width):
+                    result = self.analyze(frame, width, gaussian=True)
+                    self.assertAlmostEqual(result.centroid_x, center_x, delta=0.02)
+                    self.assertAlmostEqual(result.centroid_y, center_y, delta=0.02)
+                    self.assertGreater(result.gauss_r2, 0.99)
+                    self.assertAlmostEqual(result.gauss_cx, center_x, delta=0.03)
+                    self.assertAlmostEqual(result.gauss_cy, center_y, delta=0.03)
 
     def test_thin_roi_and_no_signal_sentinel(self):
         result = self.analyze(np.zeros((4, 5472), dtype=np.float32), 256)
