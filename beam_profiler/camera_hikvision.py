@@ -743,39 +743,42 @@ class HikvisionCamera(BaseCamera):
         }
 
     def set_roi(self, x: int, y: int, width: int, height: int) -> tuple[int, int, int, int]:
-        """Set ROI. Returns (ox, oy, w, h) aligned to camera granularity."""
-        if self._streaming:
-            raise CameraError("Cannot change ROI while streaming.")
+        """Apply a sensor-plane ROI; return only confirmed hardware readback."""
+        if self._streaming or self._thread is not None:
+            raise CameraError("Cannot change ROI before acquisition has stopped")
         if not self._cam:
-            return x, y, width, height
-        # Align to camera granularity only if needed
-        inc_x = (self.get_int_param_range("OffsetX") or {}).get("inc", 1)
-        inc_y = (self.get_int_param_range("OffsetY") or {}).get("inc", 1)
-        inc_w = (self.get_int_param_range("Width") or {}).get("inc", 1)
-        inc_h = (self.get_int_param_range("Height") or {}).get("inc", 1)
-        aligned = False
-        def _align(v, inc):
-            return (v // inc) * inc
-        if inc_x > 1 and x % inc_x:
-            x = _align(x, inc_x); aligned = True
-        if inc_y > 1 and y % inc_y:
-            y = _align(y, inc_y); aligned = True
-        if inc_w > 1 and width % inc_w:
-            width = max(inc_w, _align(width, inc_w)); aligned = True
-        if inc_h > 1 and height % inc_h:
-            height = max(inc_h, _align(height, inc_h)); aligned = True
-        if aligned:
-            # Inform caller via a flag that values were adjusted
-            self._roi_aligned = True
-        # Reset offset to 0 first, then size, then final offset — avoids
-        # intermediate state where offset + width exceeds sensor boundary
-        self.set_int_param("OffsetX", 0)
-        self.set_int_param("OffsetY", 0)
-        self.set_int_param("Width", width)
-        self.set_int_param("Height", height)
-        self.set_int_param("OffsetX", x)
-        self.set_int_param("OffsetY", y)
-        return x, y, width, height
+            raise CameraError("Cannot change ROI while camera is closed")
+        requested = (x, y, width, height)
+        sensor_width, sensor_height = self.get_sensor_size()
+        if x < 0 or y < 0 or width <= 0 or height <= 0:
+            raise CameraError("ROI offsets must be nonnegative and dimensions positive")
+        if x + width > sensor_width or y + height > sensor_height:
+            raise CameraError("ROI exceeds sensor bounds")
+        aligned = []
+        for name, value in zip(('OffsetX', 'OffsetY', 'Width', 'Height'), requested):
+            limits = self.get_int_param_range(name)
+            if limits is None:
+                raise CameraError(f"Cannot read ROI limits for {name}")
+            minimum = limits['min']
+            if value < minimum:
+                raise CameraError(f"{name} must be at least {minimum}")
+            increment = max(1, limits['inc'])
+            actual = value // increment * increment
+            if actual < minimum:
+                raise CameraError(f"Aligned {name} would be below {minimum}")
+            aligned.append(actual)
+        x, y, width, height = aligned
+        for name, value in (('OffsetX', 0), ('OffsetY', 0), ('Width', width),
+                            ('Height', height), ('OffsetX', x), ('OffsetY', y)):
+            if not self.set_int_param(name, value):
+                raise CameraError(f"ROI write rejected: {name}={value}; "
+                                  f"actual ROI={self.get_roi()}")
+        roi = self.get_roi()
+        actual = (roi['offset_x'], roi['offset_y'], roi['width'], roi['height'])
+        if actual[2] <= 0 or actual[3] <= 0:
+            raise CameraError('Cannot read back applied ROI')
+        self._roi_aligned = actual != requested
+        return actual
 
     def get_sensor_size(self) -> tuple[int, int]:
         """Return max sensor (width, height)."""
