@@ -1,5 +1,13 @@
 # Agent Instructions
 
+## Repair continuation
+
+- When continuing the authorized 14-issue repair, read `REPAIR_PLAN.md` and
+  `KNOWN_ISSUES.md`, inspect the working diff, and resume from the recorded
+  checkpoint. Update the plan with verification evidence and the next action
+  after each completed step or before handing work back. Do not infer completion
+  from a chat summary or overwrite pre-existing issue records.
+
 ## Authority and scope
 
 - Treat this local worktree as the source of truth.
