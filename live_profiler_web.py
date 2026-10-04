@@ -1566,36 +1566,48 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
 
                 ui.separator()
 
-                # ====================== Camera + Background (side by side) ===
-                with ui.row().classes('items-start'):
-                    with ui.column().classes('gap-1'):
-                        ui.label('Camera').classes('text-subtitle2 text-bold')
+                # Two shrinkable groups keep long camera limits from wrapping the whole row.
+                with ui.element('div').classes('w-full beam-camera-background').style(
+                    'display: grid; '
+                    'grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); '
+                    'gap: 0.75rem; align-items: start'
+                ):
+                    with ui.column().classes('w-full gap-1').style('min-width: 0'):
                         exp_min = state.get('exp_min', 10)
                         exp_max = state.get('exp_max', 500000)
-                        with ui.row().classes('gap-1 items-center'):
+                        with ui.row().classes('w-full gap-1 items-baseline justify-between'):
+                            ui.label('Camera').classes('text-subtitle2 text-bold')
+                            exp_range_label = ui.label(
+                                f'{exp_min:.0f}–{exp_max:.0f}'
+                            ).classes('text-grey text-caption').style('font-variant-numeric: tabular-nums')
+                        with ui.element('div').classes('w-full').style(
+                            'display: grid; grid-template-columns: minmax(0, 1fr) auto; '
+                            'gap: 0.25rem; align-items: center'
+                        ):
                             exp_input = ui.number('Exp (us)', value=state['exposure_us'],
                                                   min=exp_min, max=exp_max,
-                                                  format='%.0f').classes('w-24')
+                                                  format='%.0f').classes('w-full').style('min-width: 0')
                             camera_controls.append(exp_input)
-                            exp_range_label = ui.label(
-                                f'{exp_min:.0f}–{exp_max:.0f}').classes('text-grey text-caption')
                             auto_exp_btn = ui.button('Auto Exp', icon='tune',
                                                       on_click=auto_expose).props('flat dense')
                             camera_controls.append(auto_exp_btn)
-                    ui.separator().props('vertical')
-                    with ui.column().classes('gap-1'):
-                        ui.label('Background').classes('text-subtitle2 text-bold')
-                        with ui.row().classes('gap-1 items-center'):
+                    with ui.column().classes('w-full gap-1').style('min-width: 0'):
+                        with ui.row().classes('w-full gap-1 items-baseline justify-between'):
+                            ui.label('Background').classes('text-subtitle2 text-bold')
                             bg_status = ui.label('Bg: OFF').classes('text-caption text-grey')
+                        with ui.element('div').classes('w-full').style(
+                            'display: grid; grid-template-columns: auto auto minmax(0, 1fr); '
+                            'gap: 0.25rem; align-items: center'
+                        ):
                             bg_cap_btn = ui.button('Bg', icon='dark_mode',
                                                     on_click=capture_bg).props('flat dense')
                             camera_controls.append(bg_cap_btn)
                             ui.button('Clr', icon='light_mode',
                                       on_click=clear_bg).props('flat dense')
-                            ui.label('Thr:').classes('text-caption text-grey')
                             thresh_max = state.setdefault('_thresh_max', 255)
-                            threshold_input = ui.number(value=state.setdefault('threshold', 0.0),
-                                                        min=0, max=thresh_max, format='%.1f').classes('w-18')
+                            threshold_input = ui.number('Thr:', value=state.setdefault('threshold', 0.0),
+                                                        min=0, max=thresh_max, format='%.1f'
+                                                        ).classes('w-full').style('min-width: 0')
                             def _on_thresh():
                                 value = threshold_input.value
                                 if value is None:

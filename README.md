@@ -252,6 +252,10 @@ coordinates, normalized to `[0°, 180°)`.
 
 **Right panel sections:**
 
+Camera and Background stay side by side at normal workspace widths. Exposure limits
+and background status sit in their own group headers; controls adapt to the available
+width before the groups stack on very narrow panels.
+
 | Section | Controls |
 |---------|----------|
 | **Results** | Metric dropdown (D4σ / FWHM / 1/e²) + unit selector. Displays Centroid, Major/Minor, rotation angle θ, ellipticity, peak, power, and R² (Gaussian fit only). A compact `AVG n/N` badge appears while rolling averaging is enabled. |
