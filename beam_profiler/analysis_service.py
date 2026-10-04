@@ -77,13 +77,12 @@ def analyze_snapshot(frame_snapshot: FrameSnapshot,
         for name in ('gauss_wx', 'gauss_wy', 'd4sigma_wx', 'd4sigma_wy',
                      'fwhm_x', 'fwhm_y'):
             setattr(result, name, getattr(result, name) * scale_x)
-    if small is not frame:
-        x = int(round(np.clip(result.centroid_x, 0, width - 1)))
-        y = int(round(np.clip(result.centroid_y, 0, height - 1)))
-        result.row_profile_y = np.arange(height, dtype=np.float64)
-        result.row_profile_values = frame[:, x].astype(np.float64).copy()
-        result.col_profile_x = np.arange(width, dtype=np.float64)
-        result.col_profile_values = frame[y, :].astype(np.float64).copy()
+    x = int(round(np.clip(result.centroid_x, 0, width - 1)))
+    y = int(round(np.clip(result.centroid_y, 0, height - 1)))
+    result.row_profile_y = np.arange(height, dtype=np.float64)
+    result.row_profile_values = frame[:, x].astype(np.float64).copy()
+    result.col_profile_x = np.arange(width, dtype=np.float64)
+    result.col_profile_values = frame[y, :].astype(np.float64).copy()
     result.frame = frame
     return result
 

@@ -127,14 +127,13 @@ For each new camera frame, the live analysis worker performs these steps:
 6. Calculate `Power (a.u.)` from this pre-threshold, background-subtracted image
    and multiply it by the full/analysis pixel-count ratio. Then apply the user
    threshold in absolute ADC counts: values below the threshold become zero.
-7. Calculate centroid, D4σ, horizontal/vertical FWHM, profiles, and optionally
+7. Calculate centroid, D4σ, horizontal/vertical FWHM, and optionally
    the 2D Gaussian fit from this thresholded analysis image.
 8. Restore signal centers with `(coordinate + 0.5) * axis_scale - 0.5`, using
    the actual x/y scale separately. Widths retain the existing x-scale conversion;
    the no-signal sentinel and angle definitions are unchanged.
-9. Display the raw full-resolution frame and build the histogram from that raw
-   frame. X/Y profile source currently changes depending on whether analysis was
-   resized; see `DATA-001`.
+9. Display the raw frame, its histogram, and raw X/Y slices through the live
+   centroid at every analysis resolution, even when rolling averaging is enabled.
 
 Dark capture requires 10 distinct new frames; timeout fails without averaging cached
 frames. Clear invalidates a pending capture immediately. Background subtraction is
@@ -222,7 +221,7 @@ coordinates, normalized to `[0°, 180°)`.
   multiplied by the full/analysis pixel-count ratio. It is not watts or joules
   and is not normalized for exposure, gain, quantum efficiency, wavelength, or
   repetition rate.
-- The main image and histogram show raw counts even when background subtraction
+- The main image, X/Y profiles, and histogram show raw counts even when background subtraction
   and thresholding affect the reported measurements.
 - Saturation and beam clipping at an ROI/sensor edge can bias every metric,
   especially D4σ. The live status row reports them independently:

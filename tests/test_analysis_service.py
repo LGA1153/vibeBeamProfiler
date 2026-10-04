@@ -137,6 +137,15 @@ class TestAnalysisGeometry(unittest.TestCase):
         self.assertEqual(result.d4sigma_wx, 0)
         self.assertEqual(result.frame.shape, (4, 5472))
 
+    def test_profiles_are_always_raw_at_live_centroid(self):
+        y, x = np.indices((80, 120))
+        frame = (30 + 200 * np.exp(-((x - 60) ** 2 + (y - 40) ** 2) / 50)).astype(np.float32)
+        for width in (120, 60):
+            result = self.analyze(frame, width, threshold=20,
+                                  background=np.full(frame.shape, 30, dtype=np.float32))
+            column, row = round(result.centroid_x), round(result.centroid_y)
+            np.testing.assert_array_equal(result.col_profile_values, frame[row, :])
+            np.testing.assert_array_equal(result.row_profile_values, frame[:, column])
 
 
 if __name__ == '__main__':
