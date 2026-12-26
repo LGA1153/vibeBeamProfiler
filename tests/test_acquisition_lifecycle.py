@@ -4,9 +4,10 @@ from unittest.mock import Mock
 
 import numpy as np
 
-from beam_profiler._camera_base import BaseCamera, CameraError
+from beam_profiler._camera_base import BaseCamera, CameraError, CameraStopError
 from beam_profiler.camera_hikvision import HikvisionCamera
 from beam_profiler.camera_photometrics import PhotometricsCamera
+from beam_profiler.camera_session import get_camera_session
 
 
 class TestFrameSnapshots(unittest.TestCase):
@@ -65,6 +66,32 @@ class TestFrameSnapshots(unittest.TestCase):
 
 
 class TestConfirmedStop(unittest.TestCase):
+    def test_failed_handle_release_keeps_ownership_until_retry(self):
+        for failure in ('MV_CC_CloseDevice', 'MV_CC_DestroyHandle', 'close'):
+            with self.subTest(failure=failure):
+                backend = PhotometricsCamera if failure == 'close' else HikvisionCamera
+                camera = backend.__new__(backend)
+                BaseCamera.__init__(camera)
+                camera._opened = True
+                handle = camera._cam = Mock()
+                handle.MV_CC_CloseDevice.return_value = 0
+                handle.MV_CC_DestroyHandle.return_value = 0
+                if failure == 'close':
+                    handle.close.side_effect = [RuntimeError('busy'), None]
+                else:
+                    getattr(handle, failure).side_effect = [1, 0]
+                session = get_camera_session({'mgr': camera})
+                with self.assertRaises(CameraStopError):
+                    session.close_camera(camera)
+                self.assertIs(camera._cam, handle)
+                self.assertIs(session.retained_manager, camera)
+                self.assertIsNone(session.analysis_job())
+                session.close_camera(None)
+                self.assertIsNone(camera._cam)
+                self.assertIsNone(session.retained_manager)
+                if failure == 'MV_CC_DestroyHandle':
+                    handle.MV_CC_CloseDevice.assert_called_once()
+
     def test_blocked_worker_remains_owned_and_prevents_restart_and_close(self):
         for backend in (HikvisionCamera, PhotometricsCamera):
             with self.subTest(backend=backend.__name__):

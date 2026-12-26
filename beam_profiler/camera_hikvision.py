@@ -282,10 +282,11 @@ class HikvisionCamera(BaseCamera):
         ).contents
         self._device_index = device_index
 
-        self._cam = MvCamera()
-        ret = self._cam.MV_CC_CreateHandle(self._device_info)
+        handle = MvCamera()
+        ret = handle.MV_CC_CreateHandle(self._device_info)
         if ret != 0:
             raise CameraError(f"CreateHandle failed: 0x{ret:08X}")
+        self._cam = handle
         # Try Exclusive first, fall back to Control if device is in use
         for access_mode, mode_name in [(MV_ACCESS_Exclusive, "Exclusive"),
                                         (MV_ACCESS_Control, "Control")]:
@@ -293,8 +294,7 @@ class HikvisionCamera(BaseCamera):
             if ret == 0:
                 break
         else:
-            self._cam.MV_CC_DestroyHandle()
-            self._cam = None
+            self.close()
             raise CameraError(
                 f"OpenDevice failed: 0x{ret:08X}. "
                 f"Device may be in use by another application."
@@ -332,9 +332,16 @@ class HikvisionCamera(BaseCamera):
     def close(self):
         if self._streaming or self._thread is not None:
             self.stop_streaming()
-        if self._cam and self._opened:
-            self._cam.MV_CC_CloseDevice()
-            self._cam.MV_CC_DestroyHandle()
+        if self._cam is not None:
+            if self._opened:
+                ret = self._cam.MV_CC_CloseDevice()
+                if ret != 0:
+                    raise CameraError(f"CloseDevice failed: 0x{ret:08X}")
+                self._opened = False
+            # A failed destroy can be retried without closing a second time.
+            ret = self._cam.MV_CC_DestroyHandle()
+            if ret != 0:
+                raise CameraError(f"DestroyHandle failed: 0x{ret:08X}")
             self._cam = None
         self._opened = False
         self._device_index = -1

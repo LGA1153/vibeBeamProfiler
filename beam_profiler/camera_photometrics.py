@@ -274,8 +274,8 @@ class PhotometricsCamera(BaseCamera):
         if self._cam and self._opened:
             try:
                 self._cam.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                raise CameraError(f"PVCAM close failed: {exc}") from exc
         self._cam = None
         self._opened = False
         self._device_index = -1

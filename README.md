@@ -249,6 +249,7 @@ coordinates, normalized to `[0°, 180°)`.
 **Header bar:** Camera selector (brand, index, serial) + Refresh · Reconnect · connection status · Settings toggle · Quit
 
 - **Refresh** rescans every installed camera backend without interrupting a healthy stream. Enumeration failures are reported separately from an empty device list.
+- If a handle cannot be released, the app keeps it and blocks new opens until release succeeds.
 - **Quit** shuts down the shared server even if the browser closes at the same time.
 - If acquisition stops or repeated SDK errors occur, the app rescans and reconnects the same serial-number/MAC camera at 0, 5, 15, 30, and 60 seconds. It never silently switches to another camera. Detection and every recovery attempt are logged to the shell.
 - After five failures, the status remains **Disconnected** and manual Refresh/Reconnect stays available. Starting with no camera also remains recoverable; it no longer forces Demo mode.
