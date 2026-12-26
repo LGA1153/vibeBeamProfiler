@@ -78,9 +78,6 @@ python live_profiler_web.py --native
 
 ## 计算定义与处理流程
 
-本节区分预期的测量契约与当前实现。已知偏差记录在
-[KNOWN_ISSUES.md](KNOWN_ISSUES.md) 中，文档不会隐藏这些偏差。
-
 ### 数据、坐标与单位
 
 - 相机帧是二维 ADC counts 数组。受支持的 MVS 单色格式会保留原生计数值，
@@ -304,7 +301,6 @@ beam_profiler/               # 核心库
 tests/                       # 标准库 unittest 测试
 live_profiler_web.py         # NiceGUI 浏览器端光束分析仪（主入口）
 AGENTS.md                    # 仅供编码代理使用的仓库契约
-KNOWN_ISSUES.md              # 已确认偏差；不是自动待办列表
 runtime/                     # 被忽略的本地配置、采集、导出与日志
 ```
 

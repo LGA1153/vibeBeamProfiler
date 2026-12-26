@@ -1,13 +1,5 @@
 # Agent Instructions
 
-## Repair continuation
-
-- When continuing the authorized 14-issue repair, read `REPAIR_PLAN.md` and
-  `KNOWN_ISSUES.md`, inspect the working diff, and resume from the recorded
-  checkpoint. Update the plan with verification evidence and the next action
-  after each completed step or before handing work back. Do not infer completion
-  from a chat summary or overwrite pre-existing issue records.
-
 ## Authority and scope
 
 - Treat this local worktree as the source of truth.
@@ -16,8 +8,7 @@
 - Preserve user changes and unrelated dirty-worktree state.
 - Do not create commits unless requested. If commits are requested, keep one
   coherent bug or feature in each commit.
-- Do not invent product work or advance items from `KNOWN_ISSUES.md` without an
-  explicit user request.
+- Keep product changes within the scope of the user's request.
 - In Plan mode, inspect, reproduce, diagnose, and specify only. Modify files only
   after the environment enters an execution mode.
 
@@ -124,8 +115,8 @@
   showing values while stating that they may be unreliable.
 - Color/Bayer cameras are best-effort. Conversion to one channel requires a
   warning that sampling and spectral response can affect results.
-- These are target contracts, not proof of current behavior. Check
-  `KNOWN_ISSUES.md` before changing calculations or documenting results.
+- Verify current behavior against the implementation and tests before changing
+  calculations or documenting results.
 - Never change a numerical definition incidentally. State the old and new
   meanings in the plan and obtain approval for the dedicated change.
 

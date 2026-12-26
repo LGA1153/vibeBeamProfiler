@@ -81,10 +81,6 @@ automatically unless `--port` is specified.
 
 ## Calculation definitions and processing pipeline
 
-This section distinguishes the intended measurement contract from the current
-implementation. Known deviations are tracked in [KNOWN_ISSUES.md](KNOWN_ISSUES.md)
-and are not hidden by the documentation.
-
 ### Data, coordinates, and units
 
 - A camera frame is a 2D array of ADC counts. Supported MVS monochrome formats
@@ -351,7 +347,6 @@ beam_profiler/               # Core library
 tests/                       # Standard-library unittest suite
 live_profiler_web.py         # NiceGUI browser-based profiler (primary UI)
 AGENTS.md                    # Agent-only repository contract
-KNOWN_ISSUES.md              # Confirmed gaps; not an autonomous backlog
 runtime/                     # Ignored local configs, captures, exports, logs
 ```
 
