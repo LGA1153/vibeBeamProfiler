@@ -78,10 +78,11 @@ class PlotFigures:
                 signal.set_data(positions * units.convert(1), values)
             else:
                 signal.set_data([], [])
-            marker.set_visible(present)
+            valid = present and result.integration.accepted
+            marker.set_visible(valid)
             marker.set_xdata([units.convert(center)] * 2)
             for line, edge in ((left, center - fwhm / 2), (right, center + fwhm / 2)):
-                line.set_visible(present and fwhm > 0)
+                line.set_visible(valid and fwhm > 0)
                 line.set_xdata([units.convert(edge)] * 2)
             axis.set_xlabel(units.label, fontsize=9)
             axis.relim(visible_only=True)

@@ -19,7 +19,7 @@ class TestReadouts(unittest.TestCase):
     def setUp(self):
         frame = np.zeros((16, 32), dtype=np.float32)
         self.raw = FrameSnapshot(frame, {}, 1, 1, 0)
-        self.empty = analyze_snapshot(self.raw, AnalysisSettings(gaussian=True))
+        self.empty = analyze_snapshot(self.raw, AnalysisSettings(gaussian=True, adaptive=False))
         self.measured = replace(
             self.empty, centroid_x=10, centroid_y=7, d4sigma_wx=12, d4sigma_wy=6,
             d4sigma_theta=math.radians(-5), fwhm_x=4.5, fwhm_y=3.5, gauss_wx=7,

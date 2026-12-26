@@ -1,506 +1,486 @@
 # VibeBeamProfiler
 
-Low-cost laser beam profiler using industrial cameras. Real-time 2D Gaussian
-fit, D4σ width, alignment overlay, and dark-frame subtraction — all in a
-browser. Handy optics lab companion, not a metrology instrument.
+用低成本工业相机充当实验室光束分析仪。浏览器 GUI，实时高斯拟合、D4σ 宽度、
+光斑对准、本底扣除。实用工具，非计量设备。
 
-> **Note:** The beam metrics (D4σ, Gaussian fit, FWHM) have not been validated
-> against ISO 11146 or calibrated against a reference. Use them for alignment
-> and relative comparisons, not for certified measurements.
+> **注意：** 所有光束指标（D4σ、高斯拟合、FWHM）未经过 ISO 11146 验证或计量
+> 校准。这些数值适用于光路对准和相对比较，请勿用于认证测量。
 
-Supported cameras: Hikvision USB3/GigE (MVS SDK) · Teledyne Photometrics
-PCIe sCMOS (PVCAM/PyVCAM)
+支持相机：海康威视 USB3/GigE (MVS SDK) · Teledyne Photometrics PCIe sCMOS
+(PVCAM/PyVCAM)
 
-[中文说明](README_zh.md)
+[English](README_en.md)
 
-## Starting on Windows
+## Windows 启动方式
 
-### Using the portable build
+### 拿到便携包
 
-1. [Download the latest Windows x64 build (.7z)](https://github.com/lga1153/vibeBeamProfiler/releases/latest/download/VibeBeamProfiler-windows-x64.7z). On Windows 11 24H2 or later, right-click it and choose **Extract All**. If that option is unavailable, use [7-Zip](https://www.7-zip.org/). Extract to a writable folder and keep `app/` next to the EXE.
-2. Double-click **`VibeBeamProfiler.exe`**. The browser opens automatically and the terminal shows the server status. Python, uv and an internet connection are unnecessary on the receiving machine.
-3. To try synthetic data without a camera, open PowerShell in that folder and run `.\VibeBeamProfiler.exe --demo`. Install the appropriate vendor drivers for real hardware.
+1. [下载最新版 Windows x64 便携包（.7z）](https://github.com/lga1153/vibeBeamProfiler/releases/latest/download/VibeBeamProfiler-windows-x64.7z)。在 Windows 11 24H2 或更高版本中，右键选择“全部解压缩”。如果没有该选项，可用 [7-Zip](https://www.7-zip.org/) 解压。请选择有写入权限的文件夹，保留 EXE 旁的 `app/`。
+2. 双击 **`VibeBeamProfiler.exe`**。浏览器自动打开，终端显示后端状态。无需安装 Python、uv 或联网下载依赖。
+3. 没有相机也可以运行。在解压目录打开 PowerShell，执行 `.\VibeBeamProfiler.exe --demo` 即可观察合成光斑。使用真机前请安装对应的厂商驱动。
 
-If the browser closes, press **O** in the original terminal to reopen the running server.
-Use **Quit** in the browser or **Q** in the dashboard and keep the terminal open until the app exits.
+浏览器意外关闭时，在原终端按 **O** 重新打开，避免重复启动进程。
+退出时用网页 **Quit** 或在状态面板按 **Q**。请保留终端窗口直到程序退出。
 
-### From source
+### 从源码运行
 
-Double-click **`VibeBeamProfiler.cmd`** on Windows. The launcher uses the project's
-`.venv\Scripts\python.exe` if present. Otherwise it uses an installed copy of uv
-to run `uv run --locked`. The first run from source may need internet access.
-Run `uv sync --locked` in the project root after dependency changes.
+在 Windows 上双击 **`VibeBeamProfiler.cmd`**。启动脚本优先使用项目的
+`.venv\Scripts\python.exe`，缺少环境时通过已安装的 uv 执行 `uv run --locked`。
+第一次从源码启动可能需要联网。依赖更新后，在项目根目录执行 `uv sync --locked`。
 
-Development uses Python 3.12 with `pyproject.toml` and `uv.lock`.
-Both `python live_profiler_web.py` and `uv run live_profiler_web.py` remain supported.
+开发环境使用 Python 3.12，依赖由 `pyproject.toml` 和 `uv.lock` 管理。
+原入口 `python live_profiler_web.py` 和 `uv run live_profiler_web.py` 仍然可用。
 
-### Camera SDKs (install only what you need)
+### 相机 SDK（按需安装）
 
-Install the SDK for each camera family you use. Demo and idle mode work without a camera SDK.
-If the console lists a backend as unavailable, check its driver and runtime.
-Hikvision MVS requires both the Python bindings and the 64-bit runtime DLLs.
-After installation, launch from a new terminal to pick up the updated \`PATH\`.
+按相机类型安装所需的 SDK。没有相机 SDK 时也能使用 Demo 或进入空闲界面。
+若控制台显示某个后端不可用，请检查相应驱动和运行库。海康 MVS 的 Python
+绑定和 64 位运行库都要能找到，安装后请在新终端启动，让更新的 `PATH` 生效。
 
-#### Hikvision (MVS SDK)
+#### 海康威视 (MVS SDK)
 
-Download and install [Hikvision MVS](https://www.hikrobotics.com/en/machinevision/service/download/?module=0) for Windows.
-Set the environment variable:
+在 Windows 上下载安装 [海康机器人 MVS](https://www.hikrobotics.com/cn/machinevision/service/download/?module=0)。
+设置环境变量：
 ```
 MVCAM_COMMON_RUNENV=C:\Program Files (x86)\MVS\Development
 ```
-No additional Python package needed (the MVS Python bindings ship with the SDK).
+无需额外 Python 包（MVS Python 绑定随 SDK 一起安装）。
 
 #### Teledyne Photometrics (PVCAM)
 
-1. Install the [PVCAM driver](https://www.teledynevisionsolutions.com/products/pvcam-sdk-amp-driver/)
-2. PyVCAM ships in the portable build. For a source checkout, uv installs it.
+1. 安装 [PVCAM 驱动](https://www.teledynevisionsolutions.com/products/pvcam-sdk-amp-driver/)
+2. 便携包已包含 PyVCAM，源码环境由 uv 安装该包。
 
-The PVCAM runtime DLLs are bundled with the driver; no environment variable needed.
+PVCAM 运行时 DLL 随驱动一起提供，无需设置环境变量。
 
-## Quick start
+## 快速开始
 
-The examples assume an activated project environment. Replace `python live_profiler_web.py`
-with `.\VibeBeamProfiler.cmd` or `.\VibeBeamProfiler.exe` to use the same options with either launcher.
+以下示例使用已激活的项目环境。也可把每条命令中的 `python live_profiler_web.py`
+替换为 `.\VibeBeamProfiler.cmd` 或 `.\VibeBeamProfiler.exe`，启动参数相同。
 
 ```
-# Browser mode. Restore the last camera or stay idle.
+# 浏览器模式，恢复上次相机或保持空闲
 python live_profiler_web.py
 
-# Start a specific device from the current zero-based Available list
+# 按当前 Available 列表的编号启动指定相机，编号从 0 开始
 python live_profiler_web.py --camera 1
 
-# Use synthetic data (no camera needed)
+# 使用合成数据（无需相机）
 python live_profiler_web.py --demo
 
-# Use a specific server port
+# 使用指定的服务器端口
 python live_profiler_web.py --port 8090
 
-# Start the server and open the browser later
+# 启动服务，稍后自行打开浏览器
 python live_profiler_web.py --no-browser
 
-# Plain log output
+# 只输出普通日志
 python live_profiler_web.py --no-tui
 
-# Native window, requires a separate pywebview installation
+# 原生桌面窗口，需要另外配置 pywebview
 python live_profiler_web.py --native
 
-# Check the version and options
+# 查看版本和参数
 python live_profiler_web.py --version
 python live_profiler_web.py --help
 ```
 
-The terminal displays the local URL (typically `http://127.0.0.1:8080`). If
-port 8080 is busy, browser mode automatically tries ports 8081 through 8179.
-An explicitly specified `--port` is used strictly and reports an error if it
-is already occupied. Native mode continues to choose an available port
-automatically unless `--port` is specified. The locked environment and the
-portable builds omit optional pywebview. Browser mode is the default.
+本机地址显示在终端中（通常为 `http://127.0.0.1:8080`）。如果 8080 已被
+占用，浏览器模式会自动依次尝试 8081 至 8179。显式指定的 `--port` 会被
+严格使用，如果该端口已被占用，程序将直接报告错误。未指定 `--port` 时，
+原生模式仍会自动选择空闲端口。当前锁定依赖和便携包均不含可选的
+pywebview，默认使用浏览器。
 
-On first use, select a device in **Available**, click **Connect**, then click
-**Start**. In subsequent sessions, **Settings → Camera → Restore last camera at
-startup** is on by default. The app records the last camera you successfully
-opened and its latest Active or Standby state in `runtime/user_settings.json`.
-If you open B while A is streaming, B is the startup target, even if B stays
-in standby. Normal **Quit** preserves this choice. Disconnecting that device
-or using **Disconnect All** clears it.
+首次使用时，在 **Available** 选择设备，点击 **Connect**，再点击 **Start**。
+**Settings → Camera → Restore last camera at startup** 默认开启。
+程序将用户上次成功打开的相机及其最近的采集或待机状态保存在
+`runtime/user_settings.json`。例如，A 正在采集时又连接 B 并让 B 待机，
+下次启动只恢复 B 的待机连接。正常 **Quit** 保留这一选择。主动断开这台
+相机或点击 **Disconnect All** 会清除记录。
 
-Without `--camera`, the app opens at most one device. Its backend and serial
-number or MAC must match uniquely in the passive scan. First use, disabled
-restore, a missing or invalid record, an unavailable device, or an uncertain
-identity leaves the app idle. An explicit `--camera N` takes priority and
-starts that device. A failed selection never falls back to index 0.
-`--demo` takes precedence over both, skips hardware discovery and leaves
-real-camera preferences untouched. Startup never loads an SDK snapshot,
-background or reference from disk.
+省略 `--camera` 时，程序仅在被动枚举中按后端及序列号或 MAC 唯一匹配后，
+才自动打开一台设备。首次运行、关闭恢复、记录缺失或损坏、设备不可用或
+身份不确定时保持空闲。显式 `--camera N` 优先启动指定设备，失败时提示原因，
+不会改选第 0 台。`--demo` 优先级最高，跳过硬件枚举，保留上次真机记录。
+启动时不会从磁盘加载 SDK 快照、本底或对准参考。
 
-### Status console and logs
+### 状态控制台与日志
 
-The interactive Windows dashboard updates once per second. **Web UI** shows whether a
-page has control. **Acquisition** counts new frames published by the current source.
-**Analysis** counts results accepted for the current configuration. Each row shows
-the rate per second and the time since the last update. Rates reset on a source switch.
-`Idle` means there is no active source. `Waiting` means the first update is pending.
-The dashboard never scans for or opens cameras.
+Windows 交互式终端默认每秒更新一次。**Web UI** 表示是否有持有控制权的页面。
+**Acquisition** 统计当前来源发布的新帧，**Analysis** 统计通过当前配置校验的分析结果。
+两行分别显示每秒的数量和距上次更新的时间。切换来源后从新计数，空闲显示
+`Idle`，等待首次更新时显示 `Waiting`。控制台不额外扫描或打开相机。
 
-| Key | Action |
+| 按键 | 操作 |
 | --- | --- |
-| **O** | Open the running server on its actual port. Take over manually if another page has control. |
-| **L** | Open `runtime/logs/` to inspect past events in a text editor. |
-| **Q** | Request a clean shutdown. If release fails, the handle is retained. Check the connection and retry. |
+| **O** | 用实际端口打开当前服务，已有主界面时仍需手动接管。 |
+| **L** | 打开 `runtime/logs/`，可用文本编辑器查看历史事件。 |
+| **Q** | 请求释放相机并退出。释放失败时保留句柄，检查连接后可以重试。 |
 
-The panel shows up to six recent events. Redirected input or output, unsupported
-terminals, windows smaller than 58 columns by 17 lines and `--no-tui` use plain
-logs without dashboard shortcuts. Logs are written asynchronously to
-`runtime/logs/profiler-<port>.log` or `profiler-native.log` for an automatic native port.
-Each file rolls at about 10 MiB with up to five backups. If the writer falls behind
-and the queue fills, the app skips records and reports the count. Logs can include
-device identifiers. Review them before sharing.
+面板最多显示最近六条事件。重定向输入或输出、终端不支持动态显示、窗口小于
+58 列 × 17 行或指定 `--no-tui` 时，程序使用普通日志，面板快捷键不生效。
+日志按端口异步写入 `runtime/logs/profiler-<端口>.log`，原生模式自动选端口时使用
+`profiler-native.log`。每份文件上限约 10 MiB，最多保留 5 份轮转备份。
+写入过慢导致队列满时会丢弃部分日志并报告数量。日志可能包含设备标识，分享前请检查。
 
-### Building the Windows x64 archive
+### 构建 Windows x64 便携包
 
-**Publishing on GitHub** is manual. Once the workflow is on the default
-branch, select **Actions → Publish Windows x64 → Run workflow** and choose
-the branch to publish. Unit tests run locally.
+**GitHub 发布**仅手动触发。工作流加入默认分支后，在 GitHub 选择
+**Actions → Publish Windows x64 → Run workflow**，选定要发布的分支。单元测试只在本地运行。
 
-The workflow builds, verifies and uploads the archive before replacing the
-entire `latest` release, including its notes and attachments. It points the
-`latest` tag at the selected commit and publishes the new release with the
-version from `pyproject.toml` in its title. The download filename stays
-`VibeBeamProfiler-windows-x64.7z`. This also applies when the version changes.
-Other releases are untouched. The repository must allow updates to this tag
-and release.
+工作流先构建、验证并上传新包，然后将 `latest` 标签指向本次提交。新正式版公开后，
+工作流会删除先前的 `latest` Release（包括说明和全部附件）。标题显示 `pyproject.toml`
+中的版本号。即使版本号变化，下载文件名也固定为 `VibeBeamProfiler-windows-x64.7z`，
+链接保持不变。其他版本不受影响。仓库设置须允许更新该标签和 Release。
 
-**Local build** requires uv and [7-Zip](https://www.7-zip.org/) on Windows x64.
-Install 7-Zip in its default location or put `7z.exe` on `PATH`.
-Run the following command from the project root.
+**本地构建**需要 Windows x64、uv 和 [7-Zip](https://www.7-zip.org/)。
+将 7-Zip 安装到默认位置，或把 `7z.exe` 所在目录加入 `PATH`，然后从项目根目录运行以下命令。
 
 ```powershell
 uv run --no-project --managed-python --python 3.12 tools/build_windows.py
 ```
 
-The only output is `dist/VibeBeamProfiler-<version>-windows-x64.7z`.
+只生成 `dist/VibeBeamProfiler-<版本>-windows-x64.7z`。
 
-The script prepares an isolated environment with `uv sync --locked` and uses
-uv-managed CPython and the Windows launcher bundled with pip. It omits dependency
-test data, JavaScript source maps and unused components such as OpenCV video I/O
-plugins. Before replacing the output file, it extracts the new archive and
-checks the launcher, analysis, JPEG encoding and SVG plots in that copy.
-When changing dependencies or adding features, review the file
-filters in `tools/build_windows.py` and test the extracted build.
-It excludes the project's `.venv/`, `runtime/`, camera settings and vendor SDKs.
-On launch, the extracted app creates its own `runtime/` beside the EXE.
+构建脚本用 `uv sync --locked` 准备独立的临时环境，复用 uv 管理的 CPython
+及其 pip 随附的 Windows 启动器。打包时排除依赖库的测试数据、网页调试映射文件
+以及应用未使用的 OpenCV 视频插件等组件。脚本会把新包解压到临时目录，用解压出的
+程序验证启动器、分析、JPEG 编码和 SVG 图表，通过后才替换输出文件。
+升级依赖或增加功能时，请复核 `tools/build_windows.py`
+中的文件筛选规则，并测试实际解压出的程序。
+项目的 `.venv/`、`runtime/`、厂商 SDK 和相机配置均不随包分发。
+解压后的程序会在 EXE 旁创建自己的 `runtime/`。
 
-## Beam metrics
+## 光束指标
 
-| Metric | Method |
-|--------|--------|
-| **Centroid** | Center-of-mass of the intensity distribution |
-| **D4σ width** | Second-moment (4σ) beam width |
-| **Gaussian fit** | 2D elliptical Gaussian via Levenberg-Marquardt — most robust for near-Gaussian beams |
-| **1/e² diameter** | Full elliptical Gaussian diameter (4σ) on major/minor axes |
-| **FWHM** | Horizontal and vertical slice through centroid |
-| **Ellipticity** | Minor / major axis ratio (always ≤ 1) |
+| 指标 | 方法 |
+|------|------|
+| **质心 (Centroid)** | 强度分布的质心 |
+| **D4σ 宽度** | 二阶矩 (4σ) 光斑宽度 |
+| **高斯拟合** | 2D 椭圆高斯，Levenberg-Marquardt 算法——对近高斯光束最为稳健 |
+| **1/e² 直径** | 椭圆高斯长/短轴完整直径 (4σ) |
+| **FWHM** | 穿过质心的水平和垂直切片半高宽 |
+| **椭圆率** | 短轴 / 长轴比（始终 ≤ 1） |
 
-## Calculation definitions and processing pipeline
+## 计算定义与处理流程
 
-### Data, coordinates, and units
+### 数据、坐标与单位
 
-- A camera frame is a 2D array of ADC counts. Supported MVS monochrome formats
-  preserve their native count values and enter the application as `float32`.
-  This includes legacy `Mono10Packed` and `Mono12Packed`. Earlier versions
-  mixed bits between adjacent pixels in these formats. Recheck measurements
-  made with those versions before comparing them with new results.
-  Recognized MVS high-bandwidth (HB) formats go through SDK decompression
-  first. HB monochrome uses the native ADC range.
-- Non-monochrome MVS formats use a best-effort SDK conversion to Mono8. Bayer
-  sampling and wavelength-dependent color response are not calibrated. Converted
-  frames show a `COLOR: mono` badge with a sampling/spectral-response warning.
-- `x` is the image column, `y` is the image row, and the top-left pixel of the
-  active ROI is local coordinate `(0, 0)`.
-- Hovering over the image shows the ROI-local pixel in the **Cursor** section.
-  Position follows the Results unit and also includes integer px coordinates
-  when µm or mm is selected. `Gray Value` is the full-resolution
-  acquisition-frame ADC count before colormapping, JPEG encoding, background
-  subtraction, thresholding, or rolling averaging. The readout clears when the
-  pointer leaves the image.
-- Core positions and widths are in pixels. The UI multiplies them by pixel pitch
-  for µm and by pixel pitch / 1000 for mm. These physical units describe the
-  **camera sensor plane only**; no imaging magnification is included.
-- Known camera models use the `PIXEL_SIZE_UM` table. Unknown models initially
-  display px and have no assumed pitch. Physical units remain unavailable until
-  a verified finite positive pitch is entered. Manual values are cached per camera identity.
-  The field keeps the entered precision. A nonpositive value leaves the previous
-  pitch in place. Clearing the field switches the display back to px.
+- 相机帧是二维 ADC counts 数组。受支持的 MVS 单色格式会保留原生计数值，
+  并以 `float32` 进入程序。
+  其中包括旧式打包格式 `Mono10Packed` 和 `Mono12Packed`。旧版程序解码这两种格式时
+  会混用相邻像素的位。用旧版测得的数据与新结果比较前，请先复核。
+  程序会先调用 SDK 解压已识别的 MVS 高带宽（HB）格式，HB 单色图像沿用原生 ADC 范围。
+- 非单色 MVS 格式由 SDK 以 best-effort 方式转换为 Mono8。程序未标定 Bayer
+  采样及随波长变化的颜色响应；转换后的帧显示 `COLOR: mono` 标记，提示采样和光谱响应可能影响结果。
+- `x` 是图像列，`y` 是图像行，当前 ROI 的左上角像素是局部坐标 `(0, 0)`。
+- 鼠标悬停在图像上时，**Cursor** 区域显示当前 ROI 局部像素。Position 跟随
+  Results 单位；选择 µm 或 mm 时还会附带整数 px 坐标。`Gray Value`（灰度值）
+  是全分辨率采集帧在伪彩映射、JPEG 编码、本底扣除、阈值及滑动平均之前的
+  原始 ADC count。鼠标离开图像时读数清空。
+- 核心位置和宽度均以像素为单位。UI 乘以像元尺寸得到 µm，乘以像元尺寸 / 1000
+  得到 mm。这些物理单位只描述**相机传感器面**，不包含成像倍率。
+- 已知相机型号使用 `PIXEL_SIZE_UM` 表。未知型号显示 px，不假定像元尺寸；
+  输入经过确认的有限正数后才能选择物理单位。手动值按相机稳定身份分别缓存。
+  输入框保留所填数值的精度。输入零或负数时保留原值，清空后显示单位回到 px。
 
-### Per-frame processing order
+### 逐帧处理顺序
 
-For each new camera frame, the live analysis worker performs these steps:
+**Settings → Analysis** 默认选择 **Adaptive**，适合观察单个、近圆的光斑。选择 **Full ROI**
+可按原有方式分析整个视场，适合比较多斑的整体分布。两种模式都只改变软件分析范围，
+不修改相机 ROI。更换模式后建议重新设置测量参考点。
 
-1. Atomically read the newest raw pixels, metadata, acquisition generation and
-   publication sequence. Unchanged publications are skipped without copying pixels. The full-resolution raw maximum supplies `Peak`.
-2. If the frame is wider than **Analysis resolution** (512 px by default), resize
-   it with OpenCV `INTER_AREA`, preserving aspect ratio subject to integer rounding
-   and a minimum height of one pixel.
-3. Match the saved dark frame by camera identity and sensor ROI coordinates.
-   Crop a covering capture to the current ROI, then resize it to the analysis
-   shape with `INTER_AREA`. During ROI changes an incompatible capture is retained
-   but not subtracted; the status requests recapture. Equal shapes alone do not match.
-4. Convert the analysis image to `float64`, replace NaN and ±Inf with zero, and
-   clamp negative input values to zero.
-5. If a dark frame is active, subtract it pixel by pixel and clamp negative
-   residuals to zero.
-6. Calculate `Power (a.u.)` from this pre-threshold, background-subtracted image
-   and multiply it by the full/analysis pixel-count ratio. Then apply the user
-   threshold in absolute ADC counts: values below the threshold become zero.
-7. Calculate centroid, D4σ, horizontal/vertical FWHM, and optionally
-   the 2D Gaussian fit from this thresholded analysis image.
-8. Restore signal centers with `(coordinate + 0.5) * axis_scale - 0.5`, using
-   the actual x/y scale separately. Widths retain the existing x-scale conversion;
-   the no-signal sentinel and angle definitions are unchanged.
-9. Display the raw frame, its histogram, and raw X/Y slices through the live
-   centroid at every analysis resolution, even when rolling averaging is enabled.
-   An all-black frame places every pixel in the first bin and sets the histogram peak to zero.
+1. 分析线程读取最新原始帧、元数据、采集代次和发布序号。同一帧只分析一次。
+   `Peak` 和饱和像素数始终取自全分辨率原始帧。
+2. 按相机身份和传感器坐标匹配本底，将覆盖当前 ROI 的本底裁到当前范围。
+   不兼容的本底会保留并提示重新采集，形状相同不代表位置匹配。
+3. **Adaptive** 保留原始像元。**Full ROI** 在帧宽超过 **Analysis px**（默认 512）
+   时对图像和本底使用 OpenCV `INTER_AREA` 缩放，高度向下取整且至少为 1 px。
+4. 清除非有限输入，将负输入归零，逐像元扣除启用的本底。Adaptive 用带正负号的
+   残差定位光斑。测量时把负残差归零，先计算整个视场的 `Power`，再将低于
+   **Thr** 的残差归零。恰好等于 Thr 的像素保留。真机初始 Thr 为 0，`--demo`
+   的合成背景为 5 counts、噪声标准差为 2 counts，初始 Thr 为 12。
+5. 在选定区域内计算强度质心、D4σ、水平和垂直 FWHM 及可选的二维高斯拟合。
+   Adaptive 将窗口原点加回位置坐标。Full ROI 缩放后按各轴的实际倍率用
+   `(coordinate + 0.5) * axis_scale - 0.5` 还原有信号的中心，宽度沿用横向倍率换算。
+6. 主图、直方图和穿过当帧质心的 X/Y 剖面使用原始 ADC counts。滑动平均不改变这些数据。
+   全黑帧的直方图全部落在第一栏，峰值标记为零。
 
-If a change in bit depth lowers the ADC maximum below **Thr**, the app warns
-and reduces both the displayed and applied threshold to the new maximum.
-For example, 1500 becomes 255 when switching from 12 to 8 bits. Values already
-in range stay unchanged.
+### 自适应积分窗口
 
-Dark capture requires 10 distinct new frames; timeout fails without averaging cached
-frames. Clear invalidates a pending capture immediately. Background subtraction is
-physically comparable only while acquisition conditions remain compatible. Exposure,
-gain, readout and pixel-format changes retain the capture with `Bg: ON (stale)`.
+- 每帧独立定位。对带符号的残差等间隔取样（每轴最多 128 点），用中位数 `b` 和
+  `1.4826 × MAD` 估计背景及噪声标准差 `s`。若 MAD 为零，用相邻像素差估计噪声。
+  这些统计量仅用于定位，不会额外扣除 `b` 或抬高测量阈值。
+- 在未平滑的原始网格上，以 `b + max(6s, 0.1 × (peak − b))` 寻找至少 9 个像素、
+  跨越两行两列的八连通亮区，要求区内有像素能通过 Thr。孤立亮点使门槛过高时，
+  用门槛以下的最高值重试一次。
+- 用像素数最多的亮区扣除 `b` 后的权重估计初始位置和投影宽度。若有多个合格亮区，
+  将定位门槛相对 `b` 的高度减半，复查连通性。只有各区此时连通且都落在初始窗口内，
+  才按单斑处理，以免把大光斑边缘的噪声碎片当成副斑。复查不改变积分权重。
+- 每轮在同一帧的当前矩形内，对扣本底并应用 Thr 后的像素用 OpenCV 计算强度矩。
+  新矩形以质心为中心，宽高分别取 `2 × Dx` 和 `2 × Dy`，边长和原点取整。`Dx = 4√Cxx`、
+  `Dy = 4√Cyy` 是沿传感器 X/Y 的投影宽度。矩形始终沿传感器轴放置，不随椭圆率或
+  角度切换方向。显示的 D4σ 仍按主轴排序。接近圆形时，主轴角容易受噪声影响。
+- 整数窗口不再变化即结束。否则从第二轮起，若相邻两轮质心的平面距离小于
+  **0.05 px** 且两个投影宽度各自的相对变化均小于 **0.5%**，也结束。最多 **6 轮**。
+  FWHM 和高斯拟合使用最后一个实际积分的窗口。高斯拟合保留自己的抽样步长。
 
-### Rolling measurement average
+### 窗口提示与排查
 
-Enable **Average** in **Settings → Analysis** to display the mean of the most
-recent unique analyzed frames. The window is configurable from 2 to 1000 frames
-(10 by default). During warm-up, the compact `AVG n/N` badge beside Results
-shows the available sample count; **Reset** starts a new window immediately.
+**Results** 旁的 `Adaptive · 2/6` 表示本帧用了两轮。把鼠标移到标记上可看窗口大小、
+位置或失败原因。`Skipped 3/30` 表示最近 30 个已分析帧有 3 帧未被采纳，悬停可看原因分布。
+切换采集源、修改分析条件或重置平均会清空记录。计数不表示相机丢帧。
 
-The average covers centroid, all width metrics, axis angles, ellipticity, Peak,
-Power, and valid Gaussian R² values. Axis angles use a 180°-periodic circular
-mean, so values around 0°/180° average correctly. Invalid Gaussian fits are
-excluded from Gaussian width, angle, and R² averages. The displayed image,
-histogram, and X/Y profiles remain the latest raw frame, while Results, the beam
-overlay, Alignment deltas, and Set Ref use the averaged measurements.
+| 状态 | 含义与建议 |
+| --- | --- |
+| `Unstable · 6/6` | 同一帧迭代六轮后窗口仍在变化。悬停可看最后一次位移和最大宽度变化。检查残余背景、杂散光和弱光翼，再小幅调整 Thr。 |
+| `ROI limit` | 所需窗口超出相机 ROI。检查本底是否把窗口撑大，或将光斑移向中心、扩大 ROI。该提示与 `EDGE WARN` 独立。 |
+| `Multiple spots` | 检出多个分离亮区。用相机 ROI 隔离单斑，或选 Full ROI 测整个视场。 |
+| `Sparse signal` | 连通像素过少或窗口太小。检查噪点、坏点和光斑采样。 |
+| `Weak signal` | 未找到高于背景噪声的清晰峰，或窗口内没有通过 Thr 的信号。检查曝光、本底和阈值。 |
+| `No signal` | 扣本底、应用 Thr 后全图没有正信号。保留原有无信号占位读数。 |
 
-The window resets after camera or measurement-setting changes, including
-exposure, gain, auto exposure, ROI, readout/pixel format, background, threshold,
-Gaussian computation, and camera-config loading. Metric, unit, colormap, and
-reference changes do not reset it. Averaging is for responsive relative
-comparison; it does not add calibration or metrology-grade accuracy.
+上述异常帧不更新滑动平均，禁用 **Set Ref**，保留已有参考，暂停显示测量轮廓和对准差值。
+除 `No signal` 的占位读数外，无法确认的光斑指标显示为 `—`。原图、原始剖面、
+直方图、当帧 Peak 和 Power 继续更新。异常帧的剖面经过最后一轮的试算中心，
+没有可用试算值时经过占位中心。下一帧会自动重新定位。
 
-### Mathematical definitions
+**窗口收敛只表示迭代稳定。** 二阶矩按距离的平方加权。窗口扩大时，远处的正残差
+会使测得的宽度偏大，下一轮窗口可能继续扩大。即使光斑静止，也会出现这种情况。
+先在相同曝光和增益下重采本底，再小幅调整 Thr。过高的 Thr 会削去弱光翼。
+细长且倾斜的光斑会在矩形四角留下较多背景，可能使短轴读数明显偏大。
+弱副斑、相连的多斑和宽光晕可能不触发多斑提示。若这些光也属于测量对象，
+请用 Full ROI 对照，并检查分析分辨率对小光斑的影响。
 
-Let the processed analysis image be `I(x, y)` and let
-`P = Σx,y I(x, y)`.
+如果切换位深后 ADC 上限低于 **Thr**，程序会提示并将显示值和实际分析阈值一起降到新上限。
+例如从 12 位切到 8 位时，1500 会降到 255，原本就在范围内的阈值保持不变。
 
-**Centroid.** For nonzero `P`, the first-moment centroid is
+本底采集需要 10 个不同的新帧；超时则失败，不会重复平均缓存帧。Clear 会立即使
+进行中的采集失效。只有采集条件保持兼容时，本底扣除才具有物理可比性。曝光、
+增益、读出和像素格式变化后保留本底，并显示 `Bg: ON (stale)`。
+
+### 测量统计量滑动平均
+
+在 **Settings → Analysis** 中启用 **Average**，可查看最近若干个已采纳帧的统计量均值。
+每个分析帧最多计入一次。窗口可设为 2–1000 帧，默认 10 帧。Results 旁的
+`AVG n/N` 会显示已有样本数。点击 **Reset** 可立即开始一个新窗口。
+
+平均范围包括质心、所有宽度指标、轴角度、椭圆率、Peak、Power 和有效的高斯
+R²。轴角度采用 180° 周期圆均值，因此 0°/180° 边界附近的数值可正确平均。
+无效高斯拟合不参与高斯宽度、角度和 R² 平均。显示图像、直方图与 X/Y 剖面
+仍来自最新原始帧；Results、光束测量轮廓、Alignment 差值和 Set Ref 使用平均
+后的测量量。
+
+相机或测量设置变化会清空窗口，包括曝光、增益、自动曝光、ROI、读出/像素格式、
+积分模式、本底、阈值、高斯计算选项和相机配置加载。切换指标、单位、色彩映射或参考点不会
+清空。该功能用于提高相对比较时的读数稳定性，不增加校准或计量级精度。
+
+### 数学定义
+
+设积分区域内处理后的像素为 `I(x, y)`，并定义 `P = Σx,y I(x, y)`。这里的 `P`
+用于计算矩，界面上的 `Power` 使用整个视场的阈值前数据。
+
+**质心。** 当 `P` 非零时，一阶矩质心为
 
 ```text
 cx = Σ(x I) / P
 cy = Σ(y I) / P
 ```
 
-If `P` is zero, the implementation returns the geometric image center.
+全图无信号时保留旧版占位值。宽高为 `w × h` 的原分析网格返回 `(w/2, h/2)`，
+若有缩放，两个坐标仍同时乘以横向倍率。此值不代表测得的光斑位置。
 
-**D4σ.** The implementation forms the intensity-weighted central covariance
-matrix
+**D4σ。** 当前实现构造强度加权的中心协方差矩阵
 
 ```text
 C = [[Σ((x-cx)² I)/P, Σ((x-cx)(y-cy) I)/P],
      [Σ((x-cx)(y-cy) I)/P, Σ((y-cy)² I)/P]]
 ```
 
-The major/minor diameters are returned as `4√λmajor` and `4√λminor`, where the
-λ values are the eigenvalues of `C`. The angle belongs to the major axis.
+返回的长/短轴直径依次为 `4√λmajor` 和 `4√λminor`，其中 λ 是 `C` 的特征值；
+角度属于长轴。
 
-**FWHM.** The algorithm rounds the centroid to a pixel, takes the horizontal row
-and vertical column through that pixel, and defines half height as
-`(slice_max + slice_min) / 2`. It uses the first and last samples at or above
-half height and linearly interpolates both outer crossings. FWHM is therefore
-reported as X/Y slice width, not as ellipse major/minor width.
+**FWHM。** 算法将质心四舍五入到一个像素，取穿过该像素的水平行和垂直列，
+并把半高定义为 `(slice_max + slice_min) / 2`。算法使用第一个和最后一个不低于
+半高的采样点，并对两侧外边界进行线性插值。因此 FWHM 表示 X/Y 切片宽度，
+而不是椭圆长/短轴宽度。
 
-**2D Gaussian.** The optional fit uses
+**二维高斯。** 可选拟合使用
 
 ```text
 I_fit = A exp(-(a dx² + 2b dx dy + c dy²)) + offset
 ```
 
-with a Levenberg-Marquardt fit initialized from the centroid and the clockwise
-major-axis direction and widths of the second-moment ellipse. If
-the long dimension exceeds 256 px, the fitter samples every
-`max_dimension // 256` pixels; dimensions from 257 through 511 therefore still
-use stride 1. It skips weak signals when peak `< 20` counts or peak `< 3 ×` the
-image median. Fit failure, including a quadratic form that does not describe
-a closed ellipse, falls back to the moment estimate with `R² = 0`.
-Internally, Gaussian widths remain `2σ`, i.e. 1/e² radii/half-widths. The UI
-explicitly displays the corresponding full `1/e²` diameters (`4σ`).
+Levenberg-Marquardt 拟合以质心、二阶矩椭圆的宽度和顺时针主轴角为初值。长边超过 256 px 时，拟合器每隔
+`max_dimension // 256` 个像素抽样一次；因此长边在 257 至 511 px 时步长仍为 1。
+当峰值 `< 20` counts，或峰值 `< 3 ×` 图像中位数时，拟合会跳过弱信号。
+拟合失败时（包括二次型无法描述闭合椭圆的情况）回退到矩估计，并令 `R² = 0`。
+内部高斯宽度仍为 `2σ`，即 1/e² 半径/半宽。
+UI 明确显示对应的完整 `1/e²` 直径 (`4σ`)。
 
-**Ellipticity.** The displayed value is the smaller D4σ width divided by the
-larger one, or 1 when both widths are zero.
+**椭圆率。** 显示值为较小 D4σ 宽度除以较大宽度；两者均为零时取 1。
 
-**Angle.** Internally, Gaussian and D4σ angles are radians. The UI displays
-degrees with 0° horizontal to the right, positive clockwise in image
-coordinates, normalized to `[0°, 180°)`.
+**角度。** 高斯和 D4σ 角度在内部以弧度保存。UI 以度显示，水平向右为 0°，
+图像坐标中顺时针为正，并归一化到 `[0°, 180°)`。
 
-### Peak, Power, display, and limitations
+### Peak、Power、显示与限制
 
-- `Peak` is the maximum raw full-resolution ADC count, suitable for saturation
-  awareness. It is not affected by background subtraction, threshold, or
-  analysis downsampling.
-- `Power (a.u.)` is the pre-threshold, background-subtracted analysis-image sum
-  multiplied by the full/analysis pixel-count ratio. It is not watts or joules
-  and is not normalized for exposure, gain, quantum efficiency, wavelength, or
-  repetition rate.
-- The main image, X/Y profiles, and histogram show raw counts even when background subtraction
-  and thresholding affect the reported measurements.
-- Saturation and beam clipping at an ROI/sensor edge can bias every metric,
-  especially D4σ. The live status row reports them independently:
-  - `SAT WARN` means at least one full-resolution raw pixel has reached the
-    current ADC full scale.
-  - `EDGE WARN` means the background-subtracted, thresholded analysis signal
-    reaches at least 5% of its peak on an ROI or sensor edge. This is a
-    conservative indication of possible clipping, not proof of it.
-  Both warnings leave all measurement values visible.
-- For pulsed beams, the user is responsible for trigger synchronization,
-  repetition rate, and choosing an exposure that integrates an appropriate
-  number of pulses. The program does not align exposure to pulse periods.
-- Compare Peak and Power only under compatible camera and analysis settings.
+- `Peak` 是全分辨率原始 ADC 最大值，适合用于判断饱和；它不受本底扣除、阈值或
+  分析降采样影响。
+- `Power (a.u.)` 是覆盖整个相机 ROI 的阈值前、已扣本底并将负值归零的像素和。
+  Full ROI 有缩放时再乘以全分辨率与分析图的像素数量比。它不代表瓦特或焦耳，
+  也不按曝光、增益、量子效率、波长或重复频率
+  归一化。
+- 即使本底扣除和阈值影响了测量结果，主图、X/Y 剖面和直方图仍显示原始 counts。
+- 饱和以及光束在 ROI/传感器边缘被截断会使所有指标产生偏差，D4σ 尤其敏感。
+  实时状态行分别显示两个警示：
+  - `SAT WARN` 表示至少一个全分辨率原始像素达到当前 ADC 满量程。
+  - `EDGE WARN` 表示已扣本底、已应用阈值的分析信号在 ROI 或传感器边缘达到其
+    峰值的至少 5%。这是对“可能截断”的保守提示，不代表已经证明发生光学截断。
+  这两个警示本身不会隐藏读数。EDGE 检查实际相机 ROI 边界，不检查自适应窗口边界。
+- 对脉冲光，用户负责触发同步、重复频率以及选择能够积分适当脉冲数量的曝光时间。
+  程序不会把曝光自动对齐到脉冲周期。
+- 只有在相机与分析设置兼容时，才能比较 Peak 和 Power。
 
-## Features (`live_profiler_web.py`)
+## 功能说明 (`live_profiler_web.py`)
 
-### Choosing and switching cameras
+### 选择、连接与切换相机
 
-**Available** lists detected devices. **Connected** lists sessions, including
-any awaiting recovery or release. Its count shows how many handles the app
-holds. The badge identifies the active camera. Selecting an item alone never
-opens a camera or starts acquisition.
+**Available** 列出已发现的设备。**Connected** 列出会话，包括正在恢复或等待重试释放的设备，
+括号内显示程序仍持有的句柄数。状态标记显示当前采集源。仅选择列表项不会打开设备或开始采集。
 
-| Action | Effect |
+| 操作 | 效果 |
 | --- | --- |
-| **Refresh** (circular arrow) | Rescan all backends without opening handles. A scan error is reported separately from an empty list. PVCAM may supply only a name. Cached serials are hints until checked on the open handle. |
-| **Connect** | Open the selected available device, verify its identity and read its settings. It enters **Standby** and can still be unavailable to other applications. Repeat for additional devices. |
-| **Start** | Stream the selected connected camera. The previous source must stop first and retains its handle. A failed start leaves other cameras in standby. |
-| **Stop** | Stop the selected camera and retain its connection. No automatic restart follows a manual stop. |
-| **Reconnect** (sync icon) | Release and retry the selected session. The original identity must be verified before restoring settings. |
-| **Disconnect** | Cancel retries and release the selected camera. Releasing the active camera leaves the others in standby. |
-| **Disconnect All** | Attempt every release and return to **Idle** when all succeed. You can connect again without restarting. |
+| **Refresh**（刷新图标） | 被动扫描所有后端，枚举错误与空列表分别提示。PVCAM 可能只提供名称，缓存的序列号仅作提示，连接后用实际句柄核实。 |
+| **Connect** | 打开所选可用设备，核实身份并回读参数，进入 **Standby**。待机仍占用连接，其他程序可能无法访问它。可逐台连接多台设备。 |
+| **Start** | 启动选中的已连接相机。先确认原相机停采并保留其连接，再启动目标相机。启动失败时其他设备保持待机。 |
+| **Stop** | 停止选中设备的采集并保留连接。主动停采后不会自动复采。 |
+| **Reconnect**（同步图标） | 释放后重试选中的会话。核实原设备身份后才恢复参数。 |
+| **Disconnect** | 取消重试，停止并释放所选设备。断开当前采集源后，其他相机保持待机。 |
+| **Disconnect All** | 逐台尝试释放。全部成功后回到 **Idle**，可继续连接。 |
 
-Exposure, gain, ROI, pixel format, readout and configuration controls apply
-to the active camera. When none is streaming they apply to the selected
-standby device. **Auto Exp** and **Bg** need an active source. Connecting or
-releasing a standby device leaves live measurements and the average intact.
-Starting a new acquisition clears the previous image, plots and statistics.
-Readouts appear only after a new frame has been analyzed.
+曝光、增益、ROI、像素格式、读出和配置文件操作作用于当前采集相机。
+全部待机时，操作作用于 **Connected** 中选中的设备。**Auto Exp** 和 **Bg**
+需要活动数据源。连接或释放待机设备不影响当前测量和平均值。每次重新开始
+采集都会清空旧图像、图表和统计，等新帧分析完成后再显示读数。
 
-### Main page and recovery
+### 主界面与故障恢复
 
-- The first connected browser page controls the app. A second page only
-  offers **Take over**. The old page loses control immediately, including
-  queued commands and **Quit**. An SDK call already underway completes with
-  readback or cleanup. The new page reflects the actual state.
-- Reloading, closing or taking over a page preserves camera connections,
-  acquisition and measurements. Unsubmitted edits and display size belong
-  to that page. Monitoring continues with no browser open. Use **Quit** to
-  release all devices and stop the server.
-- Only unexpected loss of an active stream triggers retries, at 0, 5, 15,
-  30 and 60 seconds. Each attempt requires a unique match to the original
-  serial or MAC. Identity conflicts stop retries. If recovery ends, use
-  **Refresh** and **Reconnect**, or disconnect the old session and select
-  a device manually. A name alone cannot authorize automatic recovery.
-- If stopping fails, another source cannot start. If release fails, the
-  original handle stays listed and blocks reopening that camera and SDK
-  cleanup. Retry **Stop**, **Disconnect** or **Disconnect All** after
-  checking the connection. If identity verification and release both fail,
-  the app blocks further opens on that backend until the unverified handle
-  is released. The runtime logs include driver and retry details.
-- Each verified camera has separate in-memory settings, pixel pitch, background
-  and reference. Reopening it in the same process attempts to restore compatible
-  state. Check the optical setup when you see `Bg: ON (restored)`. Incompatible
-  data is cleared with a warning. Clearing a background or reference during
-  recovery also applies to the recovered session.
+- 首个连接的页面获得控制权。其他页面只显示占用提示与 **Take over**。
+  手动接管后，旧页立即失去控制权，已排队的操作和 **Quit** 也会被拒绝。
+  已进入 SDK 的调用由程序完成、回读或清理，新主界面显示实际状态。
+- 刷新、关闭或接管页面均保留相机连接、采集和测量。未提交的输入和显示尺寸
+  仅属于当前页面。所有页面关闭后，程序仍会采集和监控。用 **Quit** 释放设备并退出。
+- 仅在预期采集时出现意外停流、帧超时或连续错误，才会在第 0、5、15、30、60 秒
+  重试。每次均须唯一匹配原相机的序列号或 MAC。身份冲突时停止重试。
+  恢复结束后可用 **Refresh** 和 **Reconnect**，也可断开原会话后手动选择设备。
+  仅凭设备名不能自动恢复。
+- 停采失败时禁止启动其他设备。释放失败的句柄仍在列表中，确认释放前禁止重新
+  打开同一台设备或清理 SDK。检查连接后可重试 **Stop**、**Disconnect** 或
+  **Disconnect All**。若身份核验和释放同时失败，在释放该未知句柄之前，
+  程序会暂停打开同一后端的其他设备。故障和恢复详情写入运行日志。
+- 程序按核实的唯一身份在内存中分别保存采集参数、像元尺寸、本底和对准参考。
+  同一进程内再次打开设备时尝试恢复兼容状态。看到 `Bg: ON (restored)` 时应核对
+  光路与采集条件。不兼容的数据会被清除并提示。恢复期间主动清除的本底或参考不会再次出现。
 
-**Right panel sections:**
+**右侧面板：**
 
-Camera and Background stay side by side at normal workspace widths. Exposure limits
-and background status sit in their own group headers; controls adapt to the available
-width before the groups stack on very narrow panels.
+常规工作区宽度下，Camera 与 Background 左右并排。曝光范围和本底状态分别放在
+各自的标题行，控件优先适应可用宽度，只有面板很窄时才上下排列。
 
-| Section | Controls |
-|---------|----------|
-| **Results** | Metric dropdown (D4σ / FWHM / 1/e²) + unit selector. Displays Centroid, Major/Minor, rotation angle θ, ellipticity, peak, power, and R² (Gaussian fit only). A compact `AVG n/N` badge appears while rolling averaging is enabled. |
-| **Cursor** | While the pointer is over the image, displays its ROI-local position in the Results unit (plus px for µm/mm) and the full-resolution raw ADC count. Clears on pointer leave or when no valid frame is available. |
-| **Alignment** | Set Ref records current beam centroid + widths + peak. Delta (Δ) shows real-time displacement from reference — position, size, and angle — useful for two-beam alignment and focus finding. The overlay dropdown switches the large image text between ΔXY, ΔSize, and Δθ. Target X/Y places a manual crosshair. |
-| **Camera** | Exp (us) + Auto Exp — targets 90% of ADC full scale and accepts 85–95%; acquisition pauses during adjustment. No signal, exposure limits, capture failures, and iteration limits are reported separately instead of as success. |
-| **Background** | Bg Capture / Clear for dark-frame subtraction. Exposure, gain, readout, or pixel-format changes retain the dark frame but label it `Bg: ON (stale)` until recaptured or cleared. Thr (threshold) zeroes pixels below the given value *after* dark-frame subtraction. |
-| **FPS / warnings** | Cam / UI / Plot frame rates plus independent `SAT` and `EDGE` live-frame reliability states and a `COLOR: mono` warning for converted color/Bayer frames |
-| **Profiles / Histogram** | Collapsible X/Y slice profiles and intensity histogram |
+| 区域 | 控制项 |
+|------|--------|
+| **Results** | 选择指标 (D4σ / FWHM / 1/e²) 和单位，查看[窗口提示](#窗口提示与排查)、质心、宽度、旋转角 θ、椭圆率、峰值、总功率、R²（仅高斯拟合）。启用滑动平均时显示 `AVG n/N`。 |
+| **Cursor** | 鼠标位于图像上时，显示其 ROI 局部位置；主单位跟随 Results，µm/mm 模式下同时附带 px，并显示全分辨率原始 ADC count。鼠标离开或没有有效帧时清空。 |
+| **Alignment** | Set Ref 记录当前光束的质心 + 宽度 + 峰值。Delta (Δ) 实时显示与参考的偏差——位置、尺寸、角度——适用于双光束对准和焦点寻找。Overlay 下拉菜单可切换大字显示 ΔXY、ΔSize 或 Δθ。Target X/Y 可放置手动十字准线。 |
+| **Camera** | Exp (us) + Auto Exp — 以 ADC 满量程的 90% 为目标，85–95% 判定成功；调节期间暂停采集。无信号、曝光极限、抓帧失败和迭代耗尽会分别提示，不再显示为成功。 |
+| **Background** | Bg 采集 / Clr 清除本底。曝光、增益、读出或像素格式变化后保留暗场，但显示 `Bg: ON (stale)`，直到重新采集或清除。Thr（阈值）在本底扣除*之后*将低于阈值的像素归零。 |
+| **FPS / 警示** | 相机 / UI / 绘图帧率，以及相互独立的实时帧 `SAT`、`EDGE` 可靠性状态；转换后的彩色/Bayer 帧显示 `COLOR: mono` 警告 |
+| **Profiles / Histogram** | 可折叠的 X/Y 切片轮廓和强度直方图 |
 
-**Settings panel** (toggle via header ⚙ button, 4 tabs):
-- **Camera** includes startup restore, pixel format, sCMOS readout, gain, exposure limits and explicit SDK **Save** / **Load** using `runtime/camera_config.cfg`. Acquisition pauses for SDK file operations. Hardware settings are read back even after a partial failure.
-- **ROI:** center CX/CY + W/H in px, validated against sensor
-- **Display:** colormap, max px
-- **Analysis:** compute checkboxes (D4σ, FWHM, Gaussian fit), analysis resolution, pixel size, delta font, and rolling-average enable/window/reset controls
+**设置面板**（通过顶部 ⚙ 按钮切换，4 个标签页）：
+- **Camera** 包含启动恢复开关、像素格式、读出配置（sCMOS）、增益、曝光范围，以及显式 **Save** / **Load** SDK 配置（`runtime/camera_config.cfg`）。文件操作期间短暂停采，部分失败时也会回读实际硬件设置。
+- **ROI：** 中心 CX/CY + 宽/高 (px)，对传感器范围进行校验
+- **Display：** 色彩映射、最大显示像素
+- **Analysis** 可选 Adaptive 或 Full ROI、计算指标、像素尺寸、Delta 字体和滑动平均设置。Analysis px 仅在 Full ROI 下可编辑。
 
-The active metric, threshold and analysis settings persist across refreshes
-and takeovers, including **1/e²**. At least one
-width metric must stay enabled. If you disable the active one, Results uses
-the first enabled option in the order D4σ, FWHM, 1/e².
+刷新和接管后保留当前宽度指标（包括 **1/e²**）、阈值和分析设置。
+至少需要启用一项宽度指标。关闭当前指标后，Results 按 D4σ、FWHM、1/e² 的顺序
+选择第一项仍启用的指标。
 
-**Gain Index** on PVCAM starts at 1. MVS **Gain** is in dB. Empty exposure,
-gain, threshold, resolution, averaging-window and font fields revert to their
-current values. An incomplete ROI is rejected before any camera write.
+PVCAM 的 **Gain Index** 从 1 开始，MVS 的 **Gain** 以 dB 为单位。
+清空曝光、增益、阈值、分辨率、平均帧数或字号输入框后，输入框恢复当前值。
+ROI 参数不全时，程序会提示并取消写入。
 
-## Usage guide
+## 使用指南
 
-### Daily beam profiling workflow
+### 日常光斑测量流程
 
-1. Launch the profiler. If idle, select **Available → Connect**. Select the desired camera in **Connected** and click **Start** if it is in standby.
-2. Click **Auto Exp** — exposure targets 90% of ADC full scale and succeeds within 85–95%. A blocked/absent beam restores the previous exposure; an unreachable target or camera error is shown as a warning/error rather than success
-3. Block the laser, click **Bg** in Background to capture a background frame at the same exposure, then unblock. Background subtraction is now active
-4. If D4σ is noisy, set **Thr** (threshold, next to Background controls) to suppress residual background noise — e.g. 3–5 counts. This zeroes out low-level pixels *after* dark-frame subtraction and improves D4σ accuracy. Threshold max auto-adjusts to the camera's bit depth (255 @ 8-bit, 4095 @ 12-bit, 65535 @ 16-bit)
-5. Known models default to µm using their model pitch. Unknown models remain in px until a verified pixel size is entered. Use the dropdown next to Results to select available units
-6. Read beam widths from the Results panel. Switch the **metric dropdown** (D4σ / FWHM / 1/e²) to compare different width measures. Enable Gaussian fit in Settings → Analysis to see 1/e² and R²
-7. For a steadier readout, enable **Average** in Settings → Analysis, choose the frame window, and watch `AVG n/N` fill. Use **Reset** before starting a new comparison.
+1. 启动程序。空闲时从 **Available** 选取相机并点击 **Connect**。在 **Connected** 中选中待机设备，点击 **Start**。
+2. 点击 **Auto Exp** — 曝光以 ADC 满量程的 90% 为目标，85–95% 判定成功。光束被遮挡或不存在时恢复原曝光；目标不可达或相机错误会显示警告/错误，而不是成功
+3. 遮挡激光，点击 Background 区域的 **Bg** 采集本底帧，然后恢复激光。本底扣除即生效
+4. 如窗口不稳定或 D4σ 波动较大，先核实本底和曝光，再小幅改变 **Thr**，观察宽度是否对阈值敏感。过高的阈值会使读数偏小。阈值上限自动适配相机位深（8-bit → 255，12-bit → 4095，16-bit → 65535）。
+5. 已知型号按型号像元尺寸默认显示 µm；未知型号在输入经过确认的像元尺寸前保持 px。通过 Results 旁的下拉菜单选择可用单位
+6. 从 Results 面板读取光斑宽度。切换**指标下拉**（D4σ / FWHM / 1/e²）可比较不同宽度度量。在 Settings → Analysis 中启用高斯拟合以查看 1/e² 和 R²
+7. 如需更稳定的读数，在 Settings → Analysis 中启用 **Average**、选择帧窗口，并观察 `AVG n/N` 填满；开始新的比较前点击 **Reset**。
 
-### Beam alignment with the reference overlay
+### 利用参考叠加进行光路对准
 
-The **Alignment** section records a reference beam for alignment and focus:
+**Alignment** 区域可记录参考光束，用于对准和调焦：
 
-- **Set Ref:** With the first beam visible, click **Set Ref** to record its position, size, and angle. The Ref info line shows the recorded values.
-- **Alignment by position:** Switch to the second beam — the Delta (Δ) line shows real-time displacement (Δx, Δy) and size difference (ΔMaj, ΔMin, Δθ). Adjust until all deltas approach zero.
-- **Focus finding:** Set Ref on a well-focused beam, then adjust focus — watch ΔMaj/ΔMin to minimize beam size.
-- **Manual target:** Enter Target X/Y coordinates to place a fixed crosshair.
-- **Overlay mode:** Use the Alignment overlay dropdown to choose the large image text: ΔXY, ΔSize, or Δθ. Manual targets only define position, so ΔSize and Δθ show N/A.
-- Click **Clear** to remove the reference. **Settings → Analysis → Delta font** sets the maximum overlay text size. Long labels shrink to fit the image.
+- **Set Ref：** 对第一个光束可见时，点击 **Set Ref** 记录其位置、尺寸和角度。Ref 信息行显示记录值。
+- **位置对准：** 切换到第二个光束——Delta (Δ) 行实时显示位移 (Δx, Δy) 和尺寸差异 (ΔMaj, ΔMin, Δθ)。调整直到所有 delta 趋近于零。
+- **焦点寻找：** 在调好焦的光束上 Set Ref，然后调节焦点——观察 ΔMaj/ΔMin 以最小化光斑尺寸。
+- **手动目标：** 输入 Target X/Y 坐标放置固定十字准线。
+- **Overlay 模式：** 在 Alignment 区使用 overlay 下拉菜单选择图像上的大字内容：ΔXY、ΔSize 或 Δθ。手动目标只定义位置，因此 ΔSize 和 Δθ 会显示 N/A。
+- 点击 **Clear** 移除参考。**Settings → Analysis → Delta font** 设置叠加文字的最大字号。文字较长时会自动缩小，以便在图像内完整显示。
 
-### Physical unit measurement
+### 物理单位测量
 
-- The unit dropdown (px / µm / mm) converts all spatial results in real-time
-- Pixel size is set in **Settings** → _Pixel size (µm)_
-- Known camera models (e.g. MV-CS200-10UM → 2.4 µm) are auto-detected; unknown models default to px units — set the pixel size manually in Settings
+- 单位下拉菜单（px / µm / mm）实时转换所有空间结果
+- 像素尺寸在 **Settings** → _Pixel size (µm)_ 中设置
+- 已知相机型号自动检测（如 MV-CS200-10UM → 2.4 µm）；未知型号默认 px 单位——请在 Settings 中手动设置像素尺寸
 
-## Project structure
+## 项目结构
 
 ```
-beam_profiler/               # Core library
-├── _camera_base.py          # Shared base class, dataclasses, factory
-├── camera.py                # Import facade + backward-compat re-exports
-├── camera_hikvision.py      # Hikvision MVS backend
-├── camera_photometrics.py   # Teledyne PVCAM backend
-├── beam_analysis.py         # Centroid, Gaussian fit, D4σ, FWHM
-├── analysis_service.py      # Shared analysis jobs and versioned publications
-├── application.py           # Process lifecycle and health monitor
-├── status_console.py        # Read-only status, Windows terminal and shortcuts
-├── runtime_log.py           # Asynchronous rotating logs and recent events
-├── application_state.py     # Per-camera state, readbacks and image snapshots
-├── preferences.py           # Startup selection and persistent intent
-├── camera_session.py        # Connections, source switching and release
-├── camera_recovery.py       # Health policy and identity-checked retries
-├── camera_controls.py       # Hardware commands and temporary stream pauses
-├── camera_operations.py     # Driver calls, configuration and readback
-├── control.py               # Exclusive page control
-├── measurements.py          # Active source and versioned analysis results
-├── presentation.py          # Units, measurements, reference deltas and warnings
-├── image_rendering.py       # Raw image, JPEG and SVG overlays
-├── plots.py                 # Profiles and histogram
-├── web_ui.py                # Page lifetime and takeover
-├── profiler_view.py         # Main page actions, drafts and rendering
-├── web_widgets.py           # NiceGUI layout and widgets
-├── measurement_statistics.py # Rolling scalar measurement average
-├── server_shutdown.py       # WebSocket shutdown during application exit
-└── utils.py                 # Pixel format conversion utilities
-tests/                       # Standard-library unittest suite
-live_profiler_web.py         # NiceGUI browser-based profiler (primary UI)
-VibeBeamProfiler.cmd         # Windows launcher for a source checkout
-tools/build_windows.py       # Windows x64 portable 7z builder
-.github/workflows/windows.yml # Manual Windows build and release
-AGENTS.md                    # Agent-only repository contract
-runtime/                     # Ignored local configs, captures, exports, logs
+beam_profiler/               # 核心库
+├── _camera_base.py          # 共享基类、数据结构、工厂函数
+├── camera.py                # 导入门面 + 向后兼容重导出
+├── camera_hikvision.py      # 海康威视 MVS 后端
+├── camera_photometrics.py   # Teledyne PVCAM 后端
+├── beam_analysis.py         # 质心、高斯拟合、D4σ、FWHM
+├── integration.py           # 原始像元定位、强度矩和自适应积分窗口
+├── analysis_service.py      # 共享分析任务与带版本的结果发布
+├── application.py           # 应用生命周期和健康监控
+├── status_console.py        # 只读状态、Windows 终端和快捷键
+├── runtime_log.py           # 异步轮转日志和最近事件
+├── application_state.py     # 设备状态、回读和图像快照
+├── preferences.py           # 启动偏好与目标选择
+├── camera_session.py        # 连接、采集切换和释放
+├── camera_recovery.py       # 故障判定和按身份重试
+├── camera_controls.py       # 硬件操作和临时停采
+├── camera_operations.py     # 驱动调用、配置与回读
+├── control.py               # 页面控制权
+├── measurements.py          # 当前分析源和带版本的结果
+├── presentation.py          # 单位、读数、对准偏差和警告
+├── image_rendering.py       # 原始帧、JPEG 和 SVG 叠加
+├── plots.py                 # 剖面和直方图
+├── web_ui.py                # 页面生命周期和接管
+├── profiler_view.py         # 主界面操作、输入与渲染
+├── web_widgets.py           # NiceGUI 布局和控件
+├── measurement_statistics.py # 标量测量量滑动平均
+├── server_shutdown.py       # 程序退出时关闭 WebSocket 连接
+└── utils.py                 # 像素格式转换工具
+tests/                       # 标准库 unittest 测试
+live_profiler_web.py         # NiceGUI 浏览器端光束分析仪（主入口）
+VibeBeamProfiler.cmd         # Windows 源码启动脚本
+tools/build_windows.py       # Windows x64 便携包构建
+.github/workflows/windows.yml # 手动构建并发布 Windows 便携版
+AGENTS.md                    # 仅供编码代理使用的仓库契约
+runtime/                     # 被忽略的本地配置、采集、导出与日志
 ```
 
-## License
+## 许可证
 
 MIT

@@ -153,11 +153,14 @@ def render_overlay(result: BeamResult, geometry: tuple[int, int, int, int],
                        gauss_wx=r.gauss_wx * sx, gauss_wy=r.gauss_wy * sy,
                        d4sigma_wx=r.d4sigma_wx * sx, d4sigma_wy=r.d4sigma_wy * sy)
 
-    live = make_svg_overlay(scaled(Reference.measured(result)), width, height)
+    live = (make_svg_overlay(scaled(Reference.measured(result)), width, height)
+            if result.integration.accepted else '')
     if reference is None:
         return live
     fixed = make_svg_overlay(scaled(reference), width, height, cross='magenta',
                              ellipse_c='magenta', axis_c='magenta', width='1.5')
+    if not live:
+        return fixed
     text = (f'<text x="12" y="{font_size * 1.2}" font-size="{font_size}" font-weight="bold" '
             f'fill="white" stroke="black" stroke-width="3" '
             f'paint-order="stroke">{delta}</text>')

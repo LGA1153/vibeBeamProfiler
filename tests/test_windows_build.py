@@ -58,7 +58,8 @@ class TestPortableArchives(unittest.TestCase):
             expected = {
                 'VibeBeamProfiler/VibeBeamProfiler.exe': b'MZ\xe8\x00\x00\x00\x00',
                 'VibeBeamProfiler/app/Lib/site-packages/example/module.pyd': bytes(range(256)),
-                'VibeBeamProfiler/README_zh.md': '便携包'.encode(),
+                'VibeBeamProfiler/README.md': '便携包'.encode(),
+                'VibeBeamProfiler/README_en.md': b'Portable build',
             }
             for name, data in expected.items():
                 path = root / name

@@ -210,6 +210,7 @@ class AnalysisOptions:
     gaussian: bool = False
     average: bool = False
     window_size: int = DEFAULT_AVERAGE_WINDOW_SIZE
+    adaptive: bool = True
 
 
 @dataclass

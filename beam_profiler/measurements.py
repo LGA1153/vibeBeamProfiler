@@ -1,11 +1,12 @@
 """Single analysis source and publication boundary shared by all camera sessions."""
 
+from collections import deque
 from dataclasses import replace
 import math
 import threading
 import time
 
-from .analysis_service import AnalysisService, AnalysisSettings, AnalysisSnapshot
+from .analysis_service import DEMO_THRESHOLD, AnalysisService, AnalysisSettings, AnalysisSnapshot
 from .application_state import AnalysisOptions, CameraSession
 from .measurement_statistics import RollingBeamStatistics
 from .utils import max_value_for_bit_depth
@@ -17,8 +18,9 @@ class Measurements:
         self._condition = threading.Condition()
         self._ready = demo
         self.active: CameraSession | None = None
-        self.options = AnalysisOptions()
+        self.options = AnalysisOptions(threshold=DEMO_THRESHOLD if demo else 0.0)
         self.statistics = RollingBeamStatistics(self.options.window_size)
+        self._recent_windows = deque(maxlen=30)
         self.analysis = AnalysisService(self)
         self._snapshot: AnalysisSnapshot | None = None
         self._result_count = 0
@@ -48,6 +50,7 @@ class Measurements:
         with self._condition:
             self._version += 1
             self.statistics.reset()
+            self._recent_windows.clear()
             self._snapshot = None
             self.error = ''
 
@@ -103,6 +106,7 @@ class Measurements:
                 max_width=options.max_width, threshold=options.threshold,
                 gaussian=options.gaussian, bit_depth=self.bit_depth,
                 background=active.dark_frame if active else None,
+                adaptive=options.adaptive,
             )
             return active.manager if active else None, self.token, settings
 
@@ -112,8 +116,12 @@ class Measurements:
                 return False
             average = None
             if self.options.average:
-                average = self.statistics.add(frame_snapshot.token, result)
-            self._snapshot = AnalysisSnapshot(frame_snapshot, result, average, token)
+                average = (self.statistics.add(frame_snapshot.token, result)
+                           if result.integration.accepted else self.statistics.snapshot())
+            if self.options.adaptive:
+                self._recent_windows.append(result.integration.status)
+            self._snapshot = AnalysisSnapshot(frame_snapshot, result, average, token,
+                                              tuple(self._recent_windows))
             self._result_count += 1
             self._published_at = time.monotonic()
             self.error = ''

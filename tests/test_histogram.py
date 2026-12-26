@@ -13,7 +13,7 @@ from beam_profiler.presentation import Units
 
 def analyze(pixels):
     snapshot = FrameSnapshot(pixels, {}, 1, 1, 0.0)
-    return analyze_snapshot(snapshot, AnalysisSettings(max_width=4))
+    return analyze_snapshot(snapshot, AnalysisSettings(max_width=4, adaptive=False))
 
 
 class TestRawPlots(unittest.TestCase):

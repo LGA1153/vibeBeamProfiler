@@ -26,6 +26,8 @@ def make_session():
 class TestAnalysisLifecycle(unittest.TestCase):
     def test_disconnected_application_then_connected_frame(self):
         camera, session = make_session()
+        # This lifecycle probe publishes a uniform field, not an isolated spot.
+        session.configure(adaptive=False)
         active = session.active
         session.select(None)
         self.assertFalse(session.analysis.process_next())
@@ -113,7 +115,7 @@ class TestAnalysisLifecycle(unittest.TestCase):
 class TestAnalysisGeometry(unittest.TestCase):
     def analyze(self, frame, width, **kwargs):
         snapshot = FrameSnapshot(frame, {'frame_num': 1}, 1, 1, 0)
-        return analyze_snapshot(snapshot, AnalysisSettings(max_width=width, **kwargs))
+        return analyze_snapshot(snapshot, AnalysisSettings(max_width=width, adaptive=False, **kwargs))
 
     def test_pixel_center_restoration(self):
         y, x = np.indices((1024, 1024))

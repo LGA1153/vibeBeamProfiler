@@ -18,7 +18,8 @@ from .image_rendering import encode_display_image, overlay_font_size, render_ove
 from .plots import render_plots
 from .presentation import (
     Units, _map_display_image_position_to_raw_frame_pixel, auto_exposure_notification,
-    background_status, displayed_result, measurement_warning_badge_content, readouts,
+    background_status, displayed_result, integration_badge_content,
+    measurement_warning_badge_content, readouts, recent_window_warnings,
 )
 from .analysis_service import frame_conversion_warning
 from .utils import max_value_for_bit_depth
@@ -244,6 +245,8 @@ class MainView:
             enabled = display.enabled_metrics(self.stream.options.gaussian)
             if display.metric not in enabled:
                 display.metric = enabled[0]
+        elif action == 'integration':
+            self.stream.configure(adaptive=settings.integration.value == 'adaptive')
         elif action == 'average':
             self.stream.configure(average=settings.average.value)
         elif action == 'reset_average':
@@ -279,7 +282,7 @@ class MainView:
             display.overlay_mode = live.mode.value
         elif action == 'reference':
             current = self.stream.latest_analysis()
-            if current:
+            if current and current.result.integration.accepted:
                 self.image.reference = Reference.measured(displayed_result(current))
         elif action == 'clear_ref':
             self.image.reference = None
@@ -353,7 +356,8 @@ class MainView:
         live.capture.set_enabled(ready and self.stream.active is target)
         live.clear_bg.set_enabled(bool(target and self.image.background))
         live.background.set_text(background_status(target))
-        live.reference.set_enabled(self.stream.latest_analysis() is not None)
+        current = self.stream.latest_analysis()
+        live.reference.set_enabled(bool(current and current.result.integration.accepted))
         for control in (live.x, live.y, live.clear, panel.pitch):
             control.set_enabled(bool(config or self.cameras.demo))
         if 'bound' in seen and seen.get('bound') is target and seen.get('revision') == (target.revision if target else None):
@@ -415,6 +419,8 @@ class MainView:
             seen, panel, live = self.state.seen, self.settings, self.live
             options, display = self.stream.options, self.cameras.display
             panel.restore.value = self.cameras.preferences.restore_last_camera
+            panel.integration.value = 'adaptive' if options.adaptive else 'full'
+            panel.analysis_width.set_enabled(not options.adaptive)
             panel.average.value = options.average
             for key, field in panel.metrics.items():
                 field.value = options.gaussian if key == 'gaussian' else getattr(display, key)
@@ -534,6 +540,17 @@ class MainView:
 
     def _warnings(self, publication):
         config = self.bound.config if self.bound else None
+        integration = integration_badge_content(publication.result if publication else None)
+        if self.state.seen.get('integration') != integration:
+            self.state.seen['integration'] = integration
+            label, shade, tip = integration
+            self.live.integration.set_text(label)
+            ink = 'black' if shade == 'warning' else 'white'
+            self.live.integration.props(f'color={shade} text-color={ink}')
+            self.live.integration_tip.set_text(tip)
+        skipped, summary = recent_window_warnings(publication.recent_windows if publication else ())
+        self.live.skipped.set_text(skipped)
+        self.live.skipped_tip.set_text(summary)
         warnings = measurement_warning_badge_content(
             publication.result if publication else None, config.roi if config else None,
             config.sensor_size if config else None)

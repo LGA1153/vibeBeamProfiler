@@ -115,7 +115,7 @@ def stage(work: Path, folder: Path) -> Path:
             source.rename(target)
     # Isolate imports from the current directory, user site, registry and PYTHONPATH.
     (app / 'python312._pth').write_text('.\nLib\nDLLs\nLib\\site-packages\n', encoding='ascii')
-    for name in ('LICENSE', 'README.md', 'README_zh.md'):
+    for name in ('LICENSE', 'README.md', 'README_en.md'):
         shutil.copyfile(ROOT / name, folder / name)
     for name in ('live_profiler_web.py', 'pyproject.toml'):
         shutil.copyfile(ROOT / name, app / name)
@@ -175,7 +175,7 @@ def build() -> Path:
         check = """
 import pyvcam
 from beam_profiler._camera_base import FrameSnapshot
-from beam_profiler.analysis_service import make_demo_frame, analyze_snapshot, AnalysisSettings
+from beam_profiler.analysis_service import DEMO_THRESHOLD, make_demo_frame, analyze_snapshot, AnalysisSettings
 from beam_profiler.image_rendering import encode_display_image
 from beam_profiler.plots import render_plots
 from beam_profiler.presentation import Units
@@ -183,7 +183,9 @@ from beam_profiler.profiler_view import MainView
 from beam_profiler.web_ui import ProfilerSite
 
 frame = make_demo_frame()
-result = analyze_snapshot(FrameSnapshot(frame, {}, 0, 1, 0.0), AnalysisSettings(gaussian=True))
+result = analyze_snapshot(FrameSnapshot(frame, {}, 0, 1, 0.0),
+                          AnalysisSettings(gaussian=True, threshold=DEMO_THRESHOLD))
+assert result.integration.accepted and result.gauss_r2 > 0
 encode_display_image(frame, 640, 512, 'inferno')
 render_plots(result, Units())
 """

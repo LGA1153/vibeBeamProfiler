@@ -1,5 +1,6 @@
 """Pure display conversions for live measurements, references and cursor values."""
 
+from collections import Counter
 from dataclasses import dataclass
 import math
 
@@ -9,6 +10,7 @@ from ._camera_base import AutoExposureResult, AutoExposureStatus
 from .application_state import CameraSession, Reference, valid_pixel_pitch
 from .analysis_service import AnalysisSnapshot
 from .beam_analysis import BeamResult
+from .integration import MAX_ITERATIONS
 from .measurement_statistics import apply_averaged_statistics
 
 
@@ -68,6 +70,51 @@ def image_axis_angle_difference_degrees(current_radians: float,
     """Return the smallest unsigned difference between two unoriented axes."""
     difference = abs((current_radians - reference_radians) % math.pi)
     return math.degrees(min(difference, math.pi - difference))
+
+
+_WINDOW_WARNINGS = {
+    'empty': ('No signal', 'No signal remains. Check the beam, background and Thr.'),
+    'weak': ('Weak signal', 'No clear peak. Check exposure, background and Thr.'),
+    'small': ('Sparse signal', 'Too few connected pixels for a stable spot. '
+              'Check for noise, hot pixels or an undersampled beam.'),
+    'bounds': ('ROI limit', 'The requested window extends past the camera ROI. '
+               'Recenter the beam, enlarge the ROI or check background and Thr.'),
+    'multiple': ('Multiple spots', 'Separate bright regions detected. '
+                 'Isolate one with the camera ROI or select Full ROI for the whole field.'),
+    'limit': ('Unstable', 'Window did not converge. Check the background and Thr or isolate one spot.'),
+}
+
+
+def recent_window_warnings(history: tuple[str, ...]) -> tuple[str, str]:
+    """Make short failures visible even when the browser misses their individual frames."""
+    counts = Counter(reason for reason in history if reason in _WINDOW_WARNINGS)
+    if not counts:
+        return '', ''
+    summary = ', '.join(f'{n} {_WINDOW_WARNINGS[key][0]}' for key, n in counts.most_common())
+    return (f'Skipped {sum(counts.values())}/{len(history)}',
+            f'Skipped measurements in the last {len(history)} analyzed frames. {summary}.')
+
+
+def integration_badge_content(result: BeamResult | None) -> tuple[str, str, str]:
+    """Describe the observed window state without inferring an optical cause."""
+    if result is None:
+        return 'Window —', 'grey-6', 'Waiting for a live frame.'
+    info = result.integration
+    if info.status == 'full':
+        return 'Full ROI', 'grey-7', 'Using the entire camera ROI at the selected analysis resolution.'
+    if info.accepted:
+        x, y, w, h = info.box
+        stop = ('Window unchanged' if info.status == 'fixed'
+                else 'Centroid and projected widths stabilized')
+        return (f'Adaptive · {info.iterations}/{MAX_ITERATIONS}', 'grey-7',
+                f'{stop}. Integrating {w} × {h} native pixels from ({x}, {y}). '
+                'A stable window can still include background or miss faint light.')
+    label, reason = _WINDOW_WARNINGS[info.status]
+    if info.status == 'limit':
+        label += f' · {info.iterations}/{MAX_ITERATIONS}'
+        reason += (f' Last change {info.center_change:.3f} px in position '
+                   f'and {100 * info.width_change:.2f}% in projected width.')
+    return label, 'warning', f'{reason} Frame excluded from Average and Set Ref.'
 
 
 def measurement_warning_badge_content(
@@ -271,7 +318,7 @@ class Units:
 
 
 def displayed_result(publication: AnalysisSnapshot) -> BeamResult:
-    if publication.statistics is None:
+    if publication.statistics is None or not publication.result.integration.accepted:
         return publication.result
     return apply_averaged_statistics(publication.result, publication.statistics)
 
@@ -343,6 +390,9 @@ def readouts(result: BeamResult | None, metric: str, gaussian: bool, units: Unit
         values['theta'] = ''
     if gaussian:
         values['r2'] = f'{result.gauss_r2:.4f}' if result.gauss_r2 > 0 else 'N/A'
+    if not result.integration.accepted and result.integration.status != 'empty':
+        for key in ('centroid', 'major', 'minor', 'theta', 'ellipt', 'r2'):
+            values[key] = '—' if names[key] else ''
     if reference is None:
         return Readouts(names, values, alignment, '')
 
@@ -354,13 +404,15 @@ def readouts(result: BeamResult | None, metric: str, gaussian: bool, units: Unit
         if metric != 'FWHM':
             ref_width += f'  θ {image_axis_angle_degrees(previous.theta):.1f}°'
 
-    dx = convert(result.centroid_x - reference.centroid_x)
-    dy = convert(result.centroid_y - reference.centroid_y)
     alignment.update(
         ref_centroid=f'Ref  ({convert(reference.centroid_x):.1f}, {convert(reference.centroid_y):.1f})',
         ref_width=ref_width, ref_peak=f'Peak {reference.peak_fluence:.0f}',
-        dx=f'Δx {dx:+.1f} {label}', dy=f'Δy {dy:+.1f} {label}',
     )
+    if not result.integration.accepted:
+        return Readouts(names, values, alignment, '')
+    dx = convert(result.centroid_x - reference.centroid_x)
+    dy = convert(result.centroid_y - reference.centroid_y)
+    alignment.update(dx=f'Δx {dx:+.1f} {label}', dy=f'Δy {dy:+.1f} {label}')
     overlays = dict(position=f'ΔXY {dx:+.1f}, {dy:+.1f} {label}',
                     size='ΔSize N/A', theta='Δθ N/A')
     if not reference.manual:

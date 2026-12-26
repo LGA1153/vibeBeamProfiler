@@ -1,6 +1,6 @@
 """Laser beam analysis — centroid, Gaussian fitting, beam widths.
 
-Pure numpy/scipy. No MVS SDK dependency — testable with synthetic data.
+Native-pixel moments use OpenCV. No camera SDK dependency.
 
 The primary width method is 2D elliptical Gaussian fitting, which directly
 yields major/minor axis 1/e² widths and rotation angle.
@@ -11,12 +11,15 @@ beam image, but with the laser blocked).  If dark_frame is None, no
 background subtraction is performed.
 """
 
-import warnings
 from dataclasses import dataclass
+import threading
+import warnings
 
+import cv2
 import numpy as np
 from scipy.optimize import curve_fit
-from scipy.ndimage import center_of_mass
+
+from .integration import Integration, Moments, integrate, moments
 
 
 @dataclass
@@ -65,8 +68,9 @@ class BeamResult:
     col_profile_x: np.ndarray | None = None
     col_profile_values: np.ndarray | None = None
 
-    # Background-subtracted frame
+    # Processed image for standalone calls, original camera ROI for live results.
     frame: np.ndarray | None = None
+    integration: Integration = Integration()
 
 
 # ---------------------------------------------------------------------------
@@ -115,6 +119,9 @@ def _count_saturated_pixels(
 def _find_clipped_edges(
     analysis_image: np.ndarray,
     relative_edge_threshold: float = 0.05,
+    *,
+    peak: float | None = None,
+    threshold: float = 0.0,
 ) -> tuple[str, ...]:
     """Return image edges carrying significant processed analysis signal.
 
@@ -123,10 +130,11 @@ def _find_clipped_edges(
     ``relative_edge_threshold`` of that image's peak. This is a conservative
     reliability warning, not proof that the optical beam is clipped.
     """
-    peak = float(np.max(analysis_image))
-    if peak <= 0.0:
+    if peak is None:
+        peak = float(np.max(analysis_image))
+    if peak <= 0.0 or peak < threshold:
         return ()
-    edge_threshold = relative_edge_threshold * peak
+    edge_threshold = max(threshold, relative_edge_threshold * peak)
     edge_arrays = (
         ("top", analysis_image[0, :]),
         ("right", analysis_image[:, -1]),
@@ -208,13 +216,11 @@ def centroid(frame: np.ndarray,
     Returns:
         (cx, cy) in pixels (x=column, y=row).
     """
-    img = _prepare(frame, dark_frame, threshold)
-    total = img.sum()
-    if total == 0:
+    stats = moments(_prepare(frame, dark_frame, threshold))
+    if stats is None:
         h, w = frame.shape
         return w / 2.0, h / 2.0
-    cy, cx = center_of_mass(img)
-    return float(cx), float(cy)
+    return stats.x, stats.y
 
 
 def d4sigma_width(frame: np.ndarray,
@@ -231,35 +237,8 @@ def d4sigma_width(frame: np.ndarray,
     Returns:
         (wx, wy, theta) — D4σ widths (pixels), rotation angle (radians).
     """
-    img = _prepare(frame, dark_frame, threshold)
-    total = img.sum()
-    if total == 0:
-        return 0.0, 0.0, 0.0
-
-    h, w = img.shape
-    y_idx, x_idx = np.indices((h, w))
-
-    cx = np.sum(x_idx * img) / total
-    cy = np.sum(y_idx * img) / total
-
-    dx = x_idx - cx
-    dy = y_idx - cy
-
-    var_x = np.sum(dx * dx * img) / total
-    var_y = np.sum(dy * dy * img) / total
-    var_xy = np.sum(dx * dy * img) / total
-
-    cov = np.array([[var_x, var_xy], [var_xy, var_y]])
-    eigvals = np.linalg.eigvalsh(cov)
-
-    # eigvalsh returns ascending eigenvalues.  The public contract is
-    # major-axis diameter first; the analytic theta below is also the
-    # major-axis direction in image coordinates.
-    wx = 4.0 * np.sqrt(max(eigvals[1], 0))
-    wy = 4.0 * np.sqrt(max(eigvals[0], 0))
-    theta = 0.5 * np.arctan2(2.0 * var_xy, var_x - var_y)
-
-    return float(wx), float(wy), float(theta)
+    stats = moments(_prepare(frame, dark_frame, threshold))
+    return stats.ellipse if stats else (0.0, 0.0, 0.0)
 
 
 def fwhm_slice(frame: np.ndarray,
@@ -310,7 +289,10 @@ def fit_gaussian_2d(frame: np.ndarray,
         wx, wy are 1/e² half-widths (2σ) in pixels.
     """
     img = _prepare(frame, dark_frame, threshold)
+    return _fit_gaussian(img, moments(img))
 
+
+def _fit_gaussian(img: np.ndarray, stats: Moments | None) -> tuple[tuple, float]:
     h, w = img.shape
     if w < 4 or h < 4:
         return (w / 2.0, h / 2.0, 1.0, 1.0, 0.0, 1.0, 0.0), 0.0
@@ -318,16 +300,15 @@ def fit_gaussian_2d(frame: np.ndarray,
     # Skip fit if there's no meaningful signal (dark frame / pure noise)
     # Use peak-to-median ratio: a real laser spot dominates the frame median
     peak = float(np.max(img))
-    median = float(np.median(img))
-    if peak < 20.0 or peak < median * 3.0:
+    if stats is None or peak < 20.0 or peak < float(np.median(img)) * 3.0:
         return (w / 2.0, h / 2.0, 0.0, 0.0, 0.0, 0.0, 0.0), 0.0
 
     # --- Initial guess from moments ---
-    cx0, cy0 = centroid(img)
-    wx_d4, wy_d4, theta0 = d4sigma_width(img)
+    cx0, cy0 = stats.x, stats.y
+    wx_d4, wy_d4, theta0 = stats.ellipse
     sigma_x0 = max(wx_d4 / 4.0, 0.5)
     sigma_y0 = max(wy_d4 / 4.0, 0.5)
-    amplitude0 = float(np.max(img))
+    amplitude0 = peak
     offset0 = 0.0  # dark frame already subtracted
 
     a0, b0, c0 = _widths_theta_to_abc(sigma_x0, sigma_y0, theta0)
@@ -375,13 +356,15 @@ def fit_gaussian_2d(frame: np.ndarray,
     except (RuntimeError, ValueError, TypeError, np.linalg.LinAlgError):
         return (cx0, cy0, 2.0 * sigma_x0, 2.0 * sigma_y0, theta0, amplitude0, offset0), 0.0
 
-    # R² on full image
-    y_idx, x_idx = np.indices((h, w))
-    z_pred = _gaussian_2d((x_idx.ravel(), y_idx.ravel()),
-                          cx_fit, cy_fit, a_fit, b_fit, c_fit,
-                          amp_fit, off_fit)
-    ss_res = np.sum((img.ravel() - z_pred) ** 2)
-    ss_tot = np.sum((img.ravel() - np.mean(img)) ** 2)
+    # Evaluate every measured pixel without allocating full sensor coordinate grids.
+    ss_res = 0.0
+    for start in range(0, h, 128):
+        rows = img[start:start+128]
+        y_idx, x_idx = np.ogrid[start:start+len(rows), :w]
+        predicted = _gaussian_2d((x_idx, y_idx), cx_fit, cy_fit, a_fit, b_fit,
+                                 c_fit, amp_fit, off_fit)
+        ss_res += np.sum((rows - predicted) ** 2)
+    ss_tot = np.var(img, dtype=np.float64) * img.size
     r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else 0.0
 
     return (cx_fit, cy_fit, wx_fit, wy_fit, theta_fit, amp_fit, off_fit), float(r2)
@@ -428,33 +411,98 @@ def analyze_frame(frame: np.ndarray,
     else:
         img = prethreshold_img
 
-    cx, cy = centroid(img)
-    wx_d4, wy_d4, th_d4 = d4sigma_width(img)
-    fwhm_x_v, fwhm_y_v = fwhm_slice(img, cx, cy)
-
     raw_frame = (frame if full_resolution_raw_frame is None
                  else full_resolution_raw_frame)
     peak = float(np.max(raw_frame))
-    saturated_pixel_count = _count_saturated_pixels(
-        raw_frame,
-        raw_adc_max_value,
-        raw_peak_value=peak,
-    )
-    clipped_edges = _find_clipped_edges(img)
     pixel_area_ratio = raw_frame.size / frame.size
     power = float(np.sum(prethreshold_img) * pixel_area_ratio)
-    ellip = (min(wx_d4, wy_d4) / max(wx_d4, wy_d4)
-             if max(wx_d4, wy_d4) > 0 else 1.0)
+    result = _measure(img, moments(img), do_gaussian_fit, Integration(), peak, power)
+    result.saturated_pixel_count = _count_saturated_pixels(
+        raw_frame, raw_adc_max_value, raw_peak_value=peak)
+    result.clipped_edges = _find_clipped_edges(img)
+    attach_profiles(result, img)
+    result.frame = img.astype(np.float32)
+    return result
 
-    h, w = img.shape
-    cx_i = int(round(np.clip(cx, 0, w - 1)))
-    cy_i = int(round(np.clip(cy, 0, h - 1)))
-    row_profile = img[cy_i, :].copy()
-    col_profile = img[:, cx_i].copy()
 
-    if do_gaussian_fit:
-        (gc_x, gc_y, gw_x, gw_y, gth, gamp, goff), gr2 = \
-            fit_gaussian_2d(frame, dark_frame, threshold)
+_scratch = threading.local()
+
+
+def _subtract_dark(raw: np.ndarray, dark: np.ndarray) -> np.ndarray:
+    # One private buffer per analysis thread. Never publish it or mutate either
+    # camera array. Allocating a new 20 MP float32 image per frame is costly.
+    dtype = np.result_type(raw, dark)
+    buffer = getattr(_scratch, 'residual', None)
+    if buffer is None or buffer.shape != raw.shape or buffer.dtype != dtype:
+        _scratch.residual = buffer = np.empty(raw.shape, dtype)
+    return np.subtract(raw, dark, out=buffer)
+
+
+def analyze_adaptive_frame(frame: np.ndarray, dark_frame: np.ndarray | None,
+                           threshold: float, do_gaussian_fit: bool,
+                           raw_adc_max_value: float,
+                           empty_shape: tuple[int, int]) -> BeamResult:
+    """Native adaptive metrics with full-ROI power, saturation and boundary checks."""
+    # Finite nonnegative camera frames need no scratch copy without a dark frame.
+    raw = frame if frame.dtype in (np.float32, np.float64) else frame.astype(np.float32)
+    low, peak, _, _ = cv2.minMaxLoc(raw)
+    if low < 0 or not np.isfinite(peak):
+        raw = _prepare(raw, None)
+        peak = float(raw.max())
+    if dark_frame is None:
+        _scratch.residual = None
+        signed = raw
+    else:
+        signed = _subtract_dark(raw, dark_frame)
+    row_peaks = signed.max(axis=1)
+    if not np.all(np.isfinite(row_peaks)):
+        signed = np.nan_to_num(signed, nan=0, neginf=0, posinf=0)
+        row_peaks = signed.max(axis=1)
+    info, stats, img = integrate(signed, row_peaks, threshold)
+    if dark_frame is not None:
+        # Detection has used the signed noise. Power includes every positive
+        # residual in the camera ROI before the user's absolute threshold.
+        cv2.threshold(signed, 0, 0, cv2.THRESH_TOZERO, dst=signed)
+    power = cv2.sumElems(signed)[0]
+    edges = _find_clipped_edges(signed, peak=float(row_peaks.max()), threshold=threshold)
+    if img is None:
+        # Keep the previous zero-signal geometry, even for very thin camera ROIs.
+        shape = empty_shape if info.status == 'empty' else frame.shape
+        img = np.broadcast_to(np.float32(0), shape)
+    result = _measure(img, stats, do_gaussian_fit, info, peak, power)
+    result.saturated_pixel_count = _count_saturated_pixels(
+        frame, raw_adc_max_value, raw_peak_value=peak)
+    result.clipped_edges = edges
+    return result
+
+
+def attach_profiles(result: BeamResult, image: np.ndarray) -> None:
+    """Use the full live frame for display, independent of the integration box."""
+    height, width = image.shape
+    x = int(round(np.clip(result.centroid_x, 0, width - 1)))
+    y = int(round(np.clip(result.centroid_y, 0, height - 1)))
+    result.row_profile_y = np.arange(height, dtype=np.float64)
+    result.row_profile_values = image[:, x].astype(np.float64)
+    result.col_profile_x = np.arange(width, dtype=np.float64)
+    result.col_profile_values = image[y, :].astype(np.float64)
+
+
+def _measure(img: np.ndarray, stats: Moments | None, do_gaussian_fit: bool,
+             info: Integration, peak: float, power: float) -> BeamResult:
+    """Measure slices and fit in local pixels, return positions in the camera ROI."""
+    x, y = info.box[:2] if info.box else (0, 0)
+    cx, cy = (stats.x, stats.y) if stats else (img.shape[1] / 2, img.shape[0] / 2)
+    wx_d4, wy_d4, th_d4 = stats.ellipse if stats else (0.0, 0.0, 0.0)
+    ellip = wy_d4 / wx_d4 if wx_d4 > 0 else 1.0
+    # Round in the same coordinate system as the raw profiles. Translating
+    # first can change which pixel wins a half-integer tie.
+    fwhm_x_v, fwhm_y_v = fwhm_slice(img, round(cx) - x, round(cy) - y)
+
+    if do_gaussian_fit and (info.accepted or info.status == 'empty'):
+        local = Moments(cx - x, cy - y, stats.xx, stats.yy, stats.xy) if stats else None
+        (gc_x, gc_y, gw_x, gw_y, gth, gamp, goff), gr2 = _fit_gaussian(img, local)
+        gc_x += x
+        gc_y += y
     else:
         gc_x = gc_y = gw_x = gw_y = gth = gamp = goff = gr2 = 0.0
 
@@ -477,11 +525,5 @@ def analyze_frame(frame: np.ndarray,
         peak_fluence=peak,
         total_power=power,
         ellipticity=ellip,
-        saturated_pixel_count=saturated_pixel_count,
-        clipped_edges=clipped_edges,
-        row_profile_y=np.arange(h, dtype=np.float64),
-        row_profile_values=col_profile,
-        col_profile_x=np.arange(w, dtype=np.float64),
-        col_profile_values=row_profile,
-        frame=img.astype(np.float32),
+        integration=info,
     )

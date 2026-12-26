@@ -120,6 +120,12 @@ class Settings:
                     self.width.on('blur', on('display_width'))
                 with ui.tab_panel(analysis_tab):
                     with ui.row().classes('items-center gap-3'):
+                        self.integration = ui.toggle(
+                            {'adaptive': 'Adaptive · native px', 'full': 'Full ROI'},
+                            value='adaptive' if options.adaptive else 'full').props('dense no-caps')
+                        self.integration.on_value_change(on('integration'))
+                        self.integration.tooltip('Adaptive integrates one spot at native resolution. '
+                                                 'Full ROI includes the entire field at Analysis px.')
                         ui.label('Analysis px:')
                         self.analysis_width = ui.number(value=options.max_width, min=128, max=2048,
                                                         format='%d').classes('w-18')
@@ -173,12 +179,20 @@ class LiveWidgets:
             with splitter.after, ui.column().classes('beam-sidebar w-full gap-1 q-pa-sm'):
                 with ui.row().classes('items-center gap-2'):
                     ui.label('Results').classes('text-subtitle2 text-bold')
-                    self.average = ui.badge('').classes('text-caption')
+                    self.average = ui.badge('').classes('text-caption').style(
+                        'width: 7.25rem; justify-content: center')
                     self.metric = ui.select(display.enabled_metrics(options.gaussian),
                                             value=display.metric).classes('w-20').props('dense')
                     self.metric.on_value_change(on('metric'))
                     self.unit = ui.select(['px'], value='px').classes('w-20').props('dense')
                     self.unit.on_value_change(on('unit'))
+                    self.integration = ui.badge('Window —', color='grey-6').classes(
+                        'text-caption beam-integration').style('width: 9rem; justify-content: center')
+                    with self.integration:
+                        self.integration_tip = ui.tooltip('').props('max-width=26rem').classes('text-body2')
+                    self.skipped = ui.label('').classes('text-caption').style('color: #934009')
+                    with self.skipped:
+                        self.skipped_tip = ui.tooltip('').props('max-width=26rem').classes('text-body2')
                 self.names, self.values = {}, {}
                 with ui.element('div').classes('beam-meter'):
                     for fields, columns in ((('centroid', 'major', 'minor'), '1fr 1.2fr'),

@@ -29,6 +29,7 @@ class TestMetricControls(WebTest):
         self.assertEqual(self.stream.token, token)
 
     async def test_input_drafts_survive_ticks_and_committed_values_survive_takeover(self):
+        self.settings.integration.value = 'full'
         for name, value in (('analysis_width', 1024), ('font', 120), ('window', 25)):
             with self.subTest(setting=name):
                 field = getattr(self.settings, name)
@@ -91,6 +92,7 @@ class TestMetricControls(WebTest):
                     notify.assert_called_once()
 
     async def test_takeover_preserves_metric_fallback_and_window_samples(self):
+        self.settings.integration.value = 'full'
         self.settings.metrics['gaussian'].value = True
         self.view.live.metric.value = '1/e²'
         self.settings.metrics['gaussian'].value = False
@@ -119,6 +121,7 @@ class TestMetricControls(WebTest):
         self.view.sync()
 
     async def test_lower_bit_depth_clamps_worker_and_ui_with_one_warning(self):
+        self.settings.integration.value = 'full'
         self.settings.average.value = True
         threshold = self.view.live.threshold
         await self.set_depth(12)

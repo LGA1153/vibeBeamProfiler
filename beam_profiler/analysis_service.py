@@ -11,9 +11,13 @@ import cv2
 import numpy as np
 
 from ._camera_base import FrameSnapshot
-from .beam_analysis import BeamResult, analyze_frame
+from .beam_analysis import BeamResult, analyze_adaptive_frame, analyze_frame, attach_profiles
 from .measurement_statistics import AveragedBeamStatistics
 from .utils import max_value_for_bit_depth
+
+
+# Synthetic data has a 5-count pedestal and 2-count RMS noise.
+DEMO_THRESHOLD = 12.0
 
 
 @dataclass(frozen=True)
@@ -23,6 +27,7 @@ class AnalysisSettings:
     gaussian: bool = False
     bit_depth: int = 8
     background: np.ndarray | None = None
+    adaptive: bool = True
 
 
 @dataclass(frozen=True)
@@ -31,6 +36,7 @@ class AnalysisSnapshot:
     result: BeamResult
     statistics: AveragedBeamStatistics | None
     configuration_token: tuple
+    recent_windows: tuple[str, ...] = ()
 
 
 def analyze_snapshot(frame_snapshot: FrameSnapshot,
@@ -42,25 +48,31 @@ def analyze_snapshot(frame_snapshot: FrameSnapshot,
         raise ValueError('Empty camera frame')
     analysis_width = max(1, min(width, settings.max_width))
     analysis_height = max(1, int(height * analysis_width / width))
-    small = frame
     dark = settings.background
     if dark is not None and dark.shape != frame.shape:
         raise ValueError('Background geometry does not match current ROI')
-    if analysis_width != width:
-        small = cv2.resize(frame, (analysis_width, analysis_height),
-                           interpolation=cv2.INTER_AREA)
-        if dark is not None:
-            dark = cv2.resize(dark, (analysis_width, analysis_height),
-                              interpolation=cv2.INTER_AREA)
-    result = analyze_frame(
-        small, dark_frame=dark, threshold=settings.threshold,
-        do_gaussian_fit=settings.gaussian, full_resolution_raw_frame=frame,
-        raw_adc_max_value=max_value_for_bit_depth(settings.bit_depth),
-    )
-    if small is not frame:
-        scale_x, scale_y = width / analysis_width, height / analysis_height
-        # Prepared image is retained by analyze_frame until replaced below.
+    maximum = max_value_for_bit_depth(settings.bit_depth)
+    if settings.adaptive:
+        result = analyze_adaptive_frame(
+            frame, dark, settings.threshold, settings.gaussian, maximum,
+            empty_shape=(analysis_height, analysis_width))
+        has_signal = result.integration.status != 'empty'
+    else:
+        small = frame
+        if analysis_width != width:
+            small = cv2.resize(frame, (analysis_width, analysis_height),
+                               interpolation=cv2.INTER_AREA)
+            if dark is not None:
+                dark = cv2.resize(dark, (analysis_width, analysis_height),
+                                  interpolation=cv2.INTER_AREA)
+        result = analyze_frame(
+            small, dark_frame=dark, threshold=settings.threshold,
+            do_gaussian_fit=settings.gaussian, full_resolution_raw_frame=frame,
+            raw_adc_max_value=maximum,
+        )
         has_signal = bool(np.any(result.frame > 0))
+    if analysis_width != width and (not settings.adaptive or not has_signal):
+        scale_x, scale_y = width / analysis_width, height / analysis_height
         if has_signal:
             result.centroid_x = (result.centroid_x + 0.5) * scale_x - 0.5
             result.centroid_y = (result.centroid_y + 0.5) * scale_y - 0.5
@@ -77,12 +89,7 @@ def analyze_snapshot(frame_snapshot: FrameSnapshot,
         for name in ('gauss_wx', 'gauss_wy', 'd4sigma_wx', 'd4sigma_wy',
                      'fwhm_x', 'fwhm_y'):
             setattr(result, name, getattr(result, name) * scale_x)
-    x = int(round(np.clip(result.centroid_x, 0, width - 1)))
-    y = int(round(np.clip(result.centroid_y, 0, height - 1)))
-    result.row_profile_y = np.arange(height, dtype=np.float64)
-    result.row_profile_values = frame[:, x].astype(np.float64)
-    result.col_profile_x = np.arange(width, dtype=np.float64)
-    result.col_profile_values = frame[y, :].astype(np.float64)
+    attach_profiles(result, frame)
     result.frame = frame
     return result
 

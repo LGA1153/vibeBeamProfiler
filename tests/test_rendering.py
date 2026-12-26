@@ -79,6 +79,7 @@ class TestRenderUpdates(WebTest):
         self.assertEqual(self.view.live.title.text, 'Idle')
 
     async def test_image_and_plot_keys_are_independent_of_cursor_reference_and_units(self):
+        self.view.settings.integration.value = 'full'
         published = self.publish(53)
         await self.render()
         await self.render()

@@ -96,6 +96,7 @@ class TestNumericControls(WebTest):
         self.assertEqual((self.live.exposure.min, self.live.exposure.max), (44, 830000))
 
     async def test_measured_reference_can_be_replaced_one_coordinate_at_a_time(self):
+        self.settings.integration.value = 'full'
         self.publish()
         await self.tick(self.browser)
         await self.click(self.browser, 'Set Ref')
