@@ -3181,6 +3181,9 @@ def main():
     demo = args.demo
 
     from nicegui import ui, app
+    from beam_profiler.server_shutdown import configure_websocket_shutdown
+
+    app.on_startup(configure_websocket_shutdown)
 
     # Shared state — survives page refreshes
     shared = {
