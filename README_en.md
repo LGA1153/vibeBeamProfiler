@@ -2,11 +2,18 @@
 
 Low-cost laser beam profiler using industrial cameras. Real-time 2D Gaussian
 fit, D4σ width, alignment overlay, and dark-frame subtraction — all in a
-browser. Handy optics lab companion, not a metrology instrument.
+browser.
 
-> **Note:** The beam metrics (D4σ, Gaussian fit, FWHM) have not been validated
-> against ISO 11146 or calibrated against a reference. Use them for alignment
-> and relative comparisons, not for certified measurements.
+> **Algorithm review** — Codex (GPT-6.3 Astra Max) reviewed the beam analysis
+> algorithms and their implementation and checked the results using synthetic
+> images. With proper experimental procedures and the
+> [measurement conditions](#experimental-and-measurement-conditions) described
+> below, the **beam centroid and principal-axis D4σ beam widths** calculated
+> by the profiler follow the corresponding definitions in
+> [ISO 11146-1:2021](https://www.iso.org/standard/77769.html).
+>
+> The profiler is intended for alignment and relative comparisons and has
+> not been calibrated for metrology.
 
 Supported cameras: Hikvision USB3/GigE (MVS SDK) · Teledyne Photometrics
 PCIe sCMOS (PVCAM/PyVCAM)
@@ -182,6 +189,28 @@ On launch, the extracted app creates its own `runtime/` beside the EXE.
 | **Ellipticity** | Minor / major axis ratio (always ≤ 1) |
 
 ## Calculation definitions and processing pipeline
+
+### Experimental and measurement conditions
+
+The statement above applies to the stigmatic and simple astigmatic beams
+covered by ISO 11146-1. The profiler uses intensity-weighted first moments for
+the centroid and second central moments for the widths along the two principal
+axes. Check the following conditions when taking measurements.
+
+- **Exposure and sampling** — Keep the camera within its linear response range
+  and avoid saturation. Sample the beam adequately even along its minor axis.
+  In **Full ROI** mode, increase **Analysis px** to check whether the measured
+  widths change appreciably.
+- **Beam coverage and integration** — The sensor, camera ROI and integration
+  window must each capture the beam, including faint tails that contribute
+  appreciably to the second moments. Keep other spots and stray light out of
+  the integration region.
+- **Background and threshold** — Block the beam and click **Bg** without
+  changing exposure, gain, readout mode or pixel format. Unblock the beam and
+  vary **Thr** slightly to check whether residual background or loss of the
+  beam tails appreciably shifts the centroid or changes the widths.
+- **Pulsed beams** — Set trigger timing and exposure for the repetition rate
+  so each exposure records the intended number of pulses.
 
 ### Data, coordinates, and units
 
