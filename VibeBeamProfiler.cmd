@@ -6,7 +6,7 @@ if exist ".venv\Scripts\python.exe" (
 ) else (
     where.exe uv.exe >nul 2>nul
     if errorlevel 1 (
-        echo No project environment found. Install uv or use the portable ZIP.
+        echo No project environment found. Install uv or use the portable .7z archive.
         if "%~1"=="" pause
         popd
         exit /b 1

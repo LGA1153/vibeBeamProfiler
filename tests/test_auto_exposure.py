@@ -1,9 +1,10 @@
 import unittest
-from ctypes import POINTER, c_ubyte, cast
-from unittest.mock import Mock
+from ctypes import POINTER, Structure, c_float, c_ubyte, cast
+from unittest.mock import Mock, patch
 
 import numpy as np
 
+from beam_profiler import camera_hikvision as mvs
 from beam_profiler._camera_base import BaseCamera, CameraError
 from beam_profiler.auto_exposure import (
     AutoExposureStatus,
@@ -332,6 +333,14 @@ class FakeHikvisionSdk:
         return 0
 
 
+class FakeFrameInfo(Structure):
+    _fields_ = [('fExposureTime', c_float)]
+
+
+class FakeFrameOut(Structure):
+    _fields_ = [('pBufAddr', POINTER(c_ubyte)), ('stFrameInfo', FakeFrameInfo)]
+
+
 class FakeHikvisionGrabSdk:
     def __init__(self, *, exposure_us=830_000.0, get_result=0):
         self.exposure_us = exposure_us
@@ -370,6 +379,13 @@ class FakeHikvisionGrabSdk:
 
 
 class TestHikvisionExposureAdapter(unittest.TestCase):
+    def setUp(self):
+        if not HikvisionCamera.is_sdk_available():
+            self.enterContext(patch.multiple(
+                mvs, create=True, MV_EXPOSURE_AUTO_MODE_OFF=0, MV_GAIN_MODE_OFF=0,
+                MV_FRAME_OUT=FakeFrameOut,
+            ))
+
     def make_camera(self, sdk):
         camera = HikvisionCamera.__new__(HikvisionCamera)
         BaseCamera.__init__(camera)
@@ -411,10 +427,6 @@ class TestHikvisionExposureAdapter(unittest.TestCase):
         self.assertEqual(actual, 3.0)
         camera._disable_auto_feature.assert_called_once_with("GainAuto", 0)
 
-    @unittest.skipUnless(
-        HikvisionCamera.is_sdk_available(),
-        "Hikvision MVS SDK is unavailable",
-    )
     def test_single_frame_uses_timeout_and_balances_sdk_calls(self):
         sdk = FakeHikvisionGrabSdk()
         camera = self.make_camera(sdk)
@@ -430,10 +442,6 @@ class TestHikvisionExposureAdapter(unittest.TestCase):
         self.assertEqual(sdk.free_calls, 1)
         self.assertEqual(sdk.stop_calls, 1)
 
-    @unittest.skipUnless(
-        HikvisionCamera.is_sdk_available(),
-        "Hikvision MVS SDK is unavailable",
-    )
     def test_single_frame_rejects_stale_exposure_metadata(self):
         sdk = FakeHikvisionGrabSdk(exposure_us=1000.0)
         camera = self.make_camera(sdk)

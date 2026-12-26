@@ -112,6 +112,7 @@ class TestHikvisionSelection(unittest.TestCase):
             self.handle.MV_CC_SetEnumValue.assert_not_called()
             self.camera.open_selected(selected, exposure_us=10000, gain=0)
         self.camera._set_exposure_gain.assert_called_once()
+        self.camera.get_int_param = Mock(return_value=1500)
         self.assertEqual(self.camera.get_network_info()['mac'], selected.mac)
 
 

@@ -15,7 +15,7 @@
 
 ### 拿到便携包
 
-1. 把 Windows x64 ZIP **完整解压**到有写入权限的文件夹，保留 EXE 旁的 `app/`。
+1. [下载最新版 Windows x64 便携包（.7z）](https://github.com/lga1153/vibeBeamProfiler/releases/latest/download/VibeBeamProfiler-windows-x64.7z)。在 Windows 11 24H2 或更高版本中，右键选择“全部解压缩”。如果没有该选项，可用 [7-Zip](https://www.7-zip.org/) 解压。请选择有写入权限的文件夹，保留 EXE 旁的 `app/`。
 2. 双击 **`VibeBeamProfiler.exe`**。浏览器自动打开，终端显示后端状态。无需安装 Python、uv 或联网下载依赖。
 3. 没有相机也可以运行。在解压目录打开 PowerShell，执行 `.\VibeBeamProfiler.exe --demo` 即可观察合成光斑。使用真机前请安装对应的厂商驱动。
 
@@ -125,15 +125,29 @@ Windows 交互式终端默认每秒更新一次。**Web UI** 表示是否有持�
 
 ### 构建 Windows x64 便携包
 
-在安装了 uv 的 Windows x64 开发机上，从项目根目录运行
+**GitHub 发布**仅手动触发。工作流加入默认分支后，在 GitHub 选择
+**Actions → Publish Windows x64 → Run workflow**，选定要发布的分支。单元测试只在本地运行。
+
+工作流先构建、验证并上传新包，然后将 `latest` 标签指向本次提交。新正式版公开后，
+工作流会删除先前的 `latest` Release（包括说明和全部附件）。标题显示 `pyproject.toml`
+中的版本号。即使版本号变化，下载文件名也固定为 `VibeBeamProfiler-windows-x64.7z`，
+链接保持不变。其他版本不受影响。仓库设置须允许更新该标签和 Release。
+
+**本地构建**需要 Windows x64、uv 和 [7-Zip](https://www.7-zip.org/)。
+将 7-Zip 安装到默认位置，或把 `7z.exe` 所在目录加入 `PATH`，然后从项目根目录运行以下命令。
 
 ```powershell
-uv run --locked --managed-python --python 3.12 tools/build_windows.py
+uv run --no-project --managed-python --python 3.12 tools/build_windows.py
 ```
 
+只生成 `dist/VibeBeamProfiler-<版本>-windows-x64.7z`。
+
 构建脚本用 `uv sync --locked` 准备独立的临时环境，复用 uv 管理的 CPython
-及其 pip 随附的 Windows 启动器，检查 EXE 版本和模块导入，再生成
-`dist/VibeBeamProfiler-<版本>-windows-x64.zip`。只需分发 ZIP。
+及其 pip 随附的 Windows 启动器。打包时排除依赖库的测试数据、网页调试映射文件
+以及应用未使用的 OpenCV 视频插件等组件。脚本会把新包解压到临时目录，用解压出的
+程序验证启动器、分析、JPEG 编码和 SVG 图表，通过后才替换输出文件。
+升级依赖或增加功能时，请复核 `tools/build_windows.py`
+中的文件筛选规则，并测试实际解压出的程序。
 项目的 `.venv/`、`runtime/`、厂商 SDK 和相机配置均不随包分发。
 解压后的程序会在 EXE 旁创建自己的 `runtime/`。
 
@@ -412,6 +426,7 @@ tests/                       # 标准库 unittest 测试
 live_profiler_web.py         # NiceGUI 浏览器端光束分析仪（主入口）
 VibeBeamProfiler.cmd         # Windows 源码启动脚本
 tools/build_windows.py       # Windows x64 便携包构建
+.github/workflows/windows.yml # 手动构建并发布 Windows 便携版
 AGENTS.md                    # 仅供编码代理使用的仓库契约
 runtime/                     # 被忽略的本地配置、采集、导出与日志
 ```

@@ -15,9 +15,9 @@ PCIe sCMOS (PVCAM/PyVCAM)
 
 ## Starting on Windows
 
-### Using the portable ZIP
+### Using the portable build
 
-1. **Extract the entire Windows x64 ZIP** to a writable folder. Keep `app/` next to the EXE.
+1. [Download the latest Windows x64 build (.7z)](https://github.com/lga1153/vibeBeamProfiler/releases/latest/download/VibeBeamProfiler-windows-x64.7z). On Windows 11 24H2 or later, right-click it and choose **Extract All**. If that option is unavailable, use [7-Zip](https://www.7-zip.org/). Extract to a writable folder and keep `app/` next to the EXE.
 2. Double-click **`VibeBeamProfiler.exe`**. The browser opens automatically and the terminal shows the server status. Python, uv and an internet connection are unnecessary on the receiving machine.
 3. To try synthetic data without a camera, open PowerShell in that folder and run `.\VibeBeamProfiler.exe --demo`. Install the appropriate vendor drivers for real hardware.
 
@@ -53,7 +53,7 @@ No additional Python package needed (the MVS Python bindings ship with the SDK).
 #### Teledyne Photometrics (PVCAM)
 
 1. Install the [PVCAM driver](https://www.teledynevisionsolutions.com/products/pvcam-sdk-amp-driver/)
-2. PyVCAM ships in the portable ZIP. For a source checkout, uv installs it.
+2. PyVCAM ships in the portable build. For a source checkout, uv installs it.
 
 The PVCAM runtime DLLs are bundled with the driver; no environment variable needed.
 
@@ -94,7 +94,7 @@ port 8080 is busy, browser mode automatically tries ports 8081 through 8179.
 An explicitly specified `--port` is used strictly and reports an error if it
 is already occupied. Native mode continues to choose an available port
 automatically unless `--port` is specified. The locked environment and the
-portable ZIP omit optional pywebview. Browser mode is the default.
+portable builds omit optional pywebview. Browser mode is the default.
 
 On first use, select a device in **Available**, click **Connect**, then click
 **Start**. In subsequent sessions, **Settings → Camera → Restore last camera at
@@ -136,18 +136,37 @@ Each file rolls at about 10 MiB with up to five backups. If the writer falls beh
 and the queue fills, the app skips records and reports the count. Logs can include
 device identifiers. Review them before sharing.
 
-### Building the Windows x64 ZIP
+### Building the Windows x64 archive
 
-On a Windows x64 development machine with uv, run this from the project root
+**Publishing on GitHub** is manual. Once the workflow is on the default
+branch, select **Actions → Publish Windows x64 → Run workflow** and choose
+the branch to publish. Unit tests run locally.
+
+The workflow builds, verifies and uploads the archive before replacing the
+entire `latest` release, including its notes and attachments. It points the
+`latest` tag at the selected commit and publishes the new release with the
+version from `pyproject.toml` in its title. The download filename stays
+`VibeBeamProfiler-windows-x64.7z`. This also applies when the version changes.
+Other releases are untouched. The repository must allow updates to this tag
+and release.
+
+**Local build** requires uv and [7-Zip](https://www.7-zip.org/) on Windows x64.
+Install 7-Zip in its default location or put `7z.exe` on `PATH`.
+Run the following command from the project root.
 
 ```powershell
-uv run --locked --managed-python --python 3.12 tools/build_windows.py
+uv run --no-project --managed-python --python 3.12 tools/build_windows.py
 ```
 
-The script prepares a separate temporary environment with `uv sync --locked`,
-uses uv-managed CPython and the Windows launcher bundled with its pip,
-checks the EXE version and module imports, then creates
-`dist/VibeBeamProfiler-<version>-windows-x64.zip`. Distribute that ZIP.
+The only output is `dist/VibeBeamProfiler-<version>-windows-x64.7z`.
+
+The script prepares an isolated environment with `uv sync --locked` and uses
+uv-managed CPython and the Windows launcher bundled with pip. It omits dependency
+test data, JavaScript source maps and unused components such as OpenCV video I/O
+plugins. Before replacing the output file, it extracts the new archive and
+checks the launcher, analysis, JPEG encoding and SVG plots in that copy.
+When changing dependencies or adding features, review the file
+filters in `tools/build_windows.py` and test the extracted build.
 It excludes the project's `.venv/`, `runtime/`, camera settings and vendor SDKs.
 On launch, the extracted app creates its own `runtime/` beside the EXE.
 
@@ -476,7 +495,8 @@ beam_profiler/               # Core library
 tests/                       # Standard-library unittest suite
 live_profiler_web.py         # NiceGUI browser-based profiler (primary UI)
 VibeBeamProfiler.cmd         # Windows launcher for a source checkout
-tools/build_windows.py       # Windows x64 portable ZIP builder
+tools/build_windows.py       # Windows x64 portable 7z builder
+.github/workflows/windows.yml # Manual Windows build and release
 AGENTS.md                    # Agent-only repository contract
 runtime/                     # Ignored local configs, captures, exports, logs
 ```

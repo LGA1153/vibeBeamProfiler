@@ -1,10 +1,11 @@
-"""Build the portable Windows x64 ZIP with uv and its managed CPython 3.12."""
+"""Build the portable Windows x64 .7z with 7-Zip and uv-managed CPython 3.12."""
 
 from __future__ import annotations
 
+import argparse
 import io
 import os
-from pathlib import Path
+from pathlib import Path, PurePath
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,47 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 BASE = Path(sys.base_prefix)
 NAME = 'VibeBeamProfiler'
+
+
+def runtime_dependency(path: PurePath) -> bool:
+    """Filter paths relative to the locked environment's site-packages."""
+    package, *parts = path.parts
+    if '__pycache__' in parts or path.suffix in {'.pyc', '.whl'}:
+        return False
+    if package.endswith('.dist-info') or path.name.upper().startswith(('LICENSE', 'NOTICE', 'COPYING')):
+        return True
+    if package in {'_virtualenv.pth', '_virtualenv.py'}:
+        return False
+    if path.suffix in {'.pyi', '.pyx', '.pxd', '.pxi', '.c', '.cpp', '.h', '.hpp', '.lib', '.a'}:
+        return False
+    if package in {'numpy', 'scipy', 'matplotlib', 'mpl_toolkits'} and 'tests' in parts:
+        return False
+    # Markdown, reStructuredText and PDF/PostScript output are unused. Plots are SVG.
+    if package in {'docutils', 'pygments', 'lxml', 'lxml_html_clean', 'fontTools'}:
+        return False
+    if package == 'nicegui':
+        if path.suffix == '.map':
+            return False
+        if len(parts) > 1 and parts[0] == 'elements' and parts[1] in {
+            'aggrid', 'codemirror', 'echart', 'joystick', 'json_editor', 'leaflet',
+            'mermaid', 'plotly', 'scene', 'xterm',
+        }:
+            return False
+    # Vendor SDKs deliver camera frames. OpenCV resizes and encodes still images.
+    if package == 'cv2':
+        return not (path.match('cv2/opencv_videoio_ffmpeg*.dll')
+                    or path.match('cv2/data/haarcascade_*.xml'))
+    if package == 'PIL' and path.name.partition('.')[0] in {
+        '_avif', '_webp', '_imagingtk', '_imagingft',
+    }:
+        return False
+    # Keep optimize, ndimage and their transitive dependencies, including both BLAS DLLs.
+    if package == 'scipy' and parts and parts[0] in {
+        'cluster', 'datasets', 'differentiate', 'fftpack', 'integrate', 'interpolate',
+        'io', 'odr', 'signal', 'stats',
+    }:
+        return False
+    return True
 
 
 def write_launcher(folder: Path) -> Path:
@@ -59,13 +101,18 @@ def stage(work: Path, folder: Path) -> Path:
     for name in ('python.exe', 'python312.dll', 'python3.dll', 'vcruntime140.dll',
                  'vcruntime140_1.dll', 'LICENSE.txt'):
         shutil.copyfile(BASE / name, app / name)
-    for name in ('Lib', 'DLLs', 'tcl'):
+    for name in ('Lib', 'DLLs'):
         shutil.copytree(BASE / name, app / name, ignore=shutil.ignore_patterns(
-            'site-packages', 'ensurepip', '__pycache__', '*.pyc'))
+            'site-packages', 'ensurepip', '__pycache__', '*.pyc', 'idlelib', 'tkinter',
+            'turtledemo', '_tkinter.pyd', 'tcl86t.dll', 'tk86t.dll', '_test*.pyd', '_ctypes_test.pyd'))
+    source_site = env / 'Lib/site-packages'
     site = app / 'Lib/site-packages'
-    (env / 'Lib/site-packages').rename(site)
-    for marker in (site / '_virtualenv.pth', site / '_virtualenv.py', *site.glob('*.whl')):
-        marker.unlink(missing_ok=True)
+    for source in source_site.rglob('*'):
+        relative = source.relative_to(source_site)
+        if source.is_file() and runtime_dependency(relative):
+            target = site / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            source.rename(target)
     # Isolate imports from the current directory, user site, registry and PYTHONPATH.
     (app / 'python312._pth').write_text('.\nLib\nDLLs\nLib\\site-packages\n', encoding='ascii')
     for name in ('LICENSE', 'README.md', 'README_zh.md'):
@@ -78,37 +125,77 @@ def stage(work: Path, folder: Path) -> Path:
     return write_launcher(folder)
 
 
+def find_7zip() -> Path | None:
+    executable = shutil.which('7z.exe')
+    if executable:
+        return Path(executable).resolve()
+    installed = Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / '7-Zip/7z.exe'
+    return installed if installed.is_file() else None
+
+
+def write_archive(folder: Path, output: Path, seven_zip: Path) -> None:
+    # Never let "7z a" update an existing archive and retain obsolete files.
+    if output.exists():
+        raise FileExistsError(output)
+    subprocess.run(
+        [seven_zip, 'a', '-t7z', '-mx=9', '-ms=on', '-mqs=on', '-mmt=2', '-bd',
+         '-xr!__pycache__', '-xr!*.pyc', str(output.resolve()), folder.name],
+        cwd=folder.parent, check=True)
+
+
 def build() -> Path:
     if (sysconfig.get_platform() != 'win-amd64' or sys.version_info[:2] != (3, 12)
             or sys.implementation.name != 'cpython'):
         raise SystemExit('Build with uv-managed CPython 3.12 on Windows x64.')
+    seven_zip = find_7zip()
+    if seven_zip is None:
+        raise SystemExit('Install 7-Zip in Program Files or add 7z.exe to PATH to build the archive.')
     with (ROOT / 'pyproject.toml').open('rb') as file:
         version = tomllib.load(file)['project']['version']
-    output = ROOT / 'dist' / f'{NAME}-{version}-windows-x64.zip'
+    output = ROOT / 'dist' / f'{NAME}-{version}-windows-x64.7z'
     output.parent.mkdir(exist_ok=True)
     (ROOT / 'runtime').mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='Windows build ', dir=ROOT / 'runtime') as temp:
         work = Path(temp)
-        folder = work / NAME
-        executable = stage(work, folder)
-        report = subprocess.check_output([executable, '--version'], cwd=work, text=True, timeout=30)
+        staged = work / NAME
+        launcher = stage(work, staged)
+        archive = work / output.name
+        print(f'Compressing {output.name} ...', flush=True)
+        write_archive(staged, archive, seven_zip)
+
+        # Extract to a different path to test both archive integrity and relocation.
+        verified = work / 'extracted'
+        subprocess.run([seven_zip, 'x', '-bd', f'-o{verified}', archive], check=True)
+        folder = verified / NAME
+        report = subprocess.check_output(
+            [folder / launcher.name, '--version'], cwd=verified, text=True, timeout=30)
         if report.strip() != f'{NAME} {version}':
             raise RuntimeError(f'Unexpected launcher version: {report!r}')
+        # Exercise lazy imports in the extracted runtime, without a camera or server.
+        check = """
+import pyvcam
+from beam_profiler._camera_base import FrameSnapshot
+from beam_profiler.analysis_service import make_demo_frame, analyze_snapshot, AnalysisSettings
+from beam_profiler.image_rendering import encode_display_image
+from beam_profiler.plots import render_plots
+from beam_profiler.presentation import Units
+from beam_profiler.profiler_view import MainView
+from beam_profiler.web_ui import ProfilerSite
+
+frame = make_demo_frame()
+result = analyze_snapshot(FrameSnapshot(frame, {}, 0, 1, 0.0), AnalysisSettings(gaussian=True))
+encode_display_image(frame, 640, 512, 'inferno')
+render_plots(result, Units())
+"""
         subprocess.run(
-            [folder / 'app/python.exe', '-B', '-c',
-             'import cv2, numpy, scipy, matplotlib, nicegui, pyvcam; '
-             'from beam_profiler.web_ui import ProfilerSite'],
-            cwd=work, check=True, timeout=90,
+            [folder / 'app/python.exe', '-B', '-c', check],
+            cwd=verified, check=True, timeout=90,
             env={k: v for k, v in os.environ.items() if k != 'MVCAM_COMMON_RUNENV'})
-        print(f'Compressing {output.name} ...', flush=True)
-        package = work / output.name
-        with zipfile.ZipFile(package, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=4) as archive:
-            for path in sorted(folder.rglob('*')):
-                if path.is_file() and '__pycache__' not in path.parts and path.suffix != '.pyc':
-                    archive.write(path, path.relative_to(work))
-        package.replace(output)
+        archive.replace(output)
+        print(f'{output} ({output.stat().st_size / 2**20:.2f} MiB)')
     return output
 
 
 if __name__ == '__main__':
-    print(build())
+    argparse.ArgumentParser(description=__doc__).parse_args()
+    build()
