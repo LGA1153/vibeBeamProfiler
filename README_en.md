@@ -509,12 +509,32 @@ width before the groups stack on very narrow panels.
 | **Camera** | Exp (us) + Auto Exp — targets 90% of ADC full scale and accepts 85–95%; acquisition pauses during adjustment. No signal, exposure limits, capture failures, and iteration limits are reported separately instead of as success. |
 | **Background** | Bg Capture / Clear for dark-frame subtraction. Exposure, gain, readout, or pixel-format changes retain the dark frame but label it `Bg: ON (stale)` until recaptured or cleared. Thr (threshold) zeroes pixels below the given value *after* dark-frame subtraction. |
 | **FPS / warnings** | Cam / UI / Plot frame rates plus independent `SAT` and `EDGE` live-frame reliability states and a `COLOR: mono` warning for converted color/Bayer frames |
-| **Profiles / Histogram** | Collapsible X/Y slice profiles and intensity histogram |
+| **Profiles / Histogram** | Raw X/Y profiles and a 64-bin intensity histogram. The histogram counts every pixel in the camera ROI and shows counts on a log scale. Each panel collapses independently. |
+
+**Reading the frame rates**
+
+The main UI and diagnostic plots each target about 20 FPS. Each plot update takes the latest
+analysis and skips older frames. If the next frame has not arrived, the preview checks again
+once after about 10 ms. For large images, workers count pixels in parallel. The histogram
+assigns each raw pixel to a bin before storing the bin number (0–63) in a byte. High-bit-depth
+and fractional inputs retain the same bin boundaries. Raw frames and measurements are unchanged.
+
+- **Cam** estimates the camera rate from the acquisition sequence numbers of analyzed frames.
+  The terminal shows **Acquisition** and **Analysis** separately. The synthetic Demo source
+  targets about 30 FPS.
+- **UI** counts UI loop iterations. **Plot** counts complete sets of X/Y profiles and a histogram
+  rendered by the server per second. The server skips unchanged frame and unit combinations.
+  The browser can reuse identical charts.
+- If **Plot** stays low, check **Acquisition** and **Analysis** first. Long exposures, sensor
+  readout and analysis time can limit the supply of new frames. Short-term readings vary with
+  the sampling window and system scheduling.
 
 **Settings panel** (toggle via header ⚙ button, 4 tabs):
 - **Camera** includes startup restore, pixel format, sCMOS readout, gain, exposure limits and explicit SDK **Save** / **Load** using `runtime/camera_config.cfg`. Acquisition pauses for SDK file operations. Hardware settings are read back even after a partial failure.
 - **ROI:** center CX/CY + W/H in px, validated against sensor
-- **Display:** colormap, max px
+- **Display** controls the colormap and preview size. By default, the preview follows the window.
+  Enter **Max px** and leave the field to set a preview width limit. Reload the page to restore
+  automatic sizing. This setting leaves the camera ROI, measurements and histogram unchanged.
 - **Analysis** includes Adaptive and Full ROI modes, metric selection, pixel size, delta font and averaging controls. Analysis px is editable only in Full ROI.
 
 The active metric, threshold and analysis settings persist across refreshes

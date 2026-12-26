@@ -26,6 +26,10 @@ from .utils import max_value_for_bit_depth
 from .web_widgets import LiveWidgets, Settings, Toolbar
 
 
+_IMAGE_INTERVAL = 1 / 20
+_PLOT_INTERVAL = 1 / 20
+
+
 @dataclass
 class PageState:
     width: int = 900
@@ -88,8 +92,10 @@ class MainView:
             self.live = LiveWidgets(self)
             self.sync()
             self._empty()
-            self.timers = (ui.timer(.05, self.update_loop), ui.timer(.35, self.update_plots),
-                           ui.timer(1.0, self.measure_page))
+            # Independent awaited callbacks keep a slow plot off the image path.
+            self.plot_timer = ui.timer(_PLOT_INTERVAL, self.update_plots)
+            self.image_timer = ui.timer(_IMAGE_INTERVAL, self._image_tick)
+            self.timers = (self.image_timer, self.plot_timer, ui.timer(1.0, self.measure_page))
 
     def stop_rendering(self):
         for timer in self.timers:
@@ -649,6 +655,20 @@ class MainView:
                 self.state.width, self.state.height, self.cameras.display.cmap,
                 self.state.scene, self.state.view_revision)
 
+    async def _image_tick(self):
+        if not self.authorized:
+            return
+        # Near 20 Hz a tick can precede a new analysis by just a few ms.
+        # Retry once without counting a UI update. Still refresh controls
+        # on the next tick even when a long exposure produces no new frame.
+        if self.image_timer.interval == _IMAGE_INTERVAL:
+            latest = self.stream.latest_analysis()
+            if latest and self._image_key(latest) == self.state.image_key:
+                self.image_timer.interval = .01
+                return
+        self.image_timer.interval = _IMAGE_INTERVAL
+        await self.update_loop()
+
     async def update_loop(self):
         if not self.authorized:
             return
@@ -682,14 +702,20 @@ class MainView:
         publication = self.stream.latest_analysis()
         if (publication is None or self.bound is not self.target or not self.state.image_key
                 or self.state.image_key[0] != publication.configuration_token):
+            self.plot_timer.interval = _PLOT_INTERVAL
             return
         units = self.units
         key = (publication.configuration_token, publication.frame_snapshot.token, units)
         if key == self.state.plot_key:
+            # At camera rates close to 20 Hz the timer may run just before
+            # publication. Check again soon without redrawing the same frame.
+            self.plot_timer.interval = .01
             return
+        self.plot_timer.interval = _PLOT_INTERVAL
         plots = await asyncio.to_thread(render_plots, publication.result, units)
         if (not self.authorized or self.stream.token != publication.configuration_token
-                or self.stream.latest_analysis() is None or self.units != units):
+                or self.stream.latest_analysis() is None or self.units != units
+                or not self.state.image_key or self.state.image_key[0] != publication.configuration_token):
             return
         for widget, svg in zip(self.live.plots, plots):
             widget.set_content(svg)

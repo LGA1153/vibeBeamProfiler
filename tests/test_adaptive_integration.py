@@ -9,7 +9,7 @@ import numpy as np
 from beam_profiler._camera_base import FrameSnapshot
 from beam_profiler.analysis_service import AnalysisSettings, analyze_snapshot
 from beam_profiler.integration import moments
-from beam_profiler.plots import PlotFigures
+from beam_profiler.plots import render_plots
 from beam_profiler.presentation import (
     Units, displayed_result, image_axis_angle_difference_degrees, integration_badge_content,
 )
@@ -277,9 +277,10 @@ class TestAdaptivePage(WebTest):
         self.assertIn('magenta', self.live.image.content)
         await self.click(self.browser, 'Set Ref')
         self.assertIs(self.camera.image.reference, reference)
-        plots = PlotFigures()
-        plots.update_profiles(bad.result, Units())
-        self.assertFalse(plots.profiles.axes[0].lines[1].get_visible())
+        profiles, _ = render_plots(bad.result, Units())
+        self.assertEqual(profiles.count('<polyline'), 2)
+        self.assertNotIn('class="centroid"', profiles)
+        self.assertNotIn('class="fwhm"', profiles)
         recovered = self.frame(self.beam)
         await self.tick(self.browser)
         self.assertTrue(self.live.reference.enabled)

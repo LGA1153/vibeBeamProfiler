@@ -12,7 +12,7 @@ import numpy as np
 
 from beam_profiler.application_state import Reference
 from beam_profiler.image_rendering import (
-    COLORMAPS, DisplayImage, Viewport, encode_display_image, frame_to_rgba, overlay_font_size,
+    COLORMAPS, DisplayImage, Viewport, _preview_bgr, encode_display_image, frame_to_rgba, overlay_font_size,
     resize_frame,
 )
 from tests.fake_camera import Gate
@@ -20,6 +20,33 @@ from tests.web_fixture import WebTest
 
 
 class TestImageRendering(unittest.TestCase):
+    def test_encoder_colors_match_rgba_for_full_depth_and_fractional_pixels(self):
+        for peak in (1., 10., 255., 1023., 4095., 16383., 65535., 197.25, 212.302):
+            edges = np.linspace(0, peak, 257, dtype=np.float32)
+            pixels = np.stack((np.nextafter(edges, -np.inf), edges, np.nextafter(edges, np.inf)))
+            pixels.flags.writeable = False
+            for cmap in COLORMAPS:
+                with self.subTest(peak=peak, cmap=cmap):
+                    rgba = frame_to_rgba(pixels, cmap, 0, peak)
+                    expected = cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR)
+                    np.testing.assert_array_equal(_preview_bgr(pixels, cmap, peak), expected)
+        invalid = np.array([[np.nan, np.inf, -np.inf, .5]], dtype=np.float32)
+        rgba = frame_to_rgba(invalid, 'inferno', 0, 1.)
+        np.testing.assert_array_equal(_preview_bgr(invalid, 'inferno', 1.),
+                                      cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR))
+
+    def test_preview_matches_original_area_resize_and_jpeg_bytes(self):
+        rng = np.random.default_rng(42)
+        raw = rng.integers(0, 65536, (401, 673), dtype=np.uint16).astype(np.float32)
+        raw[0, 0] = 65535
+        raw.flags.writeable = False
+        image = encode_display_image(raw, 319, 220, 'viridis')
+        self.assertEqual(image.geometry, (319, 190, 673, 401))
+        resized = cv2.resize(raw, (319, 190), interpolation=cv2.INTER_AREA)
+        bgr = cv2.cvtColor(frame_to_rgba(resized, 'viridis', 0, 65535.), cv2.COLOR_RGBA2BGR)
+        _, expected = cv2.imencode('.jpg', bgr, [cv2.IMWRITE_JPEG_QUALITY, 75])
+        self.assertEqual(base64.b64decode(image.source.split(',')[1]), expected.tobytes())
+
     def test_zoom_recovers_native_detail_without_local_renormalization(self):
         frame = np.zeros((64, 128), np.float32)
         frame[0, 0] = 200
@@ -84,6 +111,18 @@ class TestImageRendering(unittest.TestCase):
         self.assertEqual(jpg.shape, (16, 32))
         self.assertGreater(jpg[-1, -1], jpg[0, 0])
 
+    def test_palette_matches_at_fractional_bin_edges_and_on_invalid_pixels(self):
+        for peak in (1, 255, 1030, 4095, 65535, 210.358):
+            edges = np.linspace(0, peak, 257)
+            samples = np.array([np.nextafter(edges, -np.inf), edges, np.nextafter(edges, np.inf)])
+            for name in COLORMAPS:
+                with self.subTest(peak=peak, name=name):
+                    expected = colormaps[name](np.clip(samples / peak, 0, 1), bytes=True)
+                    np.testing.assert_array_equal(frame_to_rgba(samples, name, 0, peak), expected)
+        pixels = np.array([[np.nan, np.inf, -np.inf, 1.]])
+        np.testing.assert_array_equal(frame_to_rgba(pixels, 'inferno', 0, 1),
+                                      colormaps['inferno'](np.clip(pixels, 0, 1), bytes=True))
+
 
 class TestRenderUpdates(WebTest):
     async def asyncSetUp(self):
@@ -114,6 +153,48 @@ class TestRenderUpdates(WebTest):
         self.draw.assert_not_called()
         self.encode.assert_not_called()
         self.assertEqual(self.view.live.title.text, 'Idle')
+
+    async def test_plot_timer_rechecks_a_late_frame_without_inflating_fps(self):
+        timer = self.view.plot_timer
+        self.assertEqual(timer.interval, .05)
+        self.publish()
+        await self.render()
+        await self.view.update_plots()
+        self.assertLess(timer.interval, .05)
+        self.assertEqual((self.view.state.plots, self.draw.call_count), (1, 1))
+        self.publish(50)
+        latest = self.publish(65)
+        await self.view.update_plots()
+        self.assertIs(self.draw.call_args.args[0], latest.result)
+        self.assertEqual((self.view.state.plots, self.draw.call_count), (2, 2))
+        self.assertEqual(timer.interval, .05)
+        await self.view.update_plots()
+        await self.cameras.stop(self.session)
+        await self.view.update_plots()
+        self.assertEqual(timer.interval, .05)
+        self.assertEqual(self.draw.call_count, 2)
+
+    async def test_image_timer_retries_once_and_keeps_controls_live(self):
+        timer = self.view.image_timer
+        self.publish()
+        with self.browser.client:
+            await self.view._image_tick()
+            ticks = self.view.state.ticks
+            await self.view._image_tick()
+            self.assertEqual(timer.interval, .01)
+            self.assertEqual(self.view.state.ticks, ticks)
+            self.assertEqual(self.encode.call_count, 1)
+            latest = self.publish(73)
+            await self.view._image_tick()
+            self.assertEqual(timer.interval, .05)
+            self.assertIs(self.encode.call_args.args[0], latest.frame_snapshot.frame)
+            await self.view._image_tick()
+            self.assertEqual(timer.interval, .01)
+            self.mouse(image_x=8, image_y=4)
+            await self.view._image_tick()
+            self.assertEqual(self.view.live.cursor[-1].text, '73')
+            self.assertEqual(timer.interval, .05)
+            self.assertEqual(self.encode.call_count, 2)
 
     async def test_image_and_plot_keys_are_independent_of_cursor_reference_and_units(self):
         self.view.settings.integration.value = 'full'

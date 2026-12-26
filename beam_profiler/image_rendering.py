@@ -23,6 +23,16 @@ def _get_cmap(name: str):
     return colormaps[name]
 
 
+@lru_cache(maxsize=len(COLORMAPS))
+def _rgba_table(name: str) -> np.ndarray:
+    return _get_cmap(name)(np.arange(256), bytes=True).reshape(256, 1, 4)
+
+
+@lru_cache(maxsize=len(COLORMAPS))
+def _bgr_table(name: str) -> np.ndarray:
+    return cv2.cvtColor(_rgba_table(name), cv2.COLOR_RGBA2BGR)
+
+
 def frame_to_rgba(frame: np.ndarray, cmap_name: str = 'inferno',
                   vmin: float | None = None, vmax: float | None = None) -> np.ndarray:
     """Convert float32 (H,W) to RGBA uint8 via matplotlib colormap.
@@ -39,11 +49,17 @@ def frame_to_rgba(frame: np.ndarray, cmap_name: str = 'inferno',
         vmax = max(float(np.max(f)), 1.0)
     if vmin:
         f -= vmin
+    cmap = _get_cmap(cmap_name)
+    if cmap.N == 256 and f.ndim == 2 and f.size and np.isfinite(f).all():
+        # Matplotlib selects floor(256 * normalized), clamping the last
+        # endpoint to 255. Keep double precision at exact bin boundaries.
+        f /= (vmax - vmin) / 256
+        np.clip(f, 0, 255, out=f)
+        indices = cv2.merge([f.astype(np.uint8)] * 4)
+        return cv2.LUT(indices, _rgba_table(cmap_name), dst=indices)
     f /= vmax - vmin
     np.clip(f, 0, 1, out=f)
-    # Convert the small colormap table to bytes before indexing it. Avoid
-    # allocating and scaling a full-resolution four-channel float64 image.
-    return _get_cmap(cmap_name)(f, bytes=True)
+    return cmap(f, bytes=True)
 
 
 def make_svg_overlay(result, img_w: int, img_h: int,
@@ -151,9 +167,21 @@ def resize_frame(frame: np.ndarray, max_width: int, max_height: int) -> np.ndarr
     return cv2.resize(frame, target, interpolation=interpolation)
 
 
+def _preview_bgr(pixels: np.ndarray, cmap: str, peak: float) -> np.ndarray:
+    """Map the resized image directly to the encoder's three color channels."""
+    if _get_cmap(cmap).N == 256 and pixels.dtype == np.float32 and math.isfinite(peak):
+        # With an integer ADC peak, every k * peak / 256 boundary is exact
+        # in float32. Fractional peaks need the original double precision.
+        dtype = np.float32 if peak <= 65536 and peak.is_integer() else np.float64
+        indices = np.divide(pixels, peak / 256, dtype=dtype)
+        np.clip(indices, 0, 255, out=indices)
+        if indices.min() >= 0:  # NaNs use the colormap's bad color below.
+            return cv2.applyColorMap(indices.astype(np.uint8), _bgr_table(cmap))
+    return cv2.cvtColor(frame_to_rgba(pixels, cmap, 0, peak), cv2.COLOR_RGBA2BGR)
+
+
 def _encode(pixels: np.ndarray, cmap: str, peak: float, *, lossless: bool = False) -> str:
-    rgba = frame_to_rgba(pixels, cmap, 0, peak)
-    bgr = cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR)
+    bgr = _preview_bgr(pixels, cmap, peak)
     if lossless:
         ok, data = cv2.imencode('.png', bgr, [cv2.IMWRITE_PNG_COMPRESSION, 1])
         mime = 'image/png'

@@ -24,6 +24,26 @@ def make_session():
 
 
 class TestAnalysisLifecycle(unittest.TestCase):
+    def test_configuration_change_during_frame_wait_leaves_new_frame_available(self):
+        camera, session = make_session()
+        read = camera.get_frame_snapshot
+
+        def changed(*args, **kwargs):
+            self.assertGreater(kwargs['timeout'], 0)
+            self.assertFalse(kwargs['copy'])
+            session.configure(threshold=25, adaptive=False)
+            camera._publish_frame(np.full((8, 8), 15, np.float32), {})
+            return read(*args, **kwargs)
+
+        with patch.object(camera, 'get_frame_snapshot', side_effect=changed), \
+                patch.object(session.analysis, 'analyzer') as analyze:
+            self.assertFalse(session.analysis.process_next(timeout=.01))
+            analyze.assert_not_called()
+        self.assertIsNone(session.latest_analysis())
+        self.assertTrue(session.analysis.process_next())
+        self.assertEqual(session.latest_analysis().result.peak_fluence, 15)
+        self.assertFalse(session.analysis.process_next())
+
     def test_disconnected_application_then_connected_frame(self):
         camera, session = make_session()
         # This lifecycle probe publishes a uniform field, not an isolated spot.

@@ -18,6 +18,8 @@ from .utils import max_value_for_bit_depth
 
 # Synthetic data has a 5-count pedestal and 2-count RMS noise.
 DEMO_THRESHOLD = 12.0
+_DEMO_INTERVAL = 1 / 30
+_CAMERA_INTERVAL = 0.01
 
 
 @dataclass(frozen=True)
@@ -106,9 +108,11 @@ def make_demo_frame() -> np.ndarray:
     dx, dy = x - center_x, y - center_y
     exponent = ((cosine * dx - sine * dy) ** 2 / (2 * sigma_x ** 2)
                 + (sine * dx + cosine * dy) ** 2 / (2 * sigma_y ** 2))
-    frame = 200 * np.exp(-exponent) + 5
-    frame += np.random.normal(0, 2, frame.shape)
-    return np.maximum(frame, 0).astype(np.float32)
+    # Fill the final frame directly with the pedestal and read noise.
+    frame = np.empty(exponent.shape, dtype=np.float32)
+    cv2.randn(frame, 5, 2)
+    frame += 200 * np.exp(-exponent)
+    return np.maximum(frame, 0, out=frame)
 
 
 def frame_conversion_warning(metadata: dict) -> str:
@@ -155,8 +159,8 @@ class AnalysisService:
                     raise RuntimeError('Analysis thread did not stop')
                 self._thread = None
 
-    def process_next(self):
-        """Single production iteration, also used by deterministic integration tests."""
+    def process_next(self, *, timeout: float = 0.0):
+        """Process the latest frame, optionally waiting for a new publication."""
         job = self.session.analysis_job()
         if job is None:
             return False
@@ -170,8 +174,10 @@ class AnalysisService:
                                          self.demo_progress[0] + 1, time.monotonic())
                 self.demo_progress = snapshot.sequence, snapshot.timestamp
             elif manager is not None:
-                snapshot = manager.get_frame_snapshot(self._last_token, copy=False)
-            if snapshot is None:
+                snapshot = manager.get_frame_snapshot(self._last_token, timeout=timeout, copy=False)
+            # The camera or settings may have changed while waiting. Leave
+            # that frame available to the next job with the new settings.
+            if snapshot is None or self.session.token != configuration_token:
                 return False
             self._last_token = snapshot.token
             result = self.analyzer(snapshot, settings)
@@ -187,13 +193,20 @@ class AnalysisService:
         return False
 
     def _run(self):
+        interval = _DEMO_INTERVAL if self.session.demo else _CAMERA_INTERVAL
         while self.session.wait_for_source(self._stop):
+            started = time.monotonic()
             try:
-                self.process_next()
+                # The camera condition wakes on publication. Bound the wait
+                # so a stalled source cannot delay a switch or shutdown.
+                self.process_next(timeout=_CAMERA_INTERVAL)
             except Exception as exc:
                 # Invalid transient settings must not kill the service itself.
                 if self.error != str(exc):
                     logging.getLogger(__name__).exception('Analysis worker error: %s', exc)
                 self.error = str(exc)
                 self.session.report_analysis_error(self.session.token, str(exc))
-            self._stop.wait(0.1 if self.session.demo else 0.01)
+            # Include waiting, generation and analysis in the frame budget.
+            remaining = interval - (time.monotonic() - started)
+            if remaining > 0:
+                self._stop.wait(remaining)
