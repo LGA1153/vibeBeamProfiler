@@ -602,7 +602,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         if mgr and not state.get('_initialized'):
             st = mgr.get_status()
             state['exposure_us'] = st.exposure_us or 10000
-            state['gain_db'] = st.gain_db or 0
+            state['gain_db'] = st.gain_value
             state['frame_rate'] = st.frame_rate or 0
             state['_thresh_max'] = max_value_for_bit_depth(st.bit_depth or 8)
             state['status_text'] = (
@@ -2007,7 +2007,10 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                     background_restore_ok = False
                     warnings.append(f'exposure restore failed: {exc}')
                 try:
-                    if snapshot.get('gain') is not None:
+                    # A PVCAM readout change already restores its 1-based gain index.
+                    restored_with_readout = (device.backend == 'photometrics'
+                                             and readout.get('gain_index') is not None)
+                    if snapshot.get('gain') is not None and not restored_with_readout:
                         manager.set_gain(snapshot['gain'])
                 except Exception as exc:
                     background_restore_ok = False
@@ -2097,9 +2100,10 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             state['gain_min'], state['gain_max'] = gain.get('min', 0), gain.get('max', 30)
             state['gain_step'] = gain.get('step', 0.1)
             gain_input.min, gain_input.max = state['gain_min'], state['gain_max']
-            gain_input.value = state['gain_db']
-            gain_input.precision = 0 if state['gain_step'] >= 1 else 1
+            gain_input.set_label('Gain Index' if status.backend == 'photometrics' else 'Gain')
             gain_input.format = '%d' if state['gain_step'] >= 1 else '%.1f'
+            gain_input.precision = 0 if state['gain_step'] >= 1 else 1
+            gain_input.value = state['gain_db']
             gain_input._props['step'] = state['gain_step']
             gain_input.update()
             roi_x.value = status.offset_x + status.width // 2
@@ -3299,7 +3303,7 @@ def main():
         try:
             cls = get_camera_class(d.backend)
             mgr = cls()
-            mgr.open_selected(d, exposure_us=10000, gain=0)
+            mgr.open_selected(d, exposure_us=10000, gain=1 if d.backend == 'photometrics' else 0)
             mgr.reset_roi()  # ensure full sensor
             mgr.start_streaming()
             shared['mgr'] = mgr

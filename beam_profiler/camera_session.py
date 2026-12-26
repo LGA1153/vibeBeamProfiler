@@ -350,7 +350,8 @@ class CameraSessionController:
             record = state.get('_background_snapshot')
             for key, new, reason, captured in (
                 ('exposure_us', status.exposure_us, 'exposure change', 'exposure_us'),
-                ('gain_db', status.gain_db, 'gain change', 'gain'),
+                # The legacy state key holds the backend's native control value.
+                ('gain_db', status.gain_value, 'gain change', 'gain'),
                 ('_pixel_format', status.pixel_format, 'pixel format change', 'pixel_format'),
                 ('_readout_config', configuration['current_readout'], 'readout change', 'readout'),
             ):

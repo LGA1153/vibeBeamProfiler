@@ -267,22 +267,16 @@ class PhotometricsCamera(BaseCamera):
         else:
             self._exposure_us = exposure_us
 
-        if gain is None:
-            try:
-                self._gain_index = self._cam.gain  # type: ignore
-            except Exception:
-                self._gain_index = 1
-        else:
-            self._gain_index = int(gain) if gain >= 1 else 1
-
-        # Only apply if user passed explicit values (otherwise keep hardware state)
-        if exposure_us is not None:
-            self._apply_exposure()
-        if gain is not None:
-            try:
-                self._cam.gain = self._gain_index  # type: ignore
-            except Exception:
-                pass
+        try:
+            if exposure_us is not None:
+                self._apply_exposure()
+            if gain is None:
+                self.get_gain()
+            else:
+                self.set_gain(gain)
+        except Exception:
+            self.close()
+            raise
 
     def close(self):
         """Disconnect from the camera."""
@@ -394,21 +388,31 @@ class PhotometricsCamera(BaseCamera):
                 return None
         return self._exposure_us
 
-    def set_gain(self, value):
-        """Set gain index (integer, 1-based)."""
-        self._gain_index = int(value)
-        if self._cam is not None and self._opened:
-            try:
-                self._cam.gain = self._gain_index  # type: ignore
-            except Exception:
-                pass
+    def set_gain(self, value: int | float) -> int:
+        """Set a 1-based gain index and cache only verified hardware state."""
+        if self._cam is None or not self._opened:
+            raise CameraError("Cannot set gain while camera is closed")
+        try:
+            index = int(value)
+            if index < 1 or index != value:
+                raise ValueError("Gain index must be a positive integer")
+            self._cam.gain = index
+        except Exception as exc:
+            raise CameraError(f"PVCAM gain write failed: {exc}") from exc
+        actual = self.get_gain()
+        if actual != index:
+            raise CameraError(f"PVCAM gain index mismatch: requested {index}, got {actual}")
+        return actual
 
     def get_gain(self) -> int:
         if self._cam is not None and self._opened:
             try:
-                self._gain_index = self._cam.gain  # type: ignore
-            except Exception:
-                pass
+                index = int(self._cam.gain)
+                if index < 1:
+                    raise ValueError(f"Invalid index {index}")
+            except Exception as exc:
+                raise CameraError(f"PVCAM gain readback failed: {exc}") from exc
+            self._gain_index = index
         return self._gain_index
 
     def get_exposure_limits(self) -> "tuple[float, float]":
@@ -439,7 +443,7 @@ class PhotometricsCamera(BaseCamera):
         else:
             mi, mx = 1, 4
         return {
-            "value": self._gain_index, "min": mi, "max": mx,
+            "value": self.get_gain(), "min": mi, "max": mx,
             "step": 1, "label": "Gain Index", "unit": "",
         }
 
@@ -601,8 +605,7 @@ class PhotometricsCamera(BaseCamera):
             if speed_index is not None:
                 self._cam.speed = speed_index  # type: ignore
             if gain_index is not None:
-                self._cam.gain = gain_index  # type: ignore
-                self._gain_index = gain_index
+                self.set_gain(gain_index)
         except Exception as e:
             raise CameraError(f"set_readout_config failed: {e}") from e
 
@@ -762,7 +765,7 @@ class PhotometricsCamera(BaseCamera):
             s.gain_name = self._cam.gain_name  # type: ignore
         except Exception:
             s.gain_name = ""
-        s.gain_index = self._gain_index
+        s.gain_index = self.get_gain()
 
         rc = self.get_readout_config()
         if rc:

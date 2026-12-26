@@ -267,6 +267,54 @@ class TestPhotometricsSelection(unittest.TestCase):
         self.assertIsNone(state['_devices'][1].stable_id)
         self.assertIsNone(self.camera.enumerate_devices_without_opening()[1].stable_id)
 
+    def test_gain_rejection_and_missing_readback_never_cache_requested_index(self):
+        handle = PhotometricsHandle()
+        self.sdk.select_camera.return_value = handle
+        device = self.camera.enumerate_devices_without_opening()[0]
+        self.camera.open_selected(device, gain=3)
+        self.assertEqual(self.camera.get_status().gain_index, 3)
+        for failure in ('reject', 'ignore', 'readback'):
+            with self.subTest(failure=failure):
+                handle.failure = failure
+                with self.assertRaises(CameraError):
+                    self.camera.set_gain(2)
+                self.assertEqual(self.camera._gain_index, 3)
+        with self.assertRaises(CameraError):
+            read_camera_configuration(self.camera)
+
+    def test_reconnect_restores_verified_gain_index_once_and_updates_control(self):
+        from nicegui import ui
+        from nicegui.client import Client
+        from nicegui.page import page
+        from live_profiler_web import build_app
+
+        handle = PhotometricsHandle()
+        self.sdk.select_camera.return_value = handle
+        device = self.camera.enumerate_devices_without_opening()[0]
+        self.camera.open_selected(device, gain=3)
+        handle.gain_writes.clear()
+        state = dict(mgr=self.camera, demo=False, _devices=[device], connection_state='connected')
+        session = get_camera_session(state)
+        session.apply_connection(device, read_camera_configuration(self.camera), None, {})
+        self.addCleanup(session.analysis.stop)
+        client = Client(page('/pvcam-gain'), request=None)
+        self.addCleanup(client.delete)
+        with client:
+            build_app(shared=state)
+        self.assertEqual(state['gain_db'], 3)
+        gain = next(control for control in client.elements.values()
+                    if isinstance(control, ui.number) and control.label == 'Gain Index')
+        self.assertEqual(gain.value, 3)
+        with patch.object(pvcam.PhotometricsCamera, 'start_streaming'):
+            asyncio.run(state['_reconnect'](device))
+        self.assertEqual(state['connection_state'], 'connected')
+        self.addCleanup(state['mgr'].close)
+        self.assertEqual(handle.gain_writes, [3])
+        snapshot = state['_camera_snapshots_by_stable_id'][device.stable_id]
+        self.assertEqual(snapshot['gain'], 3)
+        self.assertEqual(snapshot['readout_config']['gain_index'], 3)
+        self.assertEqual(gain.value, 3)
+
 
 class PhotometricsHandle:
     serial_no = 'TARGET'

@@ -147,6 +147,11 @@ class CameraStatus:
     is_connected: bool = False
     is_streaming: bool = False
 
+    @property
+    def gain_value(self) -> int | float:
+        """Value accepted by this camera's set_gain (PVCAM index or MVS dB)."""
+        return self.gain_index if self.backend == "photometrics" else self.gain_db
+
     def summary(self) -> str:
         lines = [
             f"  Device:     {self.device_model}  (S/N: {self.device_serial})",

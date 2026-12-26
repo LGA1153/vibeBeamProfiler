@@ -287,6 +287,8 @@ width before the groups stack on very narrow panels.
 - **Display:** colormap, max px
 - **Analysis:** compute checkboxes (D4σ, FWHM, Gaussian fit), analysis resolution, pixel size, delta font, and rolling-average enable/window/reset controls
 
+**Gain Index** on PVCAM starts at 1. MVS **Gain** is in dB.
+
 ## Usage guide
 
 ### Daily beam profiling workflow
