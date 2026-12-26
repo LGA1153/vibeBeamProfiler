@@ -301,7 +301,9 @@ Refreshing preserves the selected metric, including **1/e²**. At least one
 width metric must stay enabled. If you disable the active one, Results uses
 the first enabled option in the order D4σ, FWHM, 1/e².
 
-**Gain Index** on PVCAM starts at 1. MVS **Gain** is in dB.
+**Gain Index** on PVCAM starts at 1. MVS **Gain** is in dB. Empty exposure,
+gain, threshold, resolution, averaging-window and font fields revert to their
+current values. An incomplete ROI is rejected before any camera write.
 
 ## Usage guide
 

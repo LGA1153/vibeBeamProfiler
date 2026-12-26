@@ -998,9 +998,11 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                                        format='%d').classes('w-18')
                     def _on_disp_change():
                         v = disp_w.value
-                        if v:
-                            page_state['_display_max_w'] = v
-                            page_state['_display_max_h'] = int(v * 0.85)
+                        if v is None:
+                            disp_w.value = page_state['_display_max_w']
+                            return
+                        page_state['_display_max_w'] = int(v)
+                        page_state['_display_max_h'] = int(v * 0.85)
                     disp_w.on('blur', _on_disp_change)
             with ui.tab_panel(anal_tab):
                 with ui.row().classes('items-center gap-3'):
@@ -1023,17 +1025,24 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
 
                     def _on_analysis_width():
                         value = anal_w.value
-                        if value is None or not math.isfinite(float(value)):
-                            anal_w.value = state['max_analysis_width']
-                            return
-                        state['max_analysis_width'] = max(128, min(2048, int(value)))
-                        anal_w.value = state['max_analysis_width']
-                        session.invalidate()
+                        if (value is not None and math.isfinite(value)
+                                and value != page_seen['max_analysis_width']):
+                            width = max(128, min(2048, int(value)))
+                            with session.lock:
+                                if width != state['max_analysis_width']:
+                                    state['max_analysis_width'] = width
+                                    session.invalidate()
+                        _sync_analysis_inputs(committed='max_analysis_width')
                     anal_w.on('blur', _on_analysis_width)
                     ui.label('Delta font:')
                     delta_font_input = ui.number(value=state.setdefault('delta_font', 84),
                                                  min=12, max=200, format='%d').classes('w-18')
-                    delta_font_input.on('blur', lambda: state.update({'delta_font': int(delta_font_input.value)}))
+                    def _on_delta_font():
+                        value = delta_font_input.value
+                        if value is not None and value != page_seen['delta_font']:
+                            state['delta_font'] = int(value)
+                        _sync_analysis_inputs(committed='delta_font')
+                    delta_font_input.on('blur', _on_delta_font)
                     ui.label('Compute:')
                     with ui.row().classes('gap-1'):
                         d4_check = ui.checkbox('D4σ', value=state['compute_d4sigma'])
@@ -1053,23 +1062,18 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                     ).classes('w-20')
 
                     def _on_average_toggle():
-                        state['average_enabled'] = bool(
-                            average_check.value
-                        )
-                        _reset_average_statistics()
+                        with session.lock:
+                            if state['average_enabled'] != average_check.value:
+                                state['average_enabled'] = bool(average_check.value)
+                                _reset_average_statistics()
 
                     def _on_average_window_change():
-                        size = _set_average_window_size(
-                            average_window_input.value
-                        )
-                        if average_window_input.value != size:
-                            average_window_input.value = size
-                            average_window_input.update()
+                        value = average_window_input.value
+                        if value != page_seen['average_window_size']:
+                            _set_average_window_size(value)
+                        _sync_analysis_inputs(committed='average_window_size')
 
-                    average_check.on(
-                        'update:model-value',
-                        lambda: _on_average_toggle(),
-                    )
+                    average_check.on_value_change(_on_average_toggle)
                     average_window_input.on(
                         'blur', _on_average_window_change
                     )
@@ -1690,8 +1694,16 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         manager = state.get('mgr')
         if state['demo'] or manager is None:
             return
-        cx, cy, w, h = int(roi_x.value), int(roi_y.value), int(roi_w.value), int(roi_h.value)
-        sw, sh = manager.get_sensor_size()
+        fields = (roi_x.value, roi_y.value, roi_w.value, roi_h.value)
+        if any(value is None or not math.isfinite(value) for value in fields):
+            _notify('ROI: enter both center coordinates, width and height', type='warning')
+            return
+        cx, cy, w, h = map(int, fields)
+        sensor_size = state.get('_sensor_size')
+        if not sensor_size or not all(sensor_size):
+            _notify('Sensor size unavailable. Reconnect the camera.', type='warning')
+            return
+        sw, sh = sensor_size
         if w <= 0 or h <= 0:
             _notify('ROI: width and height must be > 0', type='negative')
             return
@@ -2046,8 +2058,12 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
 
     page_seen = {'hardware': -1, 'connection': None,
                  'units': (state['pixel_size_um'], state['display_unit']),
+                 'exposure_us': state['exposure_us'], 'gain_db': state['gain_db'],
                  'devices': state['_devices'], 'manager': state.get('mgr'),
                  'threshold': (state['_thresh_max'], state['threshold']),
+                 'max_analysis_width': state['max_analysis_width'],
+                 'delta_font': state['delta_font'],
+                 'average_window_size': state['average_window_size'],
                  'notification': session.notification_sequence, 'reference': None}
 
     def _sync_threshold_control(*, force=False):
@@ -2056,6 +2072,16 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         if force or current != page_seen['threshold']:
             threshold_input.max, threshold_input.value = current
             page_seen['threshold'] = current
+
+    def _sync_analysis_inputs(*, committed: str | None = None):
+        # Each page remembers the last committed value to distinguish a stale
+        # blur from a user edit and to preserve typing between timer ticks.
+        for key, control in (('max_analysis_width', anal_w),
+                             ('delta_font', delta_font_input),
+                             ('average_window_size', average_window_input)):
+            if key == committed or page_seen[key] != state[key]:
+                control.value = state[key]
+                page_seen[key] = state[key]
 
     def _sync_unit_controls(*, force=False):
         units = (state.get('pixel_size_um'), state.get('display_unit', 'px'))
@@ -2073,6 +2099,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             return
         _sync_metric_controls()
         _sync_threshold_control()
+        _sync_analysis_inputs()
+        average_check.value = state['average_enabled']
         state_name = state.get('connection_state', 'disconnected')
         if not state['demo']:
             # A scan preserves each page's pending selection by identity. A
@@ -2102,6 +2130,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             exp_input.value = state['exposure_us']
             exp_input.update()
             exp_range_label.set_text(f'{exp_input.min:.0f}–{exp_input.max:.0f}')
+            exp_label.set_text(f'{exp_input.min:.0f} – {exp_input.max:.0f} us')
             gain = configuration['gain_info']
             state['gain_min'], state['gain_max'] = gain.get('min', 0), gain.get('max', 30)
             state['gain_step'] = gain.get('step', 0.1)
@@ -2131,6 +2160,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             readout_label.set_visibility(bool(state['_rc_map']))
             readout_select.set_visibility(bool(state['_rc_map']))
             page_seen['hardware'] = revision
+            page_seen['exposure_us'] = state['exposure_us']
+            page_seen['gain_db'] = state['gain_db']
             _set_camera_controls_enabled(enabled)
         _sync_unit_controls()
         reference = repr(state.get('_snap'))
@@ -2451,7 +2482,9 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
 
     async def on_exp_input():
         v = exp_input.value
-        if v is None:
+        if (v is None or page_seen['manager'] is not state.get('mgr')
+                or v == float(exp_input.format % page_seen['exposure_us'])):
+            exp_input.value = state['exposure_us']
             return
         manager = state.get('mgr')
         if manager is None:
@@ -2491,7 +2524,9 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
 
     async def on_gain_input():
         v = gain_input.value
-        if v is None:
+        if (v is None or page_seen['manager'] is not state.get('mgr')
+                or v == float(gain_input.format % page_seen['gain_db'])):
+            gain_input.value = state['gain_db']
             return
         manager = state.get('mgr')
         if manager is None:
@@ -3042,6 +3077,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             if rect and rect['w'] > 0 and rect['h'] > 0:
                 page_state['_display_max_w'] = max(200, min(int(rect['w']), 4000))
                 page_state['_display_max_h'] = max(200, min(int(rect['h']), 4000))
+                disp_w.value = page_state['_display_max_w']
         except Exception as exc:
             if not getattr(page_client, '_deleted', False):
                 print(f'Panel measurement failed; using page fallback: {exc}', flush=True)

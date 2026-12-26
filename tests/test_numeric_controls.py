@@ -64,6 +64,55 @@ class TestNumericControls(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.state['pixel_size_um'])
         self.assertEqual(self.state['display_unit'], 'px')
 
+    async def test_empty_numeric_inputs_restore_current_values_without_writes(self):
+        self.camera.set_exposure = Mock()
+        self.camera.set_gain = Mock()
+        for label, value in [('Delta font:', 84), ('Analysis px:', 512),
+                             ('Max px:', 900), ('Exp (us)', 5000), ('Gain', 0)]:
+            with self.subTest(label=label):
+                field = self.field(label)
+                await self.blur(field, None)
+                self.assertEqual(field.value, value)
+        self.camera.set_exposure.assert_not_called()
+        self.camera.set_gain.assert_not_called()
+
+    async def test_incomplete_roi_never_contacts_camera(self):
+        self.camera.get_sensor_size = Mock(return_value=(64, 48))
+        self.camera.set_roi = Mock()
+        for label in ('CX (px)', 'CY (px)', 'W (px)', 'H (px)'):
+            field = self.field(label)
+            original = field.value
+            field.value = None
+            await self.click['Set ROI']()
+            self.assertIn('ROI', self.session.notifications[-1][1])
+            field.value = original
+        self.camera.get_sensor_size.assert_not_called()
+        self.camera.set_roi.assert_not_called()
+        self.assertEqual(self.state['_roi'], (0, 0, 64, 48))
+
+    async def test_stale_blur_does_not_revert_settings_from_another_page(self):
+        self.session.set_threshold(42)
+        self.session.set_pixel_pitch(2.3456)
+        self.camera.exposure = 7000
+        configuration = read_camera_configuration(self.camera)
+        configuration['status'].gain_db = 3.8
+        self.session.apply_readback(configuration)
+        self.camera.set_exposure = Mock()
+        self.camera.set_gain = Mock()
+        for label, expected in [('Thr:', 42), ('Pixel size (µm):', 2.3456),
+                                ('Exp (us)', 7000), ('Gain', 3.8)]:
+            with self.subTest(label=label):
+                field = self.field(label)
+                await self.blur(field, field.value)
+                self.assertEqual(field.value, expected)
+        self.camera.set_exposure.assert_not_called()
+        self.camera.set_gain.assert_not_called()
+
+    def test_settings_exposure_limits_follow_hardware(self):
+        labels = [e.text for e in self.elements if isinstance(e, ui.label)]
+        self.assertIn('44 – 830000 us', labels)
+        self.assertIn('44–830000', labels)
+
     def test_switch_from_gain_index_preserves_fractional_db(self):
         gain = self.field('Gain')
         update = next(e.callback for e in self.elements
