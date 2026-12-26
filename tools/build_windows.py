@@ -120,7 +120,9 @@ def stage(work: Path, folder: Path) -> Path:
     for name in ('live_profiler_web.py', 'pyproject.toml'):
         shutil.copyfile(ROOT / name, app / name)
     (app / 'beam_profiler').mkdir()
-    for source in (ROOT / 'beam_profiler').glob('*.py'):
+    for source in (ROOT / 'beam_profiler').iterdir():
+        if source.suffix not in {'.py', '.js'}:
+            continue
         shutil.copyfile(source, app / 'beam_profiler' / source.name)
     return write_launcher(folder)
 

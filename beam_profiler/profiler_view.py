@@ -14,7 +14,7 @@ from .application import ProfilerApplication
 from .application_state import CameraSession, ImageState, Reference, valid_pixel_pitch
 from .camera_operations import camera_log
 from .control import ControlLost, Lease
-from .image_rendering import encode_display_image, overlay_font_size, render_overlay
+from .image_rendering import DisplayImage, Viewport, encode_display_image, overlay_font_size, render_overlay
 from .plots import render_plots
 from .presentation import (
     Units, _map_display_image_position_to_raw_frame_pixel, auto_exposure_notification,
@@ -32,7 +32,10 @@ class PageState:
     height: int = 700
     manual_size: bool = False
     cursor: tuple[int, int] | None = None
-    geometry: tuple[int, int, int, int] | None = None
+    image: DisplayImage | None = None
+    viewport: Viewport = Viewport()
+    view_revision: int = 0
+    scene: int = 0
     seen: dict = field(default_factory=dict)
     image_key: tuple | None = None
     plot_key: tuple | None = None
@@ -41,6 +44,10 @@ class PageState:
     plots: int = 0
     first_frame: int = 0
     acquisition: tuple | None = None
+
+    @property
+    def geometry(self):
+        return self.image.geometry if self.image else None
 
 
 def device_name(device) -> str:
@@ -412,6 +419,14 @@ class MainView:
             self._sync_devices()
             self.bound = self.target
             self._sync_hardware()
+            # Analysis changes may blank the image without starting a new
+            # acquisition. Keep the viewport until the source or ROI changes.
+            active = self.stream.active
+            scene = (self.stream.token[:2], active.config.roi if active and active.config else None)
+            if self.state.seen.get('scene') != scene:
+                self.state.seen['scene'] = scene
+                self.state.viewport = Viewport()
+                self.state.cursor = None
             # A fast A -> B -> A switch can occur entirely between UI ticks.
             # Clear the previous acquisition before waiting for a new JPEG.
             if self.state.image_key and self.state.image_key[0] != self.stream.token:
@@ -528,15 +543,26 @@ class MainView:
             self.state.seen['width'] = self.state.width
 
     def mouse(self, event):
-        if not self.authorized:
+        args, state = event.args, self.state
+        if (not self.authorized or not state.image_key or state.image_key[0] != self.stream.token
+                or not isinstance(args, dict) or args.get('scene') != state.scene):
             return
-        state = self.state
-        if (not state.geometry or not isinstance(event.args, dict)
-                or event.args.get('mouse_event_type') != 'mousemove'):
-            state.cursor = None
-        else:
+        revision = args.get('revision')
+        if type(revision) is not int or revision < state.view_revision:
+            return
+        if revision > state.view_revision:
+            try:
+                state.viewport = Viewport(*(float(args[k]) for k in ('x', 'y', 'zoom')))
+            except (KeyError, ValueError, TypeError, OverflowError):
+                return
+            state.view_revision = revision
+        state.cursor = None
+        if args.get('mouse_event_type') == 'mousemove':
+            # The client reports the pointer in the full, unzoomed display
+            # space, including during the local preview of a pending crop.
+            w, h, fw, fh = state.geometry
             state.cursor = _map_display_image_position_to_raw_frame_pixel(
-                event.args.get('image_x'), event.args.get('image_y'), *state.geometry)
+                args.get('image_x'), args.get('image_y'), args.get('width', w), args.get('height', h), fw, fh)
 
     def _warnings(self, publication):
         config = self.bound.config if self.bound else None
@@ -590,16 +616,20 @@ class MainView:
             geometry = self.state.geometry
             font = overlay_font_size(display.delta_font, fields.overlay, *geometry[:2])
             svg = render_overlay(result, geometry, self.image.reference, fields.overlay, font)
-        live.image.set_content(svg)
+        state = self.state
+        live.image.present(state.image, svg, state.scene, state.view_revision, state.viewport)
 
     def _empty(self):
         state, live = self.state, self.live
+        if state.image is not None:
+            # Ignore late pointer events and decodes, including those queued
+            # before a short pause on the same camera.
+            state.scene += 1
+            state.view_revision = 0
         state.image_key = state.plot_key = None
-        state.cursor = state.geometry = None
+        state.cursor = state.image = None
         live.image.set_visibility(False)
         live.empty.set_visibility(True)
-        if live.image.source:
-            live.image.set_source('')
         for plot in live.plots:
             plot.set_content('')
         if self.cameras.demo or self.cameras.active:
@@ -616,7 +646,8 @@ class MainView:
 
     def _image_key(self, publication):
         return (publication.configuration_token, publication.frame_snapshot.token,
-                self.state.width, self.state.height, self.cameras.display.cmap)
+                self.state.width, self.state.height, self.cameras.display.cmap,
+                self.state.scene, self.state.view_revision)
 
     async def update_loop(self):
         if not self.authorized:
@@ -632,15 +663,15 @@ class MainView:
         key = self._image_key(publication)
         if key != self.state.image_key:
             image = await asyncio.to_thread(encode_display_image, publication.frame_snapshot.frame,
-                                            self.state.width, self.state.height, self.cameras.display.cmap)
+                                            self.state.width, self.state.height, self.cameras.display.cmap,
+                                            self.state.viewport, publication.result.peak_fluence)
             if (not self.authorized or self.stream.token != publication.configuration_token
                     or self.stream.latest_analysis() is None or key != self._image_key(publication)):
                 return
             if self.state.geometry != image.geometry:
                 self.state.cursor = None
-            self.state.geometry = image.geometry
+            self.state.image = image
             self.state.image_key = key
-            self.live.image.set_source(image.source)
             self.live.image.set_visibility(True)
             self.live.empty.set_visibility(False)
         self._present(publication)

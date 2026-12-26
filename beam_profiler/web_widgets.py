@@ -2,7 +2,7 @@
 
 from nicegui import ui
 
-from .image_rendering import COLORMAPS
+from .image_rendering import COLORMAPS, MAX_ZOOM, DisplayImage, Viewport
 from .measurement_statistics import MAX_AVERAGE_WINDOW_SIZE, MIN_AVERAGE_WINDOW_SIZE
 
 
@@ -18,16 +18,33 @@ def workspace_styles():
         .beam-toolbar .beam-actions {gap: .3rem; flex-wrap: nowrap}
         .beam-toolbar .beam-title {font-size: clamp(16px,1.06vw,22px); font-weight: 600;
                                    margin-right: auto; white-space: nowrap}
-        .beam-stage {display: flex; align-items: center; justify-content: center;
+        .beam-stage {display: flex; align-items: center; justify-content: center; container-type: size;
                      width: 100%; height: calc(100vh - 140px); min-height: 20rem; background: #101823}
         .beam-empty {align-items: center; color: #c9d6e4; gap: .625rem; text-align: center}
         .beam-empty .q-icon {color: #7eadcd}
-        .beam-cursor-contrast svg > g:first-of-type > line, .beam-cursor-contrast svg ellipse,
-        .beam-cursor-contrast svg circle, .beam-cursor-contrast svg [stroke="magenta"] {
-            filter: drop-shadow(1px 0 0 black) drop-shadow(-1px 0 0 black)
-                    drop-shadow(0 1px 0 black) drop-shadow(0 -1px 0 black);
+        .beam-view {position: relative; max-width: 100%; max-height: 100%; user-select: none}
+        .beam-view canvas, .beam-view > svg {
+            position: absolute; inset: 0; width: 100%; height: 100%; display: block;
         }
-        .beam-cursor-contrast svg > g:first-of-type > line {stroke-width: 1.25px}
+        .beam-view canvas {cursor: crosshair; touch-action: none}
+        .beam-view > svg {pointer-events: none; overflow: hidden}
+        .beam-marks {transform: var(--beam-transform)}
+        .beam-marks :is(line, ellipse, circle) {vector-effect: non-scaling-stroke}
+        .beam-outline > * {stroke: black; stroke-width: 3px}
+        .beam-outline [stroke="magenta"] {stroke-width: 3.5px}
+        .beam-marks circle {r: var(--beam-radius)}
+        .beam-nav {position: absolute; bottom: 10px; right: 10px; padding: 4px 6px;
+                   background: #101823e6; border: 1px solid #ffffff65; border-radius: 6px;
+                   color: white; font: 13px/1.3 sans-serif; font-variant-numeric: tabular-nums}
+        .beam-nav header {display: flex; align-items: center; justify-content: space-between; gap: 7px}
+        .beam-nav button {cursor: pointer; color: #b8edff; background: transparent;
+                          border: none; padding: 3px 7px; font-weight: 600; border-radius: 4px}
+        .beam-nav button:hover {background: #405264}
+        .beam-map {position: relative; margin: 4px auto 2px; cursor: crosshair; touch-action: none;
+                   outline: 1px solid #ffffff75; overflow: hidden}
+        .beam-map img {display: block; width: 100%; height: 100%; pointer-events: none}
+        .beam-map span {position: absolute; border: 2px solid #70eeff; box-sizing: border-box;
+                        pointer-events: none; box-shadow: 0 0 0 1px #000, 0 0 0 300px #06102155}
         .beam-sidebar {font-variant-numeric: tabular-nums}
         .beam-sidebar .text-grey {color: #526477 !important}
         .beam-sidebar .beam-meter {display: grid; grid-template-columns: minmax(0,1.65fr)
@@ -160,6 +177,34 @@ class Settings:
                          self.readout]
 
 
+class BeamImage(ui.element, component='beam_image.js'):
+    """Deliver a tile, its registration and its trusted SVG as one update."""
+
+    def __init__(self, view):
+        super().__init__()
+        self.classes('beam-view')
+        self.props['limit'] = MAX_ZOOM
+        self.on('mouse', view.mouse, throttle=.05, leading_events=True, trailing_events=True)
+
+    @property
+    def source(self):
+        return self.props['frame']['source'] if self.props.get('frame') else ''
+
+    @property
+    def content(self):
+        return self.props['frame']['svg'] if self.props.get('frame') else ''
+
+    def present(self, image: DisplayImage | None, svg: str, scene: int, revision: int, view: Viewport):
+        if image is None:
+            if self.props.get('frame'):
+                self.props['frame'] = None
+            return
+        frame = dict(source=image.source, geometry=image.geometry, bounds=image.bounds,
+                     overview=image.overview, svg=svg, scene=scene, revision=revision,
+                     x=view.x, y=view.y, zoom=view.zoom)
+        if self.props.get('frame') != frame:
+            self.props['frame'] = frame
+
 
 class LiveWidgets:
     def __init__(self, view):
@@ -167,10 +212,8 @@ class LiveWidgets:
         display, options = view.cameras.display, view.cameras.measurements.options
         with ui.splitter(value=65).classes('w-full') as splitter:
             with splitter.before, ui.element('div').classes('beam-stage'):
-                self.image = ui.interactive_image('', cross='white', events=['mousemove', 'mouseleave'])
-                self.image.classes('beam-cursor-contrast').style('max-width: 100%; max-height: 100%')
+                self.image = BeamImage(view)
                 self.image.set_visibility(False)
-                self.image.on('mouse', view.mouse, throttle=.05, leading_events=True, trailing_events=True)
                 self.empty = ui.column().classes('beam-empty')
                 with self.empty:
                     ui.icon('videocam_off', size='42px')

@@ -474,7 +474,28 @@ Readouts appear only after a new frame has been analyzed.
   data is cleared with a warning. Clearing a background or reference during
   recovery also applies to the recovered session.
 
-**Right panel sections:**
+### Zooming and navigating the live image
+
+- Roll the wheel over the image to zoom around the pointer. **Fit** shows the
+  entire camera ROI. The maximum **32×** is relative to Fit. Drag with the left
+  button to pan. Double-click the image or click **Fit** to return to the full
+  view. Ctrl + wheel remains available for browser zoom.
+- While zoomed in, the lower-right overview shows the entire acquired frame.
+  The cyan box marks the visible area. Click or drag in the overview to move
+  across the frame. Use the triangle button to collapse or expand the overview.
+- The browser previews the change immediately, then replaces it with detail
+  from the raw frame. Above native resolution, pixels are enlarged with nearest
+  neighbor sampling. Both views use the live raw peak across the entire camera
+  ROI as the color maximum (at least 1 count). Sharp peaks may look dimmer in
+  Fit than with the previous scaling based on the downsampled peak.
+- Zoom belongs to the current page. Cursor and Target coordinates retain the
+  camera ROI origin. Gray Value still samples the raw pixel. Measurements,
+  averaging, references, profiles, histogram and SAT / EDGE warnings keep
+  their original scope. A spot outside the visible area can still affect the
+  readings or trigger a warning. A new acquisition, a hardware ROI change,
+  a reload or a takeover restores Fit.
+
+### Right panel sections
 
 Camera and Background stay side by side at normal workspace widths. Exposure limits
 and background status sit in their own group headers; controls adapt to the available
@@ -557,7 +578,8 @@ beam_profiler/               # Core library
 ├── control.py               # Exclusive page control
 ├── measurements.py          # Active source and versioned analysis results
 ├── presentation.py          # Units, measurements, reference deltas and warnings
-├── image_rendering.py       # Raw image, JPEG and SVG overlays
+├── image_rendering.py       # Raw crops, color mapping, encoding and SVG overlays
+├── beam_image.js            # Live image preview, zoom, pan and overview
 ├── plots.py                 # Profiles and histogram
 ├── web_ui.py                # Page lifetime and takeover
 ├── profiler_view.py         # Main page actions, drafts and rendering

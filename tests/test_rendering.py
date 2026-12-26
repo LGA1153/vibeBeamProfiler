@@ -12,13 +12,45 @@ import numpy as np
 
 from beam_profiler.application_state import Reference
 from beam_profiler.image_rendering import (
-    COLORMAPS, DisplayImage, encode_display_image, frame_to_rgba, overlay_font_size, resize_frame,
+    COLORMAPS, DisplayImage, Viewport, encode_display_image, frame_to_rgba, overlay_font_size,
+    resize_frame,
 )
 from tests.fake_camera import Gate
 from tests.web_fixture import WebTest
 
 
 class TestImageRendering(unittest.TestCase):
+    def test_zoom_recovers_native_detail_without_local_renormalization(self):
+        frame = np.zeros((64, 128), np.float32)
+        frame[0, 0] = 200
+        frame[13, 25:28:2] = (40, 120)
+        raw = frame.copy()
+        view = Viewport(16 / 128, 8 / 64, 4)
+        zoomed = encode_display_image(frame, 32, 16, 'gray', view, 200)
+        self.assertEqual(zoomed.geometry, (32, 16, 128, 64))
+        self.assertEqual(zoomed.bounds, (16, 8, 32, 16))
+        self.assertTrue(zoomed.overview.startswith('data:image/jpeg'))
+        data = base64.b64decode(zoomed.source.split(',')[1])
+        pixels = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_GRAYSCALE)
+        self.assertEqual(pixels.shape, (16, 32))
+        self.assertEqual(pixels[5, 9:12].tolist(), [51, 0, 153])
+        np.testing.assert_array_equal(frame, raw)
+        fit = encode_display_image(frame, 32, 16, 'gray')
+        self.assertFalse(fit.overview)
+        self.assertEqual(fit.bounds, (0, 0, 128, 64))
+        data = base64.b64decode(fit.source.split(',')[1])
+        # Area averaging reduces the isolated peak to 1/16 intensity. It
+        # should stay dim rather than resetting the color scale after resize.
+        self.assertLess(cv2.imdecode(np.frombuffer(data, np.uint8), 0).max(), 50)
+
+    def test_viewport_spans_fractional_pixels_at_corners_and_on_thin_rois(self):
+        self.assertEqual(Viewport(.25, .125, 2).bounds(11, 5), (2, 0, 7, 4))
+        self.assertEqual(Viewport(31/32, 31/32, 32).bounds(5472, 4), (5301, 3, 171, 1))
+        for args in ((0, 0, .9), (0, 0, 33), (-1, 0, 1), (.51, 0, 2),
+                     (0, .6, 2), (0, np.nan, 2), (np.inf, 0, 1)):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                Viewport(*args)
+
     def test_long_diameter_delta_fits_without_enlarging_shorter_labels(self):
         delta = 'Δ1/e² Diameter Maj/Min +123.4, -567.8 µm'
         self.assertLess(overlay_font_size(84, delta, 1165, 873), 50)
@@ -69,6 +101,11 @@ class TestRenderUpdates(WebTest):
         await self.tick(self.browser)
         await self.view.update_plots()
 
+    def mouse(self, **event):
+        args = dict(scene=self.view.state.scene, revision=self.view.state.view_revision,
+                    mouse_event_type='mousemove', x=0, y=0, zoom=1)
+        self.view.mouse(SimpleNamespace(args={**args, **event}))
+
     async def test_idle_and_standby_do_no_render_work(self):
         await self.cameras.stop(self.session)
         await self.render()
@@ -85,7 +122,7 @@ class TestRenderUpdates(WebTest):
         await self.render()
         self.assertIs(self.encode.call_args.args[0], published.frame_snapshot.frame)
         self.assertIs(self.draw.call_args.args[0], published.result)
-        self.view.mouse(SimpleNamespace(args=dict(mouse_event_type='mousemove', image_x=8, image_y=4)))
+        self.mouse(image_x=8, image_y=4)
         self.session.image.reference = Reference(13, 5)
         await self.render()
         self.assertEqual([w.text for w in self.view.live.cursor], ['8 px', '4 px', '', '53'])
@@ -98,7 +135,7 @@ class TestRenderUpdates(WebTest):
         self.assertEqual(self.view.live.cursor[0].text, '20.0 µm')
         self.assertIn('µm', self.view.live.image.content)
         self.assertEqual((self.encode.call_count, self.draw.call_count), (1, 2))
-        self.view.mouse(SimpleNamespace(args=dict(mouse_event_type='mouseleave')))
+        self.mouse(mouse_event_type='mouseleave')
         self.view.settings.cmap.value = 'gray'
         await self.render()
         self.assertEqual(self.view.live.cursor[0].text, '--')
@@ -111,15 +148,98 @@ class TestRenderUpdates(WebTest):
         await self.render()
         self.assertEqual((self.encode.call_count, self.draw.call_count), (4, 3))
 
+    async def test_zoom_keeps_acquisition_measurements_reference_and_full_roi_cursor(self):
+        self.stream.configure(average=True, adaptive=False)
+        self.view.state.width = 32
+        frame = np.arange(48 * 64, dtype=np.float32).reshape(48, 64) % 255
+        self.session.manager._publish_frame(frame, {})
+        self.assertTrue(self.stream.analysis.process_next())
+        reference = self.session.image.reference = Reference(25, 13)
+        result = self.stream.latest_analysis()
+        await self.render()
+        calls = list(self.bus.events)
+        self.mouse(revision=1, zoom=4, x=.25, y=.25, image_x=12.75, image_y=6.75)
+        await self.render()
+        self.assertEqual(self.view.state.image.bounds, (16, 12, 16, 12))
+        self.assertEqual(self.view.state.cursor, (25, 13))
+        self.assertEqual(self.view.live.cursor[-1].text, str(int(frame[13, 25])))
+        self.assertIn('cx="12.75" cy="6.75"', self.view.live.image.content)
+        self.assertIn('</g><text', self.view.live.image.content)
+        self.assertEqual(self.view.live.average.text, 'AVG 1/10')
+        self.assertIs(self.stream.latest_analysis(), result)
+        self.assertIs(self.session.image.reference, reference)
+        self.assertEqual(self.bus.events, calls)
+        self.assertEqual((self.encode.call_count, self.draw.call_count), (2, 1))
+        self.mouse(revision=2, zoom=4, x=.5, y=.25, mouse_event_type='mouseleave')
+        await self.render()
+        self.assertEqual(self.view.state.image.bounds, (32, 12, 16, 12))
+        self.assertIsNone(self.view.state.cursor)
+        self.assertEqual((self.encode.call_count, self.draw.call_count), (3, 1))
+
+    async def test_analysis_pause_preserves_view_but_moved_roi_and_takeover_reset_it(self):
+        await self.controls.set_roi(self.session, 16, 12, 32, 24)
+        self.publish()
+        await self.render()
+        self.mouse(revision=1, zoom=2, x=.5)
+        await self.render()
+        self.stream.configure(threshold=9)
+        await self.render()
+        self.assertFalse(self.view.live.image.source)
+        self.publish()
+        await self.render()
+        self.assertEqual(self.view.state.image.bounds, (16, 0, 16, 12))
+        scene = self.view.state.scene
+        await self.controls.set_roi(self.session, 32, 12, 32, 24)
+        self.publish()
+        await self.render()
+        self.mouse(scene=scene, revision=3, zoom=4)
+        self.assertEqual(self.view.state.viewport, Viewport())
+        self.mouse(revision=1, zoom=4)
+        other = self.build_page()
+        await self.click(other, 'Take over')
+        self.mouse(revision=2, zoom=8)
+        self.assertEqual(self.view.state.viewport.zoom, 4)
+        self.assertEqual(other.view.state.viewport, Viewport())
+
+    async def test_late_viewport_and_in_flight_crop_are_discarded(self):
+        self.publish()
+        await self.render()
+        old = self.view.live.image.source
+        for bad in (dict(zoom=99), dict(zoom=np.nan), dict(x=.6, zoom=2), dict(x=None)):
+            self.mouse(revision=1, **bad)
+        self.assertEqual(self.view.state.view_revision, 0)
+        self.mouse(revision=1, zoom=2)
+        gate = Gate()
+
+        def delayed(*args):
+            gate.wait()
+            return encode_display_image(*args)
+
+        self.encode.side_effect = delayed
+        worker = asyncio.create_task(self.tick(self.browser))
+        try:
+            self.assertTrue(await asyncio.to_thread(gate.entered.wait, 2))
+            self.mouse(revision=3, zoom=8)
+            self.mouse(revision=2, zoom=4)
+        finally:
+            gate.release.set()
+            await worker
+        self.assertEqual(self.view.live.image.source, old)
+        await self.render()
+        self.assertEqual(self.view.state.image.bounds, (0, 0, 8, 6))
+        self.assertEqual(self.view.live.image.props['frame']['revision'], 3)
+
     async def test_switch_and_return_between_ticks_removes_old_image_and_charts(self):
         self.publish()
         await self.render()
         self.assertTrue(self.view.live.image.visible)
+        self.mouse(revision=1, zoom=2)
         b = await self.cameras.connect(self.b)
         await self.cameras.start(b)
         await self.cameras.start(self.session)
         self.publish(100)
         self.view.sync()
+        self.assertEqual(self.view.state.viewport, Viewport())
         self.assertFalse(self.view.live.image.visible)
         self.assertFalse(any(plot.content for plot in self.view.live.plots))
         self.assertEqual(self.view.live.values['peak'].text, '—')
@@ -133,7 +253,7 @@ class TestRenderUpdates(WebTest):
 
         def delayed(*args):
             gate.wait()
-            return DisplayImage('old', (64, 48, 64, 48))
+            return DisplayImage('old', (64, 48, 64, 48), (0, 0, 64, 48))
 
         self.encode.side_effect = delayed
         worker = asyncio.create_task(self.tick(self.browser))

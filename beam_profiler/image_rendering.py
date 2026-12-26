@@ -1,8 +1,9 @@
-"""Raw image resampling, color mapping, JPEG encoding and SVG overlays."""
+"""Raw ROI previews, full-resolution viewport crops and SVG overlays."""
 
 import base64
 from dataclasses import dataclass, replace
 from functools import lru_cache
+from html import escape
 import math
 
 import cv2
@@ -14,6 +15,7 @@ from .beam_analysis import BeamResult
 from .presentation import image_axis_angle_degrees
 
 COLORMAPS = ['inferno', 'viridis', 'plasma', 'magma', 'gray', 'hot', 'jet']
+MAX_ZOOM = 32
 
 
 @lru_cache(maxsize=len(COLORMAPS))
@@ -81,7 +83,7 @@ def make_svg_overlay(result, img_w: int, img_h: int,
         )
 
     # Ellipse and axis lines (whenever we have valid widths)
-    elif wm > 1 and wn > 1:
+    else:
         svg += (
             f'<ellipse cx="{cx}" cy="{cy}" rx="{wm}" ry="{wn}" '
             f'transform="rotate({angle_deg} {cx} {cy})" '
@@ -106,32 +108,90 @@ def make_svg_overlay(result, img_w: int, img_h: int,
 
 
 @dataclass(frozen=True)
+class Viewport:
+    """Top left in fractions of the camera ROI. Both axes span 1 / zoom."""
+    x: float = 0
+    y: float = 0
+    zoom: float = 1
+
+    def __post_init__(self):
+        if not (1 <= self.zoom <= MAX_ZOOM
+                and 0 <= self.x <= 1 - 1 / self.zoom
+                and 0 <= self.y <= 1 - 1 / self.zoom):
+            raise ValueError('Invalid viewport')
+
+    def bounds(self, width: int, height: int) -> tuple[int, int, int, int]:
+        # Include partially visible pixels. The browser clips the excess using
+        # the fractional viewport, avoiding whole-pixel jumps when dragging.
+        left, top = math.floor(self.x * width), math.floor(self.y * height)
+        right = min(width, math.ceil((self.x + 1 / self.zoom) * width))
+        bottom = min(height, math.ceil((self.y + 1 / self.zoom) * height))
+        return left, top, right - left, bottom - top
+
+
+@dataclass(frozen=True)
 class DisplayImage:
     source: str
     geometry: tuple[int, int, int, int]
+    bounds: tuple[int, int, int, int]
+    overview: str = ''
+
+
+def _fit_size(width: int, height: int, max_width: int, max_height: int) -> tuple[int, int]:
+    scale = min(max_width / width, max_height / height)
+    return max(1, int(width * scale)), max(1, int(height * scale))
 
 
 def resize_frame(frame: np.ndarray, max_width: int, max_height: int) -> np.ndarray:
     height, width = frame.shape
-    scale = min(max_width / width, max_height / height)
-    target = max(1, int(width * scale)), max(1, int(height * scale))
+    target = _fit_size(width, height, max_width, max_height)
     if target == (width, height):
         return frame
-    interpolation = cv2.INTER_NEAREST if scale > 1 else cv2.INTER_AREA
+    interpolation = cv2.INTER_NEAREST if target[0] > width or target[1] > height else cv2.INTER_AREA
     return cv2.resize(frame, target, interpolation=interpolation)
 
 
-def encode_display_image(frame: np.ndarray, max_width: int, max_height: int,
-                         cmap: str) -> DisplayImage:
-    """Encode only the raw ROI. Units, cursor and vector overlays are independent."""
-    resized = resize_frame(frame, max_width, max_height)
-    rgba = frame_to_rgba(resized, cmap)
-    ok, jpg = cv2.imencode('.jpg', cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR),
-                           [cv2.IMWRITE_JPEG_QUALITY, 75])
+def _encode(pixels: np.ndarray, cmap: str, peak: float, *, lossless: bool = False) -> str:
+    rgba = frame_to_rgba(pixels, cmap, 0, peak)
+    bgr = cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR)
+    if lossless:
+        ok, data = cv2.imencode('.png', bgr, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+        mime = 'image/png'
+    else:
+        ok, data = cv2.imencode('.jpg', bgr, [cv2.IMWRITE_JPEG_QUALITY, 75])
+        mime = 'image/jpeg'
     if not ok:
         raise RuntimeError('Cannot encode display image')
-    source = 'data:image/jpeg;base64,' + base64.b64encode(jpg).decode('ascii')
-    return DisplayImage(source, (*resized.shape[::-1], *frame.shape[::-1]))
+    return f'data:{mime};base64,' + base64.b64encode(data).decode('ascii')
+
+
+def _overview(frame: np.ndarray) -> np.ndarray:
+    # The tiny destination limits OpenCV's parallelism on large frames.
+    # Make the first pass at 4x the overview dimensions, then average 4x4 blocks.
+    height, width = frame.shape
+    mw, mh = _fit_size(width, height, min(192, width), min(144, height))
+    if 4 * mw <= width and 4 * mh <= height:
+        frame = cv2.resize(frame, (4 * mw, 4 * mh), interpolation=cv2.INTER_AREA)
+    return resize_frame(frame, mw, mh)
+
+
+def encode_display_image(frame: np.ndarray, max_width: int, max_height: int, cmap: str,
+                         view: Viewport = Viewport(), peak: float | None = None) -> DisplayImage:
+    """Use the live full-ROI peak even if the brightest pixel is off screen."""
+    height, width = frame.shape
+    size = _fit_size(width, height, max_width, max_height)
+    peak = max(float(np.max(frame) if peak is None else peak), 1.0)
+    x, y, w, h = view.bounds(width, height)
+    pixels = frame[y:y + h, x:x + w]
+    # Never transmit enlarged pixels. The client magnifies the native grid.
+    native = w <= size[0] and h <= size[1]
+    if not native:
+        pixels = cv2.resize(pixels, (min(w, size[0]), min(h, size[1])), interpolation=cv2.INTER_AREA)
+    overview = _encode(_overview(frame), cmap, peak) if view.zoom > 1 else ''
+    # Keep neighboring native pixels distinct at high zoom without paying
+    # the cost of a full-frame PNG for the normal live view.
+    source = _encode(pixels, cmap, peak, lossless=view.zoom > 1 and native and pixels.size <= 256_000)
+    return DisplayImage(source, (*size, width, height), (x, y, w, h), overview)
 
 
 def overlay_font_size(requested: int, delta: str, width: int, height: int) -> int:
@@ -149,19 +209,24 @@ def render_overlay(result: BeamResult, geometry: tuple[int, int, int, int],
     sx, sy = width / frame_width, height / frame_height
 
     def scaled(r: Reference) -> Reference:
-        return replace(r, centroid_x=r.centroid_x * sx, centroid_y=r.centroid_y * sy,
+        # Integer coordinates name pixel centers, SVG coordinates name edges.
+        return replace(r, centroid_x=(r.centroid_x + .5) * sx, centroid_y=(r.centroid_y + .5) * sy,
                        gauss_wx=r.gauss_wx * sx, gauss_wy=r.gauss_wy * sy,
                        d4sigma_wx=r.d4sigma_wx * sx, d4sigma_wy=r.d4sigma_wy * sy)
 
     live = (make_svg_overlay(scaled(Reference.measured(result)), width, height)
             if result.integration.accepted else '')
-    if reference is None:
-        return live
     fixed = make_svg_overlay(scaled(reference), width, height, cross='magenta',
-                             ellipse_c='magenta', axis_c='magenta', width='1.5')
-    if not live:
-        return fixed
+                             ellipse_c='magenta', axis_c='magenta', width='1.5') if reference else ''
+    if not (live or fixed):
+        return ''
+    # A second, non-scaling stroke stays one screen pixel wider on each side.
+    # A drop-shadow inside the transformed group would grow with magnification.
+    marks = (f'<g class="beam-marks"><g class="beam-outline">{fixed}{live}</g>'
+             f'{fixed}{live}</g>')
+    if not (live and fixed):
+        return marks
     text = (f'<text x="12" y="{font_size * 1.2}" font-size="{font_size}" font-weight="bold" '
             f'fill="white" stroke="black" stroke-width="3" '
-            f'paint-order="stroke">{delta}</text>')
-    return fixed + live + text
+            f'paint-order="stroke">{escape(delta)}</text>')
+    return marks + text
