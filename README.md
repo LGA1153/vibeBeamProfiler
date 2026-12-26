@@ -141,6 +141,11 @@ For each new camera frame, the live analysis worker performs these steps:
    centroid at every analysis resolution, even when rolling averaging is enabled.
    An all-black frame places every pixel in the first bin and sets the histogram peak to zero.
 
+If a change in bit depth lowers the ADC maximum below **Thr**, the app warns
+and reduces both the displayed and applied threshold to the new maximum.
+For example, 1500 becomes 255 when switching from 12 to 8 bits. Values already
+in range stay unchanged.
+
 Dark capture requires 10 distinct new frames; timeout fails without averaging cached
 frames. Clear invalidates a pending capture immediately. Background subtraction is
 physically comparable only while acquisition conditions remain compatible. Exposure,

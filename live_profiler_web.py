@@ -873,21 +873,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                                 status = await session.run_io(
                                     _change_pixel_format
                                 )
-                            state['_pixel_format'] = status.pixel_format
-                            state['_bit_depth'] = status.bit_depth or 8
                             pf_select.value = status.pixel_format
-                            from beam_profiler.utils import (
-                                max_value_for_bit_depth,
-                            )
-                            state['_thresh_max'] = (
-                                max_value_for_bit_depth(state['_bit_depth'])
-                            )
-                            threshold_input.max = state['_thresh_max']
-                            threshold_input.update()
-                            state.setdefault('_camera_profile', {}).update({
-                                'pixel_format': state['_pixel_format'],
-                                'bit_depth': state['_bit_depth'],
-                            })
                             _mark_background_stale('pixel format change')
                             _reset_average_statistics()
                             _notify(
@@ -936,11 +922,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                                     speed_index=cfg['speed_index'],
                                     gain_index=cfg['gain_index'],
                                 )
-                                return (
-                                    manager.get_pixel_format(),
-                                    manager.get_status(),
-                                    manager.get_readout_config(),
-                                )
+                                return manager.get_pixel_format()
                             finally:
                                 if was_streaming:
                                     manager.start_streaming()
@@ -951,36 +933,12 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                                     raise RuntimeError(
                                         'camera changed before readout write'
                                     )
-                                new_pf, status, current_readout = (
-                                    await session.run_io(_change_readout)
-                                )
+                                new_pf = await session.run_io(_change_readout)
                             if new_pf:
                                 pf_select.set_options({
                                     new_pf['symbolic']: new_pf['symbolic']
                                 })
                                 pf_select.value = new_pf['symbolic']
-                            bit_depth = (
-                                status.bit_depth
-                                or cfg.get('bit_depth', 8)
-                            )
-                            from beam_profiler.utils import (
-                                max_value_for_bit_depth,
-                            )
-                            state['_thresh_max'] = (
-                                max_value_for_bit_depth(bit_depth)
-                            )
-                            if threshold_input.max != state['_thresh_max']:
-                                threshold_input.max = state['_thresh_max']
-                                threshold_input.update()
-                            state['_pixel_format'] = status.pixel_format
-                            state['_bit_depth'] = bit_depth
-                            state['_readout_config'] = current_readout
-                            state['_camera_profile'] = {
-                                'roi': state.get('_roi'),
-                                'pixel_format': state['_pixel_format'],
-                                'bit_depth': state['_bit_depth'],
-                                'readout_config': current_readout,
-                            }
                             _mark_background_stale('readout change')
                             _reset_average_statistics()
                             _notify(
@@ -1606,12 +1564,9 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                                                         min=0, max=thresh_max, format='%.1f'
                                                         ).classes('w-full').style('min-width: 0')
                             def _on_thresh():
-                                value = threshold_input.value
-                                if value is None:
-                                    return
-                                if value != state.get('threshold', 0.0):
-                                    state['threshold'] = value
-                                    _reset_average_statistics()
+                                if threshold_input.value != page_seen['threshold'][1]:
+                                    session.set_threshold(threshold_input.value)
+                                _sync_threshold_control(force=True)
                             threshold_input.on('blur', _on_thresh)
 
                 # ====================== FPS =============================
@@ -2088,12 +2043,21 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
 
     page_seen = {'hardware': -1, 'connection': None, 'units': None,
                  'devices': state['_devices'], 'manager': state.get('mgr'),
+                 'threshold': (state['_thresh_max'], state['threshold']),
                  'notification': session.notification_sequence, 'reference': None}
+
+    def _sync_threshold_control(*, force=False):
+        # Leave uncommitted edits alone unless a different threshold or range took effect.
+        current = (state['_thresh_max'], state['threshold'])
+        if force or current != page_seen['threshold']:
+            threshold_input.max, threshold_input.value = current
+            page_seen['threshold'] = current
 
     def _sync_page_camera_controls():
         if getattr(page_client, '_deleted', False):
             return
         _sync_metric_controls()
+        _sync_threshold_control()
         state_name = state.get('connection_state', 'disconnected')
         if not state['demo']:
             # A scan preserves each page's pending selection by identity. A
@@ -2138,9 +2102,6 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             roi_w.value, roi_h.value = status.width, status.height
             pf_select.set_options({item['symbolic']: item['symbolic']
                                    for item in configuration['formats']}, value=status.pixel_format)
-            state['_thresh_max'] = max_value_for_bit_depth(state.get('_bit_depth') or 8)
-            threshold_input.max = state['_thresh_max']
-            threshold_input.update()
             state['_readout_configs'] = configuration['readout_configs']
             state['_rc_map'] = {
                 f"{item['speed_name']} | {item['gain_name']} | {item['bit_depth']}-bit": item

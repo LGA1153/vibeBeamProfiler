@@ -11,6 +11,7 @@ import numpy as np
 from ._camera_base import CameraStopError
 from .analysis_service import AnalysisService, AnalysisSettings, AnalysisSnapshot
 from .measurement_statistics import RollingBeamStatistics
+from .utils import max_value_for_bit_depth
 
 
 @dataclass(frozen=True)
@@ -177,6 +178,25 @@ class CameraSessionController:
         if unit != 'px' and not valid_pixel_pitch(self.state.get('pixel_size_um')):
             raise ValueError('Enter a verified pixel size before selecting physical units')
         self.state['display_unit'] = unit
+
+    def set_threshold(self, value: float | None) -> None:
+        """Apply an absolute ADC threshold against the current camera range."""
+        with self.lock:
+            if value is None or not math.isfinite(value):
+                return
+            depth = self.state.get('_bit_depth') or 8
+            maximum = max_value_for_bit_depth(depth)
+            self.state['_thresh_max'] = maximum
+            threshold = min(max(0.0, value), maximum)
+            if threshold == self.state.get('threshold'):
+                return
+            self.state['threshold'] = threshold
+            self.invalidate()
+            if value > maximum:
+                self.notify(
+                    f'Threshold reduced from {value:g} to {maximum} ADC ({depth}-bit maximum).',
+                    'warning',
+                )
 
     def apply_connection(self, device, configuration, snapshot, known_pitches,
                          *, camera_changed=False, restored_from_cache=False):
@@ -373,7 +393,11 @@ class CameraSessionController:
                     state['_bg_status_dirty'] = True
                 state[key] = new
             state['_roi'] = (status.offset_x, status.offset_y, status.width, status.height)
-            state['_bit_depth'] = status.bit_depth or 8
+            state['_bit_depth'] = (
+                status.bit_depth or (configuration['current_readout'] or {}).get('bit_depth') or 8
+            )
+            # Clamp before analysis can resume, including partial writes and camera switches.
+            self.set_threshold(state.get('threshold', 0.0))
             state['_sensor_size'] = (status.sensor_width or status.width,
                                      status.sensor_height or status.height)
             state['_camera_profile'] = {

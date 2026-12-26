@@ -93,6 +93,72 @@ class TestMetricControls(unittest.TestCase):
                 self.assertEqual(self.state['display_metric'], label)
                 self.assertEqual(self.session.measurement_generation, generation)
 
+    def apply_bit_depth(self, depth):
+        pixel_format = f'Mono{depth}'
+        self.session.apply_readback({
+            'status': CameraStatus(width=8, height=8, pixel_format=pixel_format,
+                                   bit_depth=depth, exposure_us=5000.0, gain_db=0.0),
+            'current_readout': {}, 'readout_configs': [],
+            'formats': [{'symbolic': pixel_format}],
+            'exposure_limits': (10, 500000), 'gain_info': {},
+        })
+
+    def test_lower_bit_depth_clamps_worker_and_two_pages_with_one_warning(self):
+        clients = [self.build_page(), self.build_page()]
+        self.session.analysis.stop()
+        camera = BaseCamera()
+        self.state.update(mgr=camera, connection_state='connected', average_enabled=True)
+        controls = [next(e for e in client.elements.values()
+                         if isinstance(e, ui.number) and e.label == 'Thr:')
+                    for client in clients]
+        self.apply_bit_depth(12)
+        for client in clients:
+            self.refresh_controls(client)
+        controls[0].value = 1500
+        self.refresh_controls(clients[0])
+        self.assertEqual(controls[0].value, 1500)
+        self.blur(controls[0])
+        self.refresh_controls(clients[1])
+        self.assertEqual(controls[1].value, 1500)
+        self.assertEqual(self.session.analysis_job()[2].threshold, 1500)
+        camera._publish_frame(np.full((8, 8), 2000, dtype=np.float32), {})
+        self.assertTrue(self.session.analysis.process_next())
+
+        self.apply_bit_depth(8)
+        self.apply_bit_depth(8)
+        self.assertIsNone(self.session.latest_analysis())
+        self.assertIsNone(self.session.statistics.snapshot())
+        self.assertEqual(self.session.analysis_job()[2].threshold, 255)
+        self.assertEqual(len(self.session.notifications), 1)
+        _, message, kind = self.session.notifications[0]
+        self.assertEqual(kind, 'warning')
+        self.assertIn('1500', message)
+        self.assertIn('255', message)
+        for client, control in zip(clients, controls):
+            self.refresh_controls(client)
+            self.assertEqual((control.max, control.value), (255, 255))
+        frame = np.zeros((8, 8), dtype=np.float32)
+        frame[2:4, 5:7] = 255
+        camera._publish_frame(frame, {})
+        self.assertTrue(self.session.analysis.process_next())
+        result = self.session.latest_analysis().result
+        self.assertEqual((result.centroid_x, result.centroid_y), (5.5, 2.5))
+
+    def test_threshold_stays_absolute_when_in_range_and_on_empty_edit(self):
+        client = self.build_page()
+        threshold = next(e for e in client.elements.values()
+                         if isinstance(e, ui.number) and e.label == 'Thr:')
+        self.session.set_threshold(42.5)
+        for depth in (16, 8, 12):
+            self.apply_bit_depth(depth)
+            self.refresh_controls(client)
+            self.assertEqual((threshold.max, threshold.value), (2**depth - 1, 42.5))
+        threshold.value = None
+        self.blur(threshold)
+        self.assertEqual(threshold.value, 42.5)
+        self.assertEqual(self.state['threshold'], 42.5)
+        self.assertFalse(self.session.notifications)
+
     def test_settings_button_only_toggles_its_own_page(self):
         first, second = self.build_page(), self.build_page()
         button = next(e for e in first.elements.values()
