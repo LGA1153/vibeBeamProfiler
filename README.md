@@ -28,7 +28,7 @@ Run the app with `.venv\Scripts\python live_profiler_web.py`.
 
 ### Camera SDKs (install only what you need)
 
-At least one camera SDK is required. The app auto-detects installed SDKs.
+Install the SDK for each camera family you use. Demo and idle mode work without a camera SDK.
 
 #### Hikvision (MVS SDK)
 
@@ -49,7 +49,10 @@ The PVCAM runtime DLLs are bundled with the driver; no environment variable need
 ## Quick start
 
 ```
-# Browser-based GUI (recommended) — select camera from header bar
+# Browser mode. Restore the last camera or stay idle.
+python live_profiler_web.py
+
+# Start a specific device from the current zero-based Available list
 python live_profiler_web.py --camera 1
 
 # Use synthetic data (no camera needed)
@@ -67,6 +70,23 @@ port 8080 is busy, browser mode automatically tries ports 8081 through 8179.
 An explicitly specified `--port` is used strictly and reports an error if it
 is already occupied. Native mode continues to choose an available port
 automatically unless `--port` is specified.
+
+On first use, select a device in **Available**, click **Connect**, then click
+**Start**. In subsequent sessions, **Settings → Camera → Restore last camera at
+startup** is on by default. The app records the last camera you successfully
+opened and its latest Active or Standby state in `runtime/user_settings.json`.
+If you open B while A is streaming, B is the startup target, even if B stays
+in standby. Normal **Quit** preserves this choice. Disconnecting that device
+or using **Disconnect All** clears it.
+
+Without `--camera`, the app opens at most one device. Its backend and serial
+number or MAC must match uniquely in the passive scan. First use, disabled
+restore, a missing or invalid record, an unavailable device, or an uncertain
+identity leaves the app idle. An explicit `--camera N` takes priority and
+starts that device. A failed selection never falls back to index 0.
+`--demo` takes precedence over both, skips hardware discovery and leaves
+real-camera preferences untouched. Startup never loads an SDK snapshot,
+background or reference from disk.
 
 ## Beam metrics
 
@@ -249,26 +269,56 @@ coordinates, normalized to `[0°, 180°)`.
 
 ## Features (`live_profiler_web.py`)
 
-**Header bar:** Camera selector (brand, index, serial) + Refresh · Reconnect · connection status · Settings toggle · Quit
+### Choosing and switching cameras
 
-- **Refresh** rescans every installed camera backend without interrupting a healthy stream. Enumeration failures are reported separately from an empty device list.
-- Each tab has its own Settings panel and pending camera selection. **Reconnect**
-  uses the selection in the tab you clicked. A successful switch updates all tabs.
-  MVS checks the selected serial or MAC again before applying settings.
-  While a camera is open, PVCAM lists names without opening additional handles.
-  On connection it checks the name and reads the serial before restoring saved state.
-  If a handle cannot be released, the app keeps it and blocks new opens until release succeeds.
-- **Quit** shuts down the shared server even if the browser closes at the same time.
-- If acquisition stops or repeated SDK errors occur, the app rescans and reconnects the same serial-number/MAC camera at 0, 5, 15, 30, and 60 seconds. It never silently switches to another camera. Detection and every recovery attempt are logged to the shell.
-- After five failures, the status remains **Disconnected** and manual Refresh/Reconnect stays available. Starting with no camera also remains recoverable; it no longer forces Demo mode.
-- All browser pages share one analysis service and camera session. Refreshing a page
-  does not reset measurements. Obsolete results are discarded after settings or
-  connection changes; a retained image is explicitly marked stale. Failed camera
-  stop retains ownership and requires a confirmed stop before reconnect or SDK cleanup.
-- Same-camera recovery restores exposure, gain, readout mode, pixel format, ROI, background, and alignment reference when compatible. Unsafe background/reference state is cleared with a warning.
-- Clearing the background or reference during a pending connection takes effect
-  on the outgoing camera, including when you reconnect to that same camera.
-- Manual camera switching keeps a separate in-memory state for each camera with a unique serial-number/MAC identity. A camera opens with no reference or background the first time it is selected; returning to it restores only its own acquisition settings, alignment reference, and compatible background. Restored state shows a warning because the setup may have changed, and a restored background is labelled `Bg: ON (restored)` until it is captured again or cleared. State is not retained for cameras with missing or ambiguous identity.
+**Available** lists detected devices. **Connected** lists sessions, including
+any awaiting recovery or release. Its count shows how many handles the app
+holds. The badge identifies the active camera. Selecting an item alone never
+opens a camera or starts acquisition.
+
+| Action | Effect |
+| --- | --- |
+| **Refresh** (circular arrow) | Rescan all backends without opening handles. A scan error is reported separately from an empty list. PVCAM may supply only a name. Cached serials are hints until checked on the open handle. |
+| **Connect** | Open the selected available device, verify its identity and read its settings. It enters **Standby** and can still be unavailable to other applications. Repeat for additional devices. |
+| **Start** | Stream the selected connected camera. The previous source must stop first and retains its handle. A failed start leaves other cameras in standby. |
+| **Stop** | Stop the selected camera and retain its connection. No automatic restart follows a manual stop. |
+| **Reconnect** (sync icon) | Release and retry the selected session. The original identity must be verified before restoring settings. |
+| **Disconnect** | Cancel retries and release the selected camera. Releasing the active camera leaves the others in standby. |
+| **Disconnect All** | Attempt every release and return to **Idle** when all succeed. You can connect again without restarting. |
+
+Exposure, gain, ROI, pixel format, readout and configuration controls apply
+to the active camera. When none is streaming they apply to the selected
+standby device. **Auto Exp** and **Bg** need an active source. Connecting or
+releasing a standby device leaves live measurements and the average intact.
+Starting a new acquisition clears the previous image, plots and statistics.
+Readouts appear only after a new frame has been analyzed.
+
+### Main page and recovery
+
+- The first connected browser page controls the app. A second page only
+  offers **Take over**. The old page loses control immediately, including
+  queued commands and **Quit**. An SDK call already underway completes with
+  readback or cleanup. The new page reflects the actual state.
+- Reloading, closing or taking over a page preserves camera connections,
+  acquisition and measurements. Unsubmitted edits and display size belong
+  to that page. Monitoring continues with no browser open. Use **Quit** to
+  release all devices and stop the server.
+- Only unexpected loss of an active stream triggers retries, at 0, 5, 15,
+  30 and 60 seconds. Each attempt requires a unique match to the original
+  serial or MAC. Identity conflicts stop retries. If recovery ends, use
+  **Refresh** and **Reconnect**, or disconnect the old session and select
+  a device manually. A name alone cannot authorize automatic recovery.
+- If stopping fails, another source cannot start. If release fails, the
+  original handle stays listed and blocks reopening that camera and SDK
+  cleanup. Retry **Stop**, **Disconnect** or **Disconnect All** after
+  checking the connection. If identity verification and release both fail,
+  the app blocks further opens on that backend until the unverified handle
+  is released. The terminal includes driver and retry details.
+- Each verified camera has separate in-memory settings, pixel pitch, background
+  and reference. Reopening it in the same process attempts to restore compatible
+  state. Check the optical setup when you see `Bg: ON (restored)`. Incompatible
+  data is cleared with a warning. Clearing a background or reference during
+  recovery also applies to the recovered session.
 
 **Right panel sections:**
 
@@ -287,13 +337,13 @@ width before the groups stack on very narrow panels.
 | **Profiles / Histogram** | Collapsible X/Y slice profiles and intensity histogram |
 
 **Settings panel** (toggle via header ⚙ button, 4 tabs):
-- **Camera:** pixel format, readout config (sCMOS), gain, exposure limits, config save/load (`runtime/camera_config.cfg`; acquisition pauses briefly during the SDK operation; actual hardware settings are read back and synchronized to all pages even after a partial load failure)
+- **Camera** includes startup restore, pixel format, sCMOS readout, gain, exposure limits and explicit SDK **Save** / **Load** using `runtime/camera_config.cfg`. Acquisition pauses for SDK file operations. Hardware settings are read back even after a partial failure.
 - **ROI:** center CX/CY + W/H in px, validated against sensor
 - **Display:** colormap, max px
 - **Analysis:** compute checkboxes (D4σ, FWHM, Gaussian fit), analysis resolution, pixel size, delta font, and rolling-average enable/window/reset controls
 
-All tabs share the active width metric, threshold and analysis settings.
-Refreshing preserves the selected metric, including **1/e²**. At least one
+The active metric, threshold and analysis settings persist across refreshes
+and takeovers, including **1/e²**. At least one
 width metric must stay enabled. If you disable the active one, Results uses
 the first enabled option in the order D4σ, FWHM, 1/e².
 
@@ -305,7 +355,7 @@ current values. An incomplete ROI is rejected before any camera write.
 
 ### Daily beam profiling workflow
 
-1. Start the app: `python live_profiler_web.py --camera 3` (omit `--camera` to pick from a list at runtime from the header bar)
+1. Run `python live_profiler_web.py`. If idle, select **Available → Connect**. Select the desired camera in **Connected** and click **Start** if it is in standby.
 2. Click **Auto Exp** — exposure targets 90% of ADC full scale and succeeds within 85–95%. A blocked/absent beam restores the previous exposure; an unreachable target or camera error is shown as a warning/error rather than success
 3. Block the laser, click **Bg** in Background to capture a background frame at the same exposure, then unblock. Background subtraction is now active
 4. If D4σ is noisy, set **Thr** (threshold, next to Background controls) to suppress residual background noise — e.g. 3–5 counts. This zeroes out low-level pixels *after* dark-frame subtraction and improves D4σ accuracy. Threshold max auto-adjusts to the camera's bit depth (255 @ 8-bit, 4095 @ 12-bit, 65535 @ 16-bit)
@@ -322,7 +372,7 @@ The **Alignment** section records a reference beam for alignment and focus:
 - **Focus finding:** Set Ref on a well-focused beam, then adjust focus — watch ΔMaj/ΔMin to minimize beam size.
 - **Manual target:** Enter Target X/Y coordinates to place a fixed crosshair.
 - **Overlay mode:** Use the Alignment overlay dropdown to choose the large image text: ΔXY, ΔSize, or Δθ. Manual targets only define position, so ΔSize and Δθ show N/A.
-- Click **Clear** to remove the reference. The delta font size is adjustable in **Settings → Analysis** → _Delta font_.
+- Click **Clear** to remove the reference. **Settings → Analysis → Delta font** sets the maximum overlay text size. Long labels shrink to fit the image.
 
 ### Physical unit measurement
 
@@ -340,7 +390,21 @@ beam_profiler/               # Core library
 ├── camera_photometrics.py   # Teledyne PVCAM backend
 ├── beam_analysis.py         # Centroid, Gaussian fit, D4σ, FWHM
 ├── analysis_service.py      # Shared analysis jobs and versioned publications
-├── camera_session.py        # Camera operations, background provenance and state
+├── application.py           # Process lifecycle and health monitor
+├── application_state.py     # Per-camera state, readbacks and image snapshots
+├── preferences.py           # Startup selection and persistent intent
+├── camera_session.py        # Connections, source switching and release
+├── camera_recovery.py       # Health policy and identity-checked retries
+├── camera_controls.py       # Hardware commands and temporary stream pauses
+├── camera_operations.py     # Driver calls, configuration and readback
+├── control.py               # Exclusive page control
+├── measurements.py          # Active source and versioned analysis results
+├── presentation.py          # Units, measurements, reference deltas and warnings
+├── image_rendering.py       # Raw image, JPEG and SVG overlays
+├── plots.py                 # Profiles and histogram
+├── web_ui.py                # Page lifetime and takeover
+├── profiler_view.py         # Main page actions, drafts and rendering
+├── web_widgets.py           # NiceGUI layout and widgets
 ├── measurement_statistics.py # Rolling scalar measurement average
 ├── server_shutdown.py       # WebSocket shutdown during application exit
 └── utils.py                 # Pixel format conversion utilities

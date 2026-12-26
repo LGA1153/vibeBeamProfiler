@@ -1,249 +1,168 @@
-import unittest
+"""Analysis and display settings survive page changes, drafts do not."""
+
 from unittest.mock import patch
 
 import numpy as np
 from nicegui import ui
-from nicegui.client import Client
-from nicegui.page import page
 
-from beam_profiler._camera_base import BaseCamera, CameraStatus
-from beam_profiler.camera_session import get_camera_session
-from beam_profiler.measurement_statistics import (
-    MAX_AVERAGE_WINDOW_SIZE, MIN_AVERAGE_WINDOW_SIZE,
-)
-from live_profiler_web import build_app
+from tests.web_fixture import WebTest
 
 
-class TestMetricControls(unittest.TestCase):
-    def setUp(self):
-        self.state = {'demo': False, 'mgr': None, 'camera_index': -1}
-        self.session = get_camera_session(self.state)
-        self.addCleanup(self.session.analysis.stop)
-        # NiceGUI handles callback exceptions internally.
-        errors = patch('nicegui.core.app.handle_exception')
-        self.addCleanup(errors.stop)
-        self.addCleanup(errors.start().assert_not_called)
+class TestMetricControls(WebTest):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.session = await self.cameras.connect(self.a, start=True)
+        self.first = self.build_page()
+        self.view = self.first.view
+        self.settings = self.view.settings
+        self.display = self.cameras.display
 
-    def build_page(self):
-        client = Client(page('/metric-test'), request=None)
-        self.addCleanup(client.delete)
-        with client:
-            build_app(shared=self.state)
-        return client
-
-    @staticmethod
-    def metric(client):
-        return next(e for e in client.elements.values()
-                    if isinstance(e, ui.select) and e.value in ('D4σ', 'FWHM', '1/e²'))
-
-    @staticmethod
-    def checkbox(client, text):
-        return next(e for e in client.elements.values()
-                    if isinstance(e, ui.checkbox) and e.text == text)
-
-    @staticmethod
-    def refresh_controls(client):
-        timer = next(e for e in client.elements.values()
-                     if isinstance(e, ui.timer) and e.callback.__name__ == 'update_loop')
-        with client:
-            timer.callback()
-
-    @staticmethod
-    def blur(control):
-        for listener in control._event_listeners.values():
-            if listener.type == 'blur':
-                listener.handler()
-
-    def test_refresh_preserves_gaussian_and_disabled_options(self):
-        first = self.build_page()
-        self.checkbox(first, 'Gauss').value = True
-        self.metric(first).value = '1/e²'
-        self.checkbox(first, 'FWHM').value = False
-        generation = self.session.measurement_generation
+    async def test_refresh_preserves_gaussian_and_disabled_options(self):
+        self.settings.metrics['gaussian'].value = True
+        self.view.live.metric.value = '1/e²'
+        self.settings.metrics['fwhm'].value = False
+        token = self.stream.token
+        self.first.leave()
         refreshed = self.build_page()
-        self.assertEqual(self.metric(refreshed).options, ['D4σ', '1/e²'])
-        self.assertEqual(self.metric(refreshed).value, '1/e²')
-        self.assertEqual(self.session.measurement_generation, generation)
+        self.assertEqual(refreshed.view.live.metric.options, ['D4σ', '1/e²'])
+        self.assertEqual(refreshed.view.live.metric.value, '1/e²')
+        self.assertEqual(self.stream.token, token)
 
-    def test_shared_numeric_settings_resist_stale_blur_and_sync_on_tick(self):
-        first, second = self.build_page(), self.build_page()
-        for key, minimum, value in (
-            ('max_analysis_width', 128, 1024),
-            ('delta_font', 12, 120),
-            ('average_window_size', MIN_AVERAGE_WINDOW_SIZE, 25),
-        ):
-            with self.subTest(setting=key):
-                a, b = [next(e for e in client.elements.values()
-                             if isinstance(e, ui.number) and e.min == minimum)
-                        for client in (first, second)]
-                original = a.value
-                a.value = value
-                self.refresh_controls(first)
-                self.assertEqual(a.value, value)
-                self.blur(a)
-                generation = self.session.measurement_generation
-                self.blur(b)  # The old value loses focus before the next update.
-                self.assertEqual(self.state[key], value)
-                self.assertEqual(b.value, value)
-                self.blur(b)
-                self.assertEqual(self.session.measurement_generation, generation)
-                b.value = original
-                self.blur(b)
-                self.refresh_controls(first)
-                self.assertEqual(a.value, original)
-                self.assertEqual(self.state[key], original)
+    async def test_input_drafts_survive_ticks_and_committed_values_survive_takeover(self):
+        for name, value in (('analysis_width', 1024), ('font', 120), ('window', 25)):
+            with self.subTest(setting=name):
+                field = getattr(self.settings, name)
+                field.value = value
+                await self.tick(self.first)
+                self.assertEqual(field.value, value)
+                await self.blur(field, value)
+                generation = self.stream.token
+                await self.blur(field, value)
+                self.assertEqual(self.stream.token, generation)
+        self.assertEqual(self.stream.options.max_width, 1024)
+        self.assertEqual(self.display.delta_font, 120)
+        self.assertEqual(self.stream.options.window_size, 25)
+        self.settings.window.value = 77
+        second = self.build_page()
+        await self.click(second, 'Take over')
+        panel = second.view.settings
+        self.assertEqual((panel.analysis_width.value, panel.font.value, panel.window.value),
+                         (1024, 120, 25))
 
-    def test_max_display_width_remains_page_local(self):
-        first, second = self.build_page(), self.build_page()
-        a, b = [next(e for e in client.elements.values()
-                     if isinstance(e, ui.number) and e.min == 200 and e.max == 4000)
-                for client in (first, second)]
-        original = b.value
-        a.value = 1200
-        self.blur(a)
-        self.refresh_controls(second)
-        self.assertEqual(a.value, 1200)
-        self.assertEqual(b.value, original)
+    async def test_max_display_width_and_settings_panel_remain_page_local(self):
+        await self.click(self.first, 'settings')
+        self.assertTrue(self.settings.panel.visible)
+        await self.blur(self.settings.width, 1200)
+        self.assertTrue(self.view.state.manual_size)
+        self.assertEqual(self.view.state.width, 1200)
+        second = self.build_page()
+        await self.click(second, 'Take over')
+        self.assertFalse(second.view.settings.panel.visible)
+        self.assertEqual(second.view.settings.width.value, 900)
+        self.assertFalse(second.view.state.manual_size)
 
-    def test_stale_page_cannot_select_disabled_metric(self):
-        first, second = self.build_page(), self.build_page()
-        self.checkbox(first, 'FWHM').value = False
-        # A selection arrives before the second page's next refresh.
-        self.metric(second).value = 'FWHM'
-        self.assertEqual(self.metric(second).options, ['D4σ'])
-        self.assertEqual(self.metric(second).value, 'D4σ')
-        self.assertFalse(self.checkbox(second, 'FWHM').value)
-        self.assertEqual(self.state['display_metric'], 'D4σ')
+    async def test_stale_page_cannot_select_disabled_metric(self):
+        old = self.view.on('metric')
+        second = self.build_page()
+        await self.click(second, 'Take over')
+        second.view.settings.metrics['fwhm'].value = False
+        self.assertIsNone(old())
+        self.assertEqual(second.view.live.metric.options, ['D4σ'])
+        self.assertEqual(second.view.live.metric.value, 'D4σ')
+        self.assertEqual(self.display.metric, 'D4σ')
 
-    def test_last_metric_stays_checked_without_invalidating_results(self):
-        client = self.build_page()
-        for name, label in [('D4σ', 'D4σ'), ('FWHM', 'FWHM'), ('Gauss', '1/e²')]:
+    async def test_last_metric_stays_checked_without_invalidating_results(self):
+        for name, label in [('d4sigma', 'D4σ'), ('fwhm', 'FWHM'), ('gaussian', '1/e²')]:
             with self.subTest(last=name):
-                self.checkbox(client, name).value = True
-                for other in ('D4σ', 'FWHM', 'Gauss'):
+                boxes = self.settings.metrics
+                boxes[name].value = True
+                for other in boxes:
                     if other != name:
-                        self.checkbox(client, other).value = False
-                generation = self.session.measurement_generation
+                        boxes[other].value = False
+                token = self.stream.token
+                boxes[name].value = False
+                self.assertTrue(boxes[name].value)
+                self.assertEqual(self.view.live.metric.options, [label])
+                self.assertEqual(self.view.live.metric.value, label)
+                self.assertEqual(self.display.metric, label)
+                self.assertEqual(self.stream.token, token)
                 with patch.object(ui, 'notify') as notify:
-                    self.checkbox(client, name).value = False
+                    await self.tick(self.first)
                     notify.assert_called_once()
-                self.assertTrue(self.checkbox(client, name).value)
-                self.assertEqual(self.metric(client).options, [label])
-                self.assertEqual(self.metric(client).value, label)
-                self.assertEqual(self.state['display_metric'], label)
-                self.assertEqual(self.session.measurement_generation, generation)
 
-    def test_two_pages_show_fallback_and_share_the_same_average(self):
-        first, second = self.build_page(), self.build_page()
-        self.checkbox(first, 'Gauss').value = True
-        self.metric(first).value = '1/e²'
-        self.refresh_controls(second)
-        self.assertTrue(self.checkbox(second, 'Gauss').value)
-        self.assertEqual(self.metric(second).value, '1/e²')
-        self.checkbox(first, 'Gauss').value = False
-        self.checkbox(first, 'Average').value = True
-        window = next(e for e in first.elements.values()
-                      if isinstance(e, ui.number) and e.min == MIN_AVERAGE_WINDOW_SIZE
-                      and e.max == MAX_AVERAGE_WINDOW_SIZE)
-        window.value = 25
-        self.blur(window)
-        self.session.analysis.stop()
-        camera = BaseCamera()
-        self.state.update(mgr=camera, connection_state='connected')
-        camera._publish_frame(np.ones((8, 8), dtype=np.float32), {})
-        self.assertTrue(self.session.analysis.process_next())
-        published = self.session.latest_analysis()
-        self.checkbox(first, 'D4σ').value = False
-        for client in (first, second):
-            self.refresh_controls(client)
-            self.assertFalse(self.checkbox(client, 'D4σ').value)
-            self.assertFalse(self.checkbox(client, 'Gauss').value)
-            self.assertTrue(self.checkbox(client, 'Average').value)
-            self.assertEqual(self.metric(client).value, 'FWHM')
-            labels = [e.text for e in client.elements.values() if isinstance(e, ui.label)]
-            self.assertIn('FWHM X', labels)
-            self.assertIn('FWHM Y', labels)
-            self.assertTrue(any(isinstance(e, ui.number) and e.value == 25
-                                for e in client.elements.values()))
-            self.assertIs(self.session.latest_analysis(), published)
+    async def test_takeover_preserves_metric_fallback_and_window_samples(self):
+        self.settings.metrics['gaussian'].value = True
+        self.view.live.metric.value = '1/e²'
+        self.settings.metrics['gaussian'].value = False
+        self.settings.average.value = True
+        await self.blur(self.settings.window, 25)
+        published = self.publish()
+        self.settings.metrics['d4sigma'].value = False
+        for i in range(3):
+            browser = self.first if not i else self.build_page()
+            if i:
+                await self.click(browser, 'Take over')
+            await self.tick(browser)
+            view = browser.view
+            self.assertFalse(view.settings.metrics['d4sigma'].value)
+            self.assertFalse(view.settings.metrics['gaussian'].value)
+            self.assertTrue(view.settings.average.value)
+            self.assertEqual(view.live.metric.value, 'FWHM')
+            self.assertEqual(view.live.names['major'].text, 'FWHM X')
+            self.assertEqual(view.live.names['minor'].text, 'FWHM Y')
+            self.assertEqual(view.live.average.text, 'AVG 1/25')
+            self.assertIs(self.stream.latest_analysis(), published)
             self.assertEqual(published.statistics.sample_count, 1)
 
-    def apply_bit_depth(self, depth):
-        pixel_format = f'Mono{depth}'
-        self.session.apply_readback({
-            'status': CameraStatus(width=8, height=8, pixel_format=pixel_format,
-                                   bit_depth=depth, exposure_us=5000.0, gain_db=0.0),
-            'current_readout': {}, 'readout_configs': [],
-            'formats': [{'symbolic': pixel_format}],
-            'exposure_limits': (10, 500000), 'gain_info': {},
-        })
+    async def set_depth(self, depth):
+        await self.controls.set_pixel_format(self.session, f'Mono{depth}')
+        self.view.sync()
 
-    def test_lower_bit_depth_clamps_worker_and_two_pages_with_one_warning(self):
-        clients = [self.build_page(), self.build_page()]
-        self.session.analysis.stop()
-        camera = BaseCamera()
-        self.state.update(mgr=camera, connection_state='connected', average_enabled=True)
-        controls = [next(e for e in client.elements.values()
-                         if isinstance(e, ui.number) and e.label == 'Thr:')
-                    for client in clients]
-        self.apply_bit_depth(12)
-        for client in clients:
-            self.refresh_controls(client)
-        controls[0].value = 1500
-        self.refresh_controls(clients[0])
-        self.assertEqual(controls[0].value, 1500)
-        self.blur(controls[0])
-        self.refresh_controls(clients[1])
-        self.assertEqual(controls[1].value, 1500)
-        self.assertEqual(self.session.analysis_job()[2].threshold, 1500)
-        camera._publish_frame(np.full((8, 8), 2000, dtype=np.float32), {})
-        self.assertTrue(self.session.analysis.process_next())
-
-        self.apply_bit_depth(8)
-        self.apply_bit_depth(8)
-        self.assertIsNone(self.session.latest_analysis())
-        self.assertIsNone(self.session.statistics.snapshot())
-        self.assertEqual(self.session.analysis_job()[2].threshold, 255)
-        self.assertEqual(len(self.session.notifications), 1)
-        _, message, kind = self.session.notifications[0]
+    async def test_lower_bit_depth_clamps_worker_and_ui_with_one_warning(self):
+        self.settings.average.value = True
+        threshold = self.view.live.threshold
+        await self.set_depth(12)
+        threshold.value = 1500
+        self.view.sync()
+        self.assertEqual(threshold.value, 1500)
+        await self.blur(threshold, 1500)
+        self.assertEqual(self.stream.analysis_job()[2].threshold, 1500)
+        self.publish(2000)
+        await self.set_depth(8)
+        await self.set_depth(8)
+        self.assertIsNone(self.stream.latest_analysis())
+        self.assertIsNone(self.stream.statistics.snapshot())
+        self.assertEqual(self.stream.analysis_job()[2].threshold, 255)
+        [(message, kind)] = self.cameras.notifications
         self.assertEqual(kind, 'warning')
         self.assertIn('1500', message)
         self.assertIn('255', message)
-        for client, control in zip(clients, controls):
-            self.refresh_controls(client)
-            self.assertEqual((control.max, control.value), (255, 255))
-        frame = np.zeros((8, 8), dtype=np.float32)
+        self.assertEqual((threshold.max, threshold.value), (255, 255))
+        frame = np.zeros((48, 64), dtype=np.float32)
         frame[2:4, 5:7] = 255
-        camera._publish_frame(frame, {})
-        self.assertTrue(self.session.analysis.process_next())
-        result = self.session.latest_analysis().result
+        self.session.manager._publish_frame(frame, {})
+        self.assertTrue(self.stream.analysis.process_next())
+        result = self.stream.latest_analysis().result
         self.assertEqual((result.centroid_x, result.centroid_y), (5.5, 2.5))
 
-    def test_threshold_stays_absolute_when_in_range_and_on_empty_edit(self):
-        client = self.build_page()
-        threshold = next(e for e in client.elements.values()
-                         if isinstance(e, ui.number) and e.label == 'Thr:')
-        self.session.set_threshold(42.5)
+    async def test_threshold_stays_absolute_when_in_range_and_on_empty_edit(self):
+        threshold = self.view.live.threshold
+        await self.blur(threshold, 42.5)
         for depth in (16, 8, 12):
-            self.apply_bit_depth(depth)
-            self.refresh_controls(client)
+            await self.set_depth(depth)
             self.assertEqual((threshold.max, threshold.value), (2**depth - 1, 42.5))
-        threshold.value = None
-        self.blur(threshold)
+        await self.blur(threshold, None)
         self.assertEqual(threshold.value, 42.5)
-        self.assertEqual(self.state['threshold'], 42.5)
-        self.assertFalse(self.session.notifications)
+        self.assertEqual(self.stream.options.threshold, 42.5)
+        self.assertFalse(self.cameras.notifications)
 
-    def test_settings_button_only_toggles_its_own_page(self):
-        first, second = self.build_page(), self.build_page()
-        button = next(e for e in first.elements.values()
-                      if isinstance(e, ui.button) and e.icon == 'settings')
-        click = next(event for event in button._event_listeners.values()
-                     if event.type == 'click')
-        click.handler(None)
-        self.assertTrue(next(e for e in first.elements.values() if isinstance(e, ui.card)).visible)
-        self.assertFalse(next(e for e in second.elements.values() if isinstance(e, ui.card)).visible)
-
-
-if __name__ == '__main__':
-    unittest.main()
+    async def test_standby_does_not_truncate_a_high_bit_depth_threshold(self):
+        await self.set_depth(12)
+        await self.blur(self.view.live.threshold, 1500)
+        await self.cameras.stop(self.session)
+        self.view.sync()
+        self.assertEqual(self.view.live.threshold.max, 4095)
+        self.settings.average.value = True
+        await self.cameras.start(self.session)
+        self.assertEqual(self.stream.options.threshold, 1500)
+        self.assertFalse(self.cameras.notifications)

@@ -1,0 +1,96 @@
+"""Process lifecycle. Importing this module does not initialize a GUI or an SDK."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+from .camera import available_backends, get_camera_class
+from .camera_operations import camera_log, run_io
+from .control import Lease
+from .camera_session import CameraSessionController
+
+
+RUNTIME_DIR = Path(__file__).resolve().parents[1] / 'runtime'
+
+
+class ProfilerApplication:
+    def __init__(self, *, camera: int | None = None, demo: bool = False,
+                 runtime_dir: Path | None = None):
+        self.requested_camera = camera
+        self.cameras = CameraSessionController(runtime_dir or RUNTIME_DIR, demo=demo)
+        self._drivers = []
+        self._monitor: asyncio.Task | None = None
+        self._stop = asyncio.Event()
+        self._shutdown_lock = asyncio.Lock()
+        self._started = False
+        self.closed = False
+
+    async def startup(self) -> None:
+        if self._started:
+            return
+        self._started = True
+        if not self.cameras.demo:
+            for backend in available_backends():
+                driver = get_camera_class(backend)
+                try:
+                    await run_io(driver.init_sdk)
+                    self._drivers.append(driver)
+                except Exception as exc:
+                    camera_log(f'{backend} initialization failed: {exc}')
+                    self.cameras.notify(f'{backend} initialization failed. {exc}', 'warning')
+        await self.cameras.startup(self.requested_camera)
+        if not self.cameras.shutting_down:
+            self.cameras.measurements.analysis.start()
+            if not self.cameras.demo:
+                self._monitor = asyncio.create_task(self._monitor_health(), name='camera-health')
+
+    async def _monitor_health(self) -> None:
+        while not self._stop.is_set():
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=1.0)
+            except asyncio.TimeoutError:
+                try:
+                    self.cameras.recovery.check()
+                except Exception as exc:
+                    camera_log(f'Health check failed: {exc}')
+
+    async def shutdown(self, *, lease: Lease | None = None) -> bool:
+        """Wait for native work, attempt every release, finalize only on full success."""
+        cameras = self.cameras
+        if lease is not None:
+            cameras.control.check(lease)
+        async with self._shutdown_lock:
+            if self.closed:
+                return True
+            if lease is None:
+                cameras.shutting_down = True
+                operation = cameras.operation_lock
+            else:
+                # Register a pending Quit so a blocked recovery cannot restart
+                # acquisition. A takeover invalidates the queued page request.
+                operation = cameras.operation('quit', None, lease)
+            async with operation:
+                cameras.shutting_down = True
+                try:
+                    await cameras.release_all()
+                except Exception as exc:
+                    camera_log(f'Shutdown incomplete. SDK remains initialized: {exc}')
+                    cameras.notify(f'Quit failed. {exc}. Retry Disconnect All or Quit.', 'negative')
+                    if lease is not None:
+                        cameras.shutting_down = False
+                    return False
+            await cameras.flush_preferences()
+            self._stop.set()
+            if self._monitor:
+                await self._monitor
+            await cameras.recovery.finish()
+            await run_io(cameras.measurements.analysis.stop, timeout=None)
+            for driver in self._drivers:
+                try:
+                    await run_io(driver.finalize_sdk)
+                except Exception as exc:
+                    camera_log(f'SDK finalization failed: {exc}')
+            self._drivers.clear()
+            self.closed = True
+            return True

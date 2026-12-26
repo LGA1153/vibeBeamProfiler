@@ -80,9 +80,9 @@ def analyze_snapshot(frame_snapshot: FrameSnapshot,
     x = int(round(np.clip(result.centroid_x, 0, width - 1)))
     y = int(round(np.clip(result.centroid_y, 0, height - 1)))
     result.row_profile_y = np.arange(height, dtype=np.float64)
-    result.row_profile_values = frame[:, x].astype(np.float64).copy()
+    result.row_profile_values = frame[:, x].astype(np.float64)
     result.col_profile_x = np.arange(width, dtype=np.float64)
-    result.col_profile_values = frame[y, :].astype(np.float64).copy()
+    result.col_profile_values = frame[y, :].astype(np.float64)
     result.frame = frame
     return result
 
@@ -90,7 +90,7 @@ def analyze_snapshot(frame_snapshot: FrameSnapshot,
 def make_demo_frame() -> np.ndarray:
     """Shared synthetic acquisition, generated once per application tick."""
     timestamp = time.monotonic()
-    y, x = np.indices((1024, 1280))
+    y, x = np.ogrid[:1024, :1280]
     center_x = 640 + 40 * math.sin(timestamp * 0.5)
     center_y = 512 + 30 * math.cos(timestamp * 0.7)
     sigma_x = 25 + 8 * math.sin(timestamp * 0.3)
@@ -121,7 +121,7 @@ class AnalysisService:
         self._thread = None
         self._lifecycle_lock = threading.Lock()
         self.error = None
-        self._last_manager = None
+        self._last_acquisition = None
         self._last_token = None
         self._demo_sequence = 0
 
@@ -141,6 +141,7 @@ class AnalysisService:
     def stop(self, timeout=3.0):
         with self._lifecycle_lock:
             self._stop.set()
+            self.session.wake_worker()
             if self._thread is not None:
                 self._thread.join(timeout)
                 if self._thread.is_alive():
@@ -153,16 +154,16 @@ class AnalysisService:
         if job is None:
             return False
         manager, configuration_token, settings = job
-        if manager is not self._last_manager:
-            self._last_manager, self._last_token = manager, None
+        if configuration_token[:2] != self._last_acquisition:
+            self._last_acquisition, self._last_token = configuration_token[:2], None
         snapshot = None
         try:
-            if self.session.state.get('demo'):
+            if self.session.demo:
                 self._demo_sequence += 1
                 snapshot = FrameSnapshot(make_demo_frame(), {}, 0,
                                          self._demo_sequence, time.monotonic())
             elif manager is not None:
-                snapshot = manager.get_frame_snapshot(self._last_token)
+                snapshot = manager.get_frame_snapshot(self._last_token, copy=False)
             if snapshot is None:
                 return False
             self._last_token = snapshot.token
@@ -180,7 +181,7 @@ class AnalysisService:
         return False
 
     def _run(self):
-        while not self._stop.is_set() and self.session.state.get('_running', True):
+        while self.session.wait_for_source(self._stop):
             try:
                 self.process_next()
             except Exception as exc:
@@ -188,7 +189,5 @@ class AnalysisService:
                 if self.error != str(exc):
                     traceback.print_exc()
                 self.error = str(exc)
-                with self.session.lock:
-                    self.session.state['_analysis_error'] = str(exc)
-                    self.session.state['_analysis_snapshot'] = None
-            self._stop.wait(0.1 if self.session.state.get('demo') else 0.01)
+                self.session.report_analysis_error(self.session.token, str(exc))
+            self._stop.wait(0.1 if self.session.demo else 0.01)

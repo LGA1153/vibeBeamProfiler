@@ -6,23 +6,30 @@ import numpy as np
 
 from beam_profiler._camera_base import BaseCamera, FrameSnapshot
 from beam_profiler.analysis_service import AnalysisSettings, analyze_snapshot
-from beam_profiler.camera_session import get_camera_session
+from beam_profiler.application_state import CameraSession
+from beam_profiler.camera_operations import read_camera_configuration
+from beam_profiler.measurements import Measurements
+from tests.fake_camera import FakeBus, FakeCamera, device
 
 
 def make_session():
-    camera = BaseCamera()
-    camera._mark_stream_started()
-    state = {'mgr': camera, 'demo': False, 'connection_state': 'connected',
-             'dark_frame': None, 'average_enabled': True}
-    return camera, get_camera_session(state)
+    camera = FakeCamera()
+    camera.bus = FakeBus('A')
+    camera.open()
+    camera.start_streaming()
+    session = Measurements()
+    session.select(CameraSession(1, device(), camera, read_camera_configuration(camera)))
+    session.configure(average=True)
+    return camera, session
 
 
 class TestAnalysisLifecycle(unittest.TestCase):
     def test_disconnected_application_then_connected_frame(self):
         camera, session = make_session()
-        session.state['mgr'] = None
+        active = session.active
+        session.select(None)
         self.assertFalse(session.analysis.process_next())
-        session.state['mgr'] = camera
+        session.select(active)
         camera._publish_frame(np.ones((8, 8)), {'frame_num': 0})
         self.assertTrue(session.analysis.process_next())
         self.assertEqual(session.latest_analysis().result.peak_fluence, 1)
@@ -47,11 +54,11 @@ class TestAnalysisLifecycle(unittest.TestCase):
                 worker.start()
                 self.assertTrue(entered.wait(2))
                 if change == 'disconnect':
-                    session.state['mgr'] = None
+                    session.select(None)
                 elif change == 'replace':
-                    session.state['mgr'] = BaseCamera()
+                    session.select(CameraSession(2, device('B'), BaseCamera(), session.active.config))
                 elif change == 'threshold':
-                    session.state['threshold'] = 4
+                    session.configure(threshold=4)
                 else:
                     session.invalidate()
                 release.set()
@@ -66,25 +73,22 @@ class TestAnalysisLifecycle(unittest.TestCase):
         with patch.object(session.analysis, 'analyzer', side_effect=ValueError('bad frame')):
             with patch('beam_profiler.analysis_service.traceback.print_exc'):
                 self.assertFalse(session.analysis.process_next())
-        self.assertEqual(session.state['_analysis_error'], 'bad frame')
+        self.assertEqual(session.error, 'bad frame')
         self.assertFalse(session.analysis.process_next())
         camera._publish_frame(np.ones((8, 8)), {'frame_num': 2})
         self.assertTrue(session.analysis.process_next())
-        self.assertIsNone(session.state['_analysis_error'])
+        self.assertFalse(session.error)
 
-    def test_repeated_page_builds_reuse_worker_and_can_analyze(self):
-        from live_profiler_web import build_app
-        state = {'mgr': None, 'demo': False, 'camera_index': -1}
-        session = get_camera_session(state)
+    def test_start_is_idempotent_and_idle_worker_wakes_on_first_connection(self):
+        camera, session = make_session()
+        active = session.active
+        session.select(None)
         try:
-            build_app(shared=state)
+            session.analysis.start()
             worker = session.analysis._thread
-            build_app(shared=state)
-            build_app(shared=state)
+            session.analysis.start()
             self.assertIs(session.analysis._thread, worker)
             self.assertTrue(worker.is_alive())
-            camera = BaseCamera()
-            state.update(mgr=camera, connection_state='connected', _initialized=True)
             published = threading.Event()
             original = session.publish
 
@@ -96,6 +100,8 @@ class TestAnalysisLifecycle(unittest.TestCase):
 
             with patch.object(session, 'publish', side_effect=observe):
                 camera._publish_frame(np.ones((8, 8)), {'frame_num': 1})
+                self.assertFalse(published.wait(0.02))
+                session.select(active)
                 self.assertTrue(published.wait(2))
             self.assertIsNotNone(session.latest_analysis())
         finally:

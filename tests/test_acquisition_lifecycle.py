@@ -7,10 +7,24 @@ import numpy as np
 from beam_profiler._camera_base import BaseCamera, CameraError, CameraStopError
 from beam_profiler.camera_hikvision import HikvisionCamera
 from beam_profiler.camera_photometrics import PhotometricsCamera
-from beam_profiler.camera_session import get_camera_session
 
 
 class TestFrameSnapshots(unittest.TestCase):
+    def test_read_only_snapshot_shares_only_the_published_frame(self):
+        camera = BaseCamera()
+        pixels = np.ones((4, 6), dtype=np.float32)
+        camera._publish_frame(pixels, {'frame_num': 1})
+        shared = camera.get_frame_snapshot(copy=False)
+        self.assertTrue(np.shares_memory(shared.frame, pixels))
+        with self.assertRaises(ValueError):
+            shared.frame[0, 0] = 2
+        copied = camera.get_frame_snapshot()
+        copied.frame[0, 0] = 3
+        self.assertFalse(np.shares_memory(copied.frame, pixels))
+        camera._publish_frame(np.zeros_like(pixels), {'frame_num': 2})
+        self.assertTrue(np.all(shared.frame == 1))
+        self.assertEqual(shared.metadata['frame_num'], 1)
+
     def test_snapshot_keeps_pixels_and_metadata_from_same_publication(self):
         camera = BaseCamera()
         camera._mark_stream_started()
@@ -80,17 +94,53 @@ class TestConfirmedStop(unittest.TestCase):
                     handle.close.side_effect = [RuntimeError('busy'), None]
                 else:
                     getattr(handle, failure).side_effect = [1, 0]
-                session = get_camera_session({'mgr': camera})
-                with self.assertRaises(CameraStopError):
-                    session.close_camera(camera)
+                with self.assertRaises(CameraError):
+                    camera.close()
                 self.assertIs(camera._cam, handle)
-                self.assertIs(session.retained_manager, camera)
-                self.assertIsNone(session.analysis_job())
-                session.close_camera(None)
+                camera.close()
                 self.assertIsNone(camera._cam)
-                self.assertIsNone(session.retained_manager)
                 if failure == 'MV_CC_DestroyHandle':
                     handle.MV_CC_CloseDevice.assert_called_once()
+
+    def test_mvs_stop_failure_does_not_become_success_on_thread_exit(self):
+        camera = HikvisionCamera.__new__(HikvisionCamera)
+        BaseCamera.__init__(camera)
+        camera._opened = camera._streaming = True
+        camera._cam = Mock()
+        camera._cam.MV_CC_StopGrabbing.side_effect = [7, RuntimeError('busy'), 0]
+        camera._cam.MV_CC_CloseDevice.return_value = 0
+        camera._cam.MV_CC_DestroyHandle.return_value = 0
+        with self.assertRaisesRegex(CameraStopError, 'StopGrabbing'):
+            camera.stop_streaming()
+        self.assertIsNone(camera._thread)
+        self.assertTrue(camera.stop_error)
+        with self.assertRaises(CameraStopError):
+            camera.start_streaming()
+        with self.assertRaisesRegex(CameraStopError, 'busy'):
+            camera.close()
+        camera._cam.MV_CC_CloseDevice.assert_not_called()
+        camera.stop_streaming()
+        self.assertIsNone(camera.stop_error)
+        camera.close()
+
+    def test_pvcam_finish_failure_requires_a_confirmed_retry(self):
+        camera = PhotometricsCamera.__new__(PhotometricsCamera)
+        BaseCamera.__init__(camera)
+        camera._opened = camera._streaming = True
+        camera._cam = Mock()
+        camera._exposure_us = 1000.0
+        camera._cam.poll_frame.side_effect = RuntimeError('poll failed')
+        camera._cam.finish.side_effect = [RuntimeError('still acquiring'), None]
+        camera._grab_loop()
+        camera._cam.start_seq.assert_called_once()
+        with self.assertRaisesRegex(CameraStopError, 'still acquiring'):
+            camera.stop_streaming()
+        with self.assertRaises(CameraStopError):
+            camera.start_streaming()
+        camera._cam.close.assert_not_called()
+        camera.stop_streaming()
+        self.assertEqual(camera._cam.finish.call_count, 2)
+        camera.close()
 
     def test_blocked_worker_remains_owned_and_prevents_restart_and_close(self):
         for backend in (HikvisionCamera, PhotometricsCamera):
@@ -118,6 +168,8 @@ class TestConfirmedStop(unittest.TestCase):
                     camera.stop_streaming()
                     self.assertIsNone(camera._thread)
                     self.assertFalse(camera.is_streaming)
+                    if backend == HikvisionCamera:
+                        camera._cam.MV_CC_StopGrabbing.assert_called_once()
                 finally:
                     camera._thread = None
                     camera._opened = camera._streaming = False

@@ -1,6 +1,8 @@
 """Device selection must be checked before any acquisition settings are written."""
 
 import asyncio
+import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -8,9 +10,10 @@ from unittest.mock import Mock, patch
 from beam_profiler import _camera_base
 from beam_profiler import camera_hikvision as mvs, camera_photometrics as pvcam
 from beam_profiler._camera_base import (
-    CameraError, CameraProbeCloseError, CameraStopError, enumerate_all_devices_with_errors,
+    CameraError, CameraProbeCloseError, enumerate_all_devices_with_errors,
 )
-from beam_profiler.camera_session import get_camera_session, read_camera_configuration
+from beam_profiler.camera_operations import read_camera_configuration
+from beam_profiler.camera_session import CameraSessionController
 
 
 def usb_descriptor(serial):
@@ -160,18 +163,13 @@ class TestPhotometricsSelection(unittest.TestCase):
                 probe = failure.exception.manager
                 self.assertTrue(probe.is_open)
                 self.assertIs(probe._cam, handle)
-                session = get_camera_session({'mgr': None, '_recovery_generation': 1})
-                session.retain_failed_stop(probe, failure.exception)
-                opener = Mock()
-                with self.assertRaises(CameraStopError):
-                    asyncio.run(session.open_for_reconnect(1, opener, None, None))
-                opener.assert_not_called()
-                self.assertIs(session.retained_manager, probe)
-                session.close_camera(None)
+                with self.assertRaises(CameraError):
+                    probe.close()
+                self.assertIs(probe._cam, handle)
+                probe.close()
                 self.assertEqual(handle.close.call_count, 3)
                 self.assertFalse(probe.is_open)
                 self.assertIsNone(probe._cam)
-                self.assertIsNone(session.retained_manager)
 
     def test_successful_probes_close_before_selecting_another_camera(self):
         handles = [PhotometricsHandle(), PhotometricsHandle()]
@@ -206,65 +204,61 @@ class TestPhotometricsSelection(unittest.TestCase):
         self.handle.close.assert_called_once()
         self.assertFalse(self.camera.is_open)
 
-    def _build_name_only_page(self, serial):
-        from nicegui.client import Client
-        from nicegui.page import page
-        from live_profiler_web import build_app
-
+    def _sessions(self, serial):
         handle = PhotometricsHandle()
         handle.serial_no = serial
         self.sdk.select_camera.return_value = handle
-        devices = self.camera.enumerate_devices_without_opening()
-        self.assertIsNone(devices[1].stable_id)
-        state = dict(mgr=None, demo=False, _devices=devices, camera_index=-1)
-        client = Client(page('/pvcam-selection'), request=None)
-        self.addCleanup(client.delete)
-        with client:
-            build_app(shared=state)
-        self.addCleanup(state['_camera_session'].analysis.stop)
-        self.addCleanup(lambda: state['mgr'].close() if state['mgr'] else None)
-        return state, client, handle
+        controller = CameraSessionController(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        controller.devices = self.camera.enumerate_devices_without_opening()
+        self.assertIsNone(controller.devices[1].stable_id)
+        self.addCleanup(lambda: asyncio.run(controller.disconnect_all()))
+        return controller, handle
 
     def test_name_only_refresh_identifies_the_opened_device_and_restores_only_its_cache(self):
-        from nicegui import ui
-        from live_profiler_web import _device_label
-
-        state, client, handle = self._build_name_only_page('NEW')
-        selected = state['_devices'][1]
+        controller, handle = self._sessions('NEW')
+        selected = controller.devices[1]
         identity = 'photometrics:serial:NEW'
-        state['_camera_snapshots_by_stable_id'][identity] = {'stable_id': identity, 'gain': 3}
-        with patch.object(pvcam.PhotometricsCamera, 'start_streaming'):
-            asyncio.run(state['_reconnect'](selected))
-        self.assertEqual(state['connection_state'], 'connected')
-        self.assertEqual(state['_current_device_id'], identity)
-        self.assertEqual(state['_current_device_info'].serial, 'NEW')
-        self.assertEqual(state['_devices'][1].stable_id, identity)
+        session = asyncio.run(controller.connect(selected))
+        self.assertEqual(session.phase, 'Standby')
+        self.assertEqual(session.identity, identity)
+        self.assertEqual(session.device.serial, 'NEW')
+        self.assertEqual(controller.devices[1].stable_id, identity)
+        self.assertFalse(session.device.identity_hint)
         self.assertEqual(self.camera.enumerate_devices_without_opening()[1].stable_id, identity)
-        self.assertEqual(handle.gain_writes, [3])
+        self.assertTrue(self.camera.enumerate_devices_without_opening()[1].identity_hint)
+        self.assertEqual(handle.gain_writes, [])
         self.sdk.select_camera.assert_called_once_with('PVC-1')
-        self.assertIn(_device_label(state['_devices'][1]),
-                      [item.value for item in client.elements.values() if isinstance(item, ui.select)])
+        asyncio.run(controller.controls.set_gain(session, 3))
+        asyncio.run(controller.disconnect(session))
+        self.assertEqual(controller._cache[identity].config.status.gain_index, 3)
+        self.camera._identity_cache.pop('PVC-1')
+        controller.devices = self.camera.enumerate_devices_without_opening()
+        self.assertIsNone(controller.devices[1].stable_id)
+        handle.gain_writes.clear()
+        session = asyncio.run(controller.connect(controller.devices[1]))
+        self.assertEqual(handle.gain_writes, [3])
+        self.assertEqual(session.config.status.gain_value, 3)
 
     def test_duplicate_serial_discovered_on_open_never_restores_or_publishes(self):
-        state, _, handle = self._build_name_only_page('TARGET')
-        identity = 'photometrics:serial:TARGET'
-        state['_camera_snapshots_by_stable_id'][identity] = {'stable_id': identity, 'gain': 3}
+        controller, handle = self._sessions('TARGET')
         with patch.object(pvcam.PhotometricsCamera, 'start_streaming') as start:
-            asyncio.run(state['_reconnect'](state['_devices'][1]))
+            with self.assertRaisesRegex(CameraError, 'Ambiguous'):
+                asyncio.run(controller.connect(controller.devices[1]))
         start.assert_not_called()
         self.assertFalse(handle.is_open)
-        self.assertIsNone(state['mgr'])
+        self.assertFalse(controller.sessions)
         self.assertEqual(handle.gain_writes, [])
-        self.assertIsNone(state['_devices'][1].stable_id)
+        self.assertIsNone(controller.devices[1].stable_id)
         self.assertIsNone(self.camera.enumerate_devices_without_opening()[1].stable_id)
 
     def test_failed_start_does_not_publish_a_discovered_serial(self):
-        state, _, handle = self._build_name_only_page('NEW')
+        controller, handle = self._sessions('NEW')
         with patch.object(pvcam.PhotometricsCamera, 'start_streaming', side_effect=CameraError('busy')):
-            asyncio.run(state['_reconnect'](state['_devices'][1]))
+            with self.assertRaisesRegex(CameraError, 'busy'):
+                asyncio.run(controller.connect(controller.devices[1], start=True))
         self.assertFalse(handle.is_open)
-        self.assertIsNone(state['mgr'])
-        self.assertIsNone(state['_devices'][1].stable_id)
+        self.assertFalse(controller.sessions)
+        self.assertIsNone(controller.devices[1].stable_id)
         self.assertIsNone(self.camera.enumerate_devices_without_opening()[1].stable_id)
 
     def test_gain_rejection_and_missing_readback_never_cache_requested_index(self):
@@ -282,38 +276,34 @@ class TestPhotometricsSelection(unittest.TestCase):
         with self.assertRaises(CameraError):
             read_camera_configuration(self.camera)
 
-    def test_reconnect_restores_verified_gain_index_once_and_updates_control(self):
-        from nicegui import ui
-        from nicegui.client import Client
-        from nicegui.page import page
-        from live_profiler_web import build_app
-
-        handle = PhotometricsHandle()
-        self.sdk.select_camera.return_value = handle
-        device = self.camera.enumerate_devices_without_opening()[0]
-        self.camera.open_selected(device, gain=3)
+    def test_reconnect_restores_verified_gain_index_once(self):
+        controller, handle = self._sessions('TARGET')
+        session = asyncio.run(controller.connect(controller.devices[0]))
+        asyncio.run(controller.controls.set_gain(session, 3))
+        self.assertEqual(session.config.status.gain_value, 3)
         handle.gain_writes.clear()
-        state = dict(mgr=self.camera, demo=False, _devices=[device], connection_state='connected')
-        session = get_camera_session(state)
-        session.apply_connection(device, read_camera_configuration(self.camera), None, {})
-        self.addCleanup(session.analysis.stop)
-        client = Client(page('/pvcam-gain'), request=None)
-        self.addCleanup(client.delete)
-        with client:
-            build_app(shared=state)
-        self.assertEqual(state['gain_db'], 3)
-        gain = next(control for control in client.elements.values()
-                    if isinstance(control, ui.number) and control.label == 'Gain Index')
-        self.assertEqual(gain.value, 3)
-        with patch.object(pvcam.PhotometricsCamera, 'start_streaming'):
-            asyncio.run(state['_reconnect'](device))
-        self.assertEqual(state['connection_state'], 'connected')
-        self.addCleanup(state['mgr'].close)
+        with patch.dict(_camera_base._BACKEND_REGISTRY,
+                        {'photometrics': pvcam.PhotometricsCamera}, clear=True):
+            asyncio.run(controller.reconnect(session))
+        self.assertEqual(session.phase, 'Standby')
         self.assertEqual(handle.gain_writes, [3])
-        snapshot = state['_camera_snapshots_by_stable_id'][device.stable_id]
-        self.assertEqual(snapshot['gain'], 3)
-        self.assertEqual(snapshot['readout_config']['gain_index'], 3)
-        self.assertEqual(gain.value, 3)
+        self.assertEqual(session.config.status.gain_value, 3)
+        self.assertEqual(session.config.readout['gain_index'], 3)
+
+    def test_manual_reconnect_by_name_still_requires_original_serial(self):
+        controller, handle = self._sessions('TARGET')
+        session = asyncio.run(controller.connect(controller.devices[0]))
+        self.camera._identity_cache.clear()
+        handle.serial_no = 'OTHER'
+        handle.gain_writes.clear()
+        with patch.dict(_camera_base._BACKEND_REGISTRY,
+                        {'photometrics': pvcam.PhotometricsCamera}, clear=True):
+            with self.assertRaisesRegex(CameraError, 'identity'):
+                asyncio.run(controller.reconnect(session))
+        self.assertEqual(session.identity, 'photometrics:serial:TARGET')
+        self.assertFalse(handle.is_open)
+        self.assertIsNone(session.manager)
+        self.assertEqual(handle.gain_writes, [])
 
 
 class PhotometricsHandle:

@@ -29,8 +29,8 @@ from typing import Optional
 import numpy as np
 
 from ._camera_base import (BaseCamera, DeviceInfo, CameraStatus,
-                           CameraError, CameraNotAvailable, CameraProbeCloseError,
-                           register_backend)
+                           CameraError, CameraIdentityError, CameraNotAvailable, CameraProbeCloseError,
+                           CameraStopError, register_backend)
 from .utils import max_value_for_bit_depth, bit_depth_to_pixel_name
 
 # ---------------------------------------------------------------------------
@@ -167,6 +167,7 @@ class PhotometricsCamera(BaseCamera):
                 pass
         return DeviceInfo(
             index=index, backend="photometrics", camera_name=name,
+            identity_hint=camera is None,
             transport=0, transport_name=transport, model=model, serial=serial,
             user_id="", ip="N/A", subnet_mask="N/A", gateway="N/A", mac="N/A",
             firmware_version=firmware, device_version="",
@@ -256,6 +257,10 @@ class PhotometricsCamera(BaseCamera):
             if self._cam is not None and (self._opened or self._cam.is_open):
                 self._opened = True
                 self.close()
+            if isinstance(exc, CameraIdentityError):
+                # A reused PVCAM name must be selectable again after a fresh scan.
+                self._identity_cache.pop(self._camera_name, None)
+                raise
             raise CameraError(f"Failed to open camera '{names[device_index]}': {exc}") from exc
 
         # Read current hardware values for parameters not explicitly provided
@@ -280,7 +285,7 @@ class PhotometricsCamera(BaseCamera):
 
     def close(self):
         """Disconnect from the camera."""
-        if self._streaming or self._thread is not None:
+        if self._streaming or self._thread is not None or self._stop_error:
             self.stop_streaming()
         if self._cam and self._opened:
             try:
@@ -314,14 +319,25 @@ class PhotometricsCamera(BaseCamera):
         self._thread = threading.Thread(target=self._grab_loop, daemon=True)
         self._thread.start()
 
+    def _finish_sequence(self):
+        try:
+            self._cam.finish()
+        except Exception as exc:
+            self._stop_error = f'PVCAM finish failed: {exc}'
+            self._record_acquisition_error(self._stop_error)
+            raise CameraStopError(self._stop_error) from exc
+        self._stop_error = None
+
     def stop_streaming(self):
-        """Stop acquisition and join the grab thread."""
+        """Join before touching the handle. A failed finish needs an explicit retry."""
         if not self._streaming and self._thread is None:
+            if self._stop_error:
+                self._finish_sequence()
             return
         self._exit = True
-        # finish() belongs to _grab_loop. Never call into a live polling handle
-        # from the stopping thread when a timed join has not confirmed exit.
         self._join_acquisition_thread()
+        if self._stop_error:
+            raise CameraStopError(self._stop_error)
 
     # ==================================================================
     # Grab loop (internal)
@@ -354,14 +370,14 @@ class PhotometricsCamera(BaseCamera):
                             {"frame_num": fc},
                             frame_count=fc,
                         )
-                self._cam.finish()  # type: ignore
             except Exception as exc:
                 self._record_acquisition_error(exc)
-                try:
-                    self._cam.finish()  # type: ignore
-                except Exception:
-                    pass
                 time.sleep(0.01)
+            try:
+                self._finish_sequence()
+            except CameraStopError:
+                # Never start a new sequence after an unconfirmed finish.
+                return
 
     # ==================================================================
     # Exposure / gain
@@ -817,6 +833,7 @@ class PhotometricsCamera(BaseCamera):
 
         if self._cam is None or not self._opened:
             raise CameraError("cannot capture while camera is closed")
+        self._check_start_allowed()
         operation_error: Exception | None = None
         data: np.ndarray | None = None
         try:
@@ -835,13 +852,7 @@ class PhotometricsCamera(BaseCamera):
         except Exception as exc:
             operation_error = exc
         finally:
-            try:
-                self._cam.finish()  # type: ignore
-            except Exception as exc:
-                if operation_error is None:
-                    operation_error = CameraError(
-                        f"PVCAM finish failed: {exc}"
-                    )
+            self._finish_sequence()
 
         if operation_error is not None:
             if isinstance(operation_error, CameraError):

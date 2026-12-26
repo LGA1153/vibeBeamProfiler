@@ -1,129 +1,125 @@
-import unittest
-from unittest.mock import Mock, patch
+"""Input drafts, hardware readbacks and display units on the live page."""
 
-from nicegui import ui
-from nicegui.client import Client
-from nicegui.page import page
+from dataclasses import replace
+from unittest.mock import Mock
 
-from beam_profiler.camera_session import read_camera_configuration
-from live_profiler_web import build_app
-from tests.test_camera_session import make_session
+from beam_profiler.application_state import Reference
+from beam_profiler.camera_operations import apply_readback, read_camera_configuration
+from tests.web_fixture import WebTest
 
 
-class TestNumericControls(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        self.camera, self.session, _ = make_session()
-        self.state = self.session.state
-        self.state['_initialized'] = True
-        self.camera.get_exposure_limits = Mock(return_value=(44.0, 830000.0))
-        self.session.apply_readback(read_camera_configuration(self.camera))
-        self.client = Client(page('/numeric-controls'), request=None)
-        self.addCleanup(self.client.delete)
-        self.addCleanup(self.session.analysis.stop)
-        button = ui.button
-        self.click = {}
-
-        def capture(text='', **kwargs):
-            self.click[text] = kwargs.get('on_click')
-            return button(text, **kwargs)
-
-        with self.client, patch.object(ui, 'button', capture):
-            build_app(shared=self.state)
-        self.elements = list(self.client.elements.values())
-
-    def field(self, label):
-        for index, element in enumerate(self.elements):
-            if isinstance(element, ui.number) and element.label == label:
-                return element
-            if isinstance(element, ui.label) and element.text == label:
-                return self.elements[index + 1]
-        self.fail(f'Missing {label}')
-
-    async def blur(self, field, value):
-        field.value = value
-        for event in field._event_listeners.values():
-            if event.type == 'blur':
-                result = event.handler()
-                if result is not None:
-                    await result
+class TestNumericControls(WebTest):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.session = await self.cameras.connect(self.a, start=True)
+        self.camera = self.session.manager
+        self.browser = self.build_page()
+        self.view = self.browser.view
+        self.settings = self.view.settings
+        self.live = self.view.live
 
     async def test_pixel_pitch_validation_precedes_clamping_and_rounding(self):
-        field = self.field('Pixel size (µm):')
+        field, image = self.settings.pitch, self.session.image
         for invalid in (-2, 0):
             await self.blur(field, invalid)
-            self.assertIsNone(self.state['pixel_size_um'])
+            self.assertIsNone(image.pixel_size_um)
             self.assertIsNone(field.value)
+        self.assertEqual(self.live.unit.options, ['px'])
         await self.blur(field, 2.3456)
-        self.assertEqual(self.state['pixel_size_um'], 2.3456)
-        self.session.set_display_unit('um')
+        self.assertEqual(image.pixel_size_um, 2.3456)
+        self.live.unit.value = 'µm'
         await self.blur(field, -1)
         self.assertEqual(field.value, 2.3456)
-        self.assertEqual(self.state['_pixel_pitches_by_identity']['fake:serial:A'], 2.3456)
-        self.assertEqual(self.state['display_unit'], 'um')
+        self.assertEqual(image.pixel_size_um, 2.3456)
+        self.assertEqual(image.display_unit, 'um')
         await self.blur(field, None)
-        self.assertIsNone(self.state['pixel_size_um'])
-        self.assertEqual(self.state['display_unit'], 'px')
+        self.assertIsNone(image.pixel_size_um)
+        self.assertEqual(image.display_unit, 'px')
+        self.assertEqual(self.live.unit.options, ['px'])
 
     async def test_empty_numeric_inputs_restore_current_values_without_writes(self):
-        self.camera.set_exposure = Mock()
-        self.camera.set_gain = Mock()
-        for label, value in [('Delta font:', 84), ('Analysis px:', 512),
-                             ('Max px:', 900), ('Exp (us)', 5000), ('Gain', 0)]:
-            with self.subTest(label=label):
-                field = self.field(label)
+        events = self.bus.events.copy()
+        for field, value in [(self.settings.font, 84), (self.settings.analysis_width, 512),
+                             (self.settings.width, 900), (self.live.exposure, 5000),
+                             (self.settings.gain, 0)]:
+            with self.subTest(value=value):
                 await self.blur(field, None)
                 self.assertEqual(field.value, value)
-        self.camera.set_exposure.assert_not_called()
-        self.camera.set_gain.assert_not_called()
+        self.assertEqual(self.bus.events, events)
 
     async def test_incomplete_roi_never_contacts_camera(self):
-        self.camera.get_sensor_size = Mock(return_value=(64, 48))
-        self.camera.set_roi = Mock()
-        for label in ('CX (px)', 'CY (px)', 'W (px)', 'H (px)'):
-            field = self.field(label)
+        events = self.bus.events.copy()
+        self.camera.get_sensor_size = Mock()
+        for field in self.settings.roi:
             original = field.value
             field.value = None
-            await self.click['Set ROI']()
-            self.assertIn('ROI', self.session.notifications[-1][1])
+            await self.click(self.browser, 'Set ROI')
+            self.assertIn('ROI', self.cameras.notifications[-1][0])
             field.value = original
         self.camera.get_sensor_size.assert_not_called()
-        self.camera.set_roi.assert_not_called()
-        self.assertEqual(self.state['_roi'], (0, 0, 64, 48))
+        self.assertEqual(self.bus.events, events)
+        self.assertEqual(self.session.config.roi, (0, 0, 64, 48))
 
-    async def test_stale_blur_does_not_revert_settings_from_another_page(self):
-        self.session.set_threshold(42)
-        self.session.set_pixel_pitch(2.3456)
-        self.camera.exposure = 7000
-        configuration = read_camera_configuration(self.camera)
-        configuration['status'].gain_db = 3.8
-        self.session.apply_readback(configuration)
-        self.camera.set_exposure = Mock()
-        self.camera.set_gain = Mock()
-        for label, expected in [('Thr:', 42), ('Pixel size (µm):', 2.3456),
-                                ('Exp (us)', 7000), ('Gain', 3.8)]:
-            with self.subTest(label=label):
-                field = self.field(label)
+    async def test_stale_blur_does_not_revert_more_recent_readback(self):
+        self.stream.configure(threshold=42)
+        self.session.image.set_pitch(2.3456)
+        self.camera.exposure, self.camera.gain = 7000, 3.8
+        apply_readback(self.session, read_camera_configuration(self.camera))
+        events = self.bus.events.copy()
+        for field, expected in [(self.live.exposure, 7000), (self.settings.gain, 3.8),
+                                (self.live.threshold, 42), (self.settings.pitch, 2.3456)]:
+            with self.subTest(expected=expected):
                 await self.blur(field, field.value)
                 self.assertEqual(field.value, expected)
-        self.camera.set_exposure.assert_not_called()
-        self.camera.set_gain.assert_not_called()
+        self.assertEqual(self.bus.events, events)
 
-    def test_settings_exposure_limits_follow_hardware(self):
-        labels = [e.text for e in self.elements if isinstance(e, ui.label)]
-        self.assertIn('44 – 830000 us', labels)
-        self.assertIn('44–830000', labels)
+    async def test_old_page_cannot_overwrite_current_exposure_or_pixel_pitch(self):
+        old_gain = self.settings.gain
+        old_pitch = self.settings.pitch
+        gain_blur, pitch_blur = [
+            next(e.handler for e in f._event_listeners.values() if e.type == 'blur')
+            for f in (old_gain, old_pitch)]
+        old_gain.value, old_pitch.value = 3, 2.5
+        second = self.build_page()
+        await self.click(second, 'Take over')
+        await self.blur(second.view.settings.gain, 4.5)
+        await self.blur(second.view.settings.pitch, 3.12)
+        self.assertIsNone(gain_blur())
+        self.assertIsNone(pitch_blur())
+        self.assertEqual(self.camera.gain, 4.5)
+        self.assertEqual(self.session.image.pixel_size_um, 3.12)
+        self.assertEqual(self.bus.events.count(('A', 'gain')), 1)
 
-    def test_switch_from_gain_index_preserves_fractional_db(self):
-        gain = self.field('Gain')
-        update = next(e.callback for e in self.elements
-                      if isinstance(e, ui.timer) and e.callback.__name__ == 'update_loop')
+    async def test_settings_exposure_limits_follow_hardware(self):
+        self.assertEqual(self.settings.exposure_range.text, '44 – 830000 us')
+        self.assertEqual(self.live.limits.text, '44–830000')
+        self.assertEqual((self.live.exposure.min, self.live.exposure.max), (44, 830000))
+
+    async def test_measured_reference_can_be_replaced_one_coordinate_at_a_time(self):
+        self.publish()
+        await self.tick(self.browser)
+        await self.click(self.browser, 'Set Ref')
+        self.assertFalse(self.session.image.reference.manual)
+        self.live.x.value = 14
+        self.view.on('manual_target')()
+        await self.tick(self.browser)
+        self.assertIsNone(self.session.image.reference)
+        self.assertEqual(self.live.x.value, 14)
+        self.live.y.value = 19
+        self.view.on('manual_target')()
+        self.assertEqual(self.session.image.reference, Reference(14, 19))
+        await self.click(self.browser, 'Clear')
+        self.assertIsNone(self.session.image.reference)
+        self.assertIsNone(self.live.x.value)
+        self.assertIsNone(self.live.y.value)
+
+    async def test_switch_from_gain_index_preserves_fractional_db(self):
+        gain = self.settings.gain
         for backend, step, expected in [('photometrics', 1, 2), ('hikvision', 0.1, 3.8)]:
-            configuration = read_camera_configuration(self.camera)
-            status = configuration['status']
-            status.backend, status.gain_index, status.gain_db = backend, 2, 3.8
-            configuration['gain_info']['step'] = step
-            self.session.apply_readback(configuration)
-            with self.client:
-                update()
+            config = read_camera_configuration(self.camera)
+            status = replace(config.status, backend=backend, gain_index=2, gain_db=3.8)
+            config = replace(config, status=status, gain_info={**config.gain_info, 'step': step})
+            apply_readback(self.session, config)
+            self.view.sync()
             self.assertEqual(gain.value, expected)
             self.assertEqual(float(gain.props['model-value']), expected)

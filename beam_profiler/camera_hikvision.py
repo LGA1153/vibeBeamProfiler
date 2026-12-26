@@ -31,7 +31,8 @@ from ipaddress import IPv4Address
 import numpy as np
 
 from ._camera_base import (BaseCamera, DeviceInfo, CameraStatus,
-                           CameraError, CameraNotAvailable, register_backend)
+                           CameraError, CameraIdentityError, CameraNotAvailable, CameraStopError,
+                           register_backend)
 from .utils import (
     buffer_to_numpy,
     is_hb_format,
@@ -249,7 +250,7 @@ class HikvisionCamera(BaseCamera):
             selected.verify_identity("hikvision", candidate.serial, candidate.mac)
             if selected.stable_id:
                 if sum(d.stable_id == selected.stable_id for d in devices) != 1:
-                    raise CameraError("Ambiguous camera identity. Refresh devices.")
+                    raise CameraIdentityError("Ambiguous camera identity. Refresh devices.")
             elif candidate.model != selected.model or candidate.stable_id:
                 raise CameraError("Camera selection changed. Refresh devices.")
         self._device_info = descriptors[device_index]
@@ -284,7 +285,7 @@ class HikvisionCamera(BaseCamera):
                     opened = MV_CC_DEVICE_INFO()
                     ret = self._cam.MV_CC_GetDeviceInfo(opened)
                     if ret != 0:
-                        raise CameraError(f"Cannot verify camera identity: 0x{ret:08X}")
+                        raise CameraIdentityError(f"Cannot verify camera identity: 0x{ret:08X}")
                     actual = _mvs_device_info(device_index, opened)
                     selected.verify_identity("hikvision", actual.serial, actual.mac)
 
@@ -304,7 +305,7 @@ class HikvisionCamera(BaseCamera):
             raise
 
     def close(self):
-        if self._streaming or self._thread is not None:
+        if self._streaming or self._thread is not None or self._stop_error:
             self.stop_streaming()
         if self._cam is not None:
             if self._opened:
@@ -378,18 +379,28 @@ class HikvisionCamera(BaseCamera):
         self._thread = threading.Thread(target=self._grab_loop, daemon=True)
         self._thread.start()
 
+    def _stop_grabbing(self):
+        try:
+            ret = self._cam.MV_CC_StopGrabbing()
+            if ret != 0:
+                raise CameraStopError(f'StopGrabbing returned 0x{ret:08X}')
+        except Exception as exc:
+            self._stop_error = f'MVS stop failed: {exc}'
+            self._record_acquisition_error(self._stop_error)
+            raise CameraStopError(self._stop_error) from exc
+        self._driver_stopped = True
+        self._stop_error = None
+
     def stop_streaming(self):
-        if not self._streaming and self._thread is None:
+        if not self._streaming and self._thread is None and not self._stop_error:
             return
         self._exit = True
-        if self._cam:
-            try:
-                ret = self._cam.MV_CC_StopGrabbing()
-                if ret != 0:
-                    self._record_acquisition_error(f'StopGrabbing returned 0x{ret:08X}')
-            except Exception as exc:
-                self._record_acquisition_error(exc)
-        self._join_acquisition_thread()
+        try:
+            if not self._driver_stopped:
+                self._stop_grabbing()
+        finally:
+            # Retry only the unfinished step if a driver call or join fails.
+            self._join_acquisition_thread()
 
     # ==================================================================
     # Frame access
@@ -723,7 +734,7 @@ class HikvisionCamera(BaseCamera):
 
     def set_roi(self, x: int, y: int, width: int, height: int) -> tuple[int, int, int, int]:
         """Apply a sensor-plane ROI; return only confirmed hardware readback."""
-        if self._streaming or self._thread is not None:
+        if self._streaming or self._thread is not None or self._stop_error:
             raise CameraError("Cannot change ROI before acquisition has stopped")
         if not self._cam:
             raise CameraError("Cannot change ROI while camera is closed")
@@ -863,10 +874,12 @@ class HikvisionCamera(BaseCamera):
 
         if not self._cam or not self._opened:
             raise CameraError("cannot capture while camera is closed")
+        self._check_start_allowed()
         ret = self._cam.MV_CC_StartGrabbing()
         if ret != 0:
             raise CameraError(f"StartGrabbing failed: 0x{ret:08X}")
 
+        self._driver_stopped = False
         operation_error: Exception | None = None
         converted_frame: np.ndarray | None = None
         free_ret = 0
@@ -906,14 +919,12 @@ class HikvisionCamera(BaseCamera):
         except Exception as exc:
             operation_error = exc
         finally:
-            stop_ret = self._cam.MV_CC_StopGrabbing()
+            self._stop_grabbing()
 
         if operation_error is not None:
             raise operation_error
         if free_ret != 0:
             raise CameraError(f"FreeImageBuffer failed: 0x{free_ret:08X}")
-        if stop_ret != 0:
-            raise CameraError(f"StopGrabbing failed: 0x{stop_ret:08X}")
         if converted_frame is None:
             raise CameraError("camera returned no converted frame")
         return converted_frame

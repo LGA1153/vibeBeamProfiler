@@ -1,0 +1,649 @@
+"""One leased page. Input drafts, viewport geometry and rendering stay here."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+import inspect
+import math
+import time
+
+from nicegui import app, context, ui
+
+from .application import ProfilerApplication
+from .application_state import CameraSession, ImageState, Reference, valid_pixel_pitch
+from .camera_operations import camera_log
+from .control import ControlLost, Lease
+from .image_rendering import encode_display_image, overlay_font_size, render_overlay
+from .plots import render_plots
+from .presentation import (
+    Units, _map_display_image_position_to_raw_frame_pixel, auto_exposure_notification,
+    background_status, displayed_result, measurement_warning_badge_content, readouts,
+)
+from .analysis_service import frame_conversion_warning
+from .utils import max_value_for_bit_depth
+from .web_widgets import LiveWidgets, Settings, Toolbar
+
+
+@dataclass
+class PageState:
+    width: int = 900
+    height: int = 700
+    manual_size: bool = False
+    cursor: tuple[int, int] | None = None
+    geometry: tuple[int, int, int, int] | None = None
+    seen: dict = field(default_factory=dict)
+    image_key: tuple | None = None
+    plot_key: tuple | None = None
+    started: float = field(default_factory=time.monotonic)
+    ticks: int = 0
+    plots: int = 0
+    first_frame: int = 0
+    acquisition: tuple | None = None
+
+
+def device_name(device) -> str:
+    identity = device.stable_id
+    if identity:
+        return identity.split(':', 2)[2]
+    return device.camera_name or f'#{device.index}'
+
+
+def device_label(device, index: int) -> str:
+    name = device_name(device)
+    hint = ' (cached)' if device.identity_hint and device.stable_id else ''
+    return f'#{index} [{device.backend}] {device.model} · {name}{hint}'
+
+
+def session_label(session: CameraSession) -> str:
+    device = session.device
+    if session.unverified_handle:
+        return f'{session.phase} · Unverified [{device.backend}]'
+    return f'{session.phase} · {device_name(device)} · {device.model}'
+
+
+class MainView:
+    def __init__(self, application: ProfilerApplication, lease: Lease, header, content):
+        self.application = application
+        self.cameras = application.cameras
+        self.stream = self.cameras.measurements
+        self.lease = lease
+        self.client = context.client
+        self.state = PageState()
+        self.bound: CameraSession | None = None
+        self._invalid_image = ImageState()
+        self.syncing = True
+        with header:
+            self.bar = Toolbar(self.cameras.demo, self.on)
+        with content:
+            self.settings = Settings(self)
+            self.live = LiveWidgets(self)
+            self.sync()
+            self._empty()
+            self.timers = (ui.timer(.05, self.update_loop), ui.timer(.35, self.update_plots),
+                           ui.timer(1.0, self.measure_page))
+
+    def stop_rendering(self):
+        for timer in self.timers:
+            timer.cancel()
+
+    @property
+    def authorized(self):
+        return self.cameras.control.owner is self.lease and not self.cameras.shutting_down
+
+    @property
+    def selected(self) -> CameraSession | None:
+        if self.cameras.demo:
+            return None
+        return self.cameras.sessions.get(self.bar.connected.value)
+
+    @property
+    def target(self) -> CameraSession | None:
+        if self.cameras.active:
+            return self.cameras.active
+        return next((s for s in self.cameras.sessions.values() if s.desired_active), self.selected)
+
+    @property
+    def image(self) -> ImageState:
+        if self.cameras.demo:
+            return self.cameras.demo_image
+        return self.bound.image if self.bound else self._invalid_image
+
+    @property
+    def units(self) -> Units:
+        return Units(self.image.display_unit, self.image.pixel_size_um)
+
+    def on(self, action: str, *args):
+        """Each handler captures this view's original lease, even after a later takeover."""
+        def handle():
+            if self.syncing or not self.authorized:
+                return None
+            try:
+                request = self._dispatch(action, *args)
+                if inspect.isawaitable(request):
+                    return self._finish(request, action)
+            except (ValueError, RuntimeError) as exc:
+                self.cameras.notify(str(exc), 'warning')
+            self.sync()
+            return None
+        return handle
+
+    async def _finish(self, request, action):
+        try:
+            result = await request
+            if action == 'quit':
+                if result:
+                    app.shutdown()
+                return
+            if action == 'connect' and self.authorized:
+                self._sync_devices(prefer=result.number)
+            if action == 'auto':
+                self.cameras.notify(*auto_exposure_notification(result))
+            elif action == 'capture':
+                if result:
+                    self.cameras.notify('Background captured', 'positive')
+                else:
+                    self.cameras.notify('Background was cleared, interrupted or timed out.', 'warning')
+            elif action == 'refresh':
+                count = len(self.cameras.devices)
+                errors = ', '.join(f'{k}: {v}' for k, v in self.cameras.scan_errors.items())
+                self.cameras.notify(errors or f'Found {count} camera(s)',
+                                    'warning' if errors or not count else 'positive')
+            elif action in ('save', 'load'):
+                verb = 'saved to' if action == 'save' else 'loaded from'
+                self.cameras.notify(f'Config {verb} runtime/{result.name}', 'positive')
+        except ControlLost:
+            return
+        except Exception as exc:
+            camera_log(f'{action} failed: {exc}')
+            self.cameras.notify(f'{action.replace("_", " ").capitalize()} failed. {exc}', 'negative')
+        finally:
+            if self.authorized:
+                self.sync()
+
+    def _dispatch(self, action, *args):
+        cameras, bar, lease = self.cameras, self.bar, self.lease
+        cameras.control.check(lease)
+        if action == 'quit':
+            return self.application.shutdown(lease=lease)
+        if action == 'settings':
+            panel = self.settings.panel
+            panel.set_visibility(not panel.visible)
+            return
+        if action == 'restore':
+            return cameras.set_restore(self.settings.restore.value, lease=lease)
+        if action == 'refresh':
+            return cameras.refresh(lease=lease)
+        if action == 'connect':
+            listed = self.state.seen['devices']
+            if bar.available.value is not None and listed is cameras.devices:
+                return cameras.connect(listed[bar.available.value], lease=lease)
+            raise ValueError('Select a camera from the refreshed list')
+        if action == 'disconnect_all':
+            return cameras.disconnect_all(lease=lease)
+        if action in ('start', 'stop', 'reconnect', 'disconnect'):
+            if self.selected is None:
+                raise ValueError('Select a connected camera')
+            return getattr(cameras, action)(self.selected, lease=lease)
+        if self.bound is not self.target or (
+                self.bound and self.bound.revision != self.state.seen.get('revision')
+                and action not in ('clear_bg', 'clear_ref')):
+            self.sync()
+            return
+        s, controls = self.bound, cameras.controls
+        if action in ('exposure', 'gain', 'auto', 'set_roi', 'reset_roi', 'save', 'load',
+                      'readout', 'pixel_format', 'capture', 'clear_bg'):
+            if s is None:
+                return
+            if action == 'clear_bg':
+                return controls.clear_background(s, lease=lease)
+            if not s.ready:
+                return
+            if action in ('exposure', 'gain'):
+                field = self.live.exposure if action == 'exposure' else self.settings.gain
+                previous = s.config.status.exposure_us if action == 'exposure' else s.config.status.gain_value
+                if field.value is None or field.value == float(field.format % previous):
+                    field.value = previous
+                    return
+                write = controls.set_exposure if action == 'exposure' else controls.set_gain
+                return write(s, field.value, lease=lease)
+            if action == 'set_roi':
+                return controls.set_roi(s, *(field.value for field in self.settings.roi), lease=lease)
+            if action == 'pixel_format':
+                value = self.settings.format.value
+                if value and value != s.config.status.pixel_format:
+                    return controls.set_pixel_format(s, value, lease=lease)
+                return
+            if action == 'readout':
+                index = self.settings.readout.value
+                if index is not None:
+                    return controls.set_readout(s, s.config.readout_configs[index], lease=lease)
+                return
+            command = {'reset_roi': controls.reset_roi, 'auto': controls.auto_expose,
+                       'save': controls.save_config, 'load': controls.load_config,
+                       'capture': controls.capture_background}[action]
+            return command(s, lease=lease)
+        self._display_action(action, *args)
+
+    def _display_action(self, action, *args):
+        settings, live, display = self.settings, self.live, self.cameras.display
+        options = self.stream.options
+        if action == 'metric':
+            if live.metric.value in display.enabled_metrics(options.gaussian):
+                display.metric = live.metric.value
+        elif action == 'compute':
+            name, = args
+            checked = settings.metrics[name].value
+            if not any(c.value for c in settings.metrics.values()):
+                self.cameras.notify('Keep at least one width metric enabled.', 'warning')
+                return
+            if name == 'gaussian':
+                self.stream.configure(gaussian=checked)
+            else:
+                setattr(display, name, checked)
+            enabled = display.enabled_metrics(self.stream.options.gaussian)
+            if display.metric not in enabled:
+                display.metric = enabled[0]
+        elif action == 'average':
+            self.stream.configure(average=settings.average.value)
+        elif action == 'reset_average':
+            self.stream.invalidate()
+        elif action in ('analysis_width', 'window', 'font', 'threshold', 'pitch'):
+            control = {'analysis_width': settings.analysis_width, 'window': settings.window,
+                       'font': settings.font, 'threshold': live.threshold, 'pitch': settings.pitch}[action]
+            value = control.value
+            if self.state.seen.pop(action, None) == value:
+                return
+            if action == 'pitch':
+                self.image.set_pitch(value)
+            elif value is not None and math.isfinite(value):
+                if action == 'font':
+                    display.delta_font = min(200, max(12, int(value)))
+                elif action == 'window':
+                    self.stream.configure(window_size=int(value))
+                elif action == 'analysis_width':
+                    self.stream.configure(max_width=min(2048, max(128, int(value))))
+                else:
+                    self.cameras.notify(self.stream.configure(threshold=float(value)), 'warning')
+        elif action == 'unit':
+            self.image.set_unit('um' if live.unit.value == 'µm' else live.unit.value)
+        elif action == 'cmap':
+            display.cmap = settings.cmap.value
+        elif action == 'display_width':
+            if settings.width.value is not None:
+                self.state.width = int(settings.width.value)
+                self.state.height = int(self.state.width * .85)
+                self.state.manual_size = True
+            settings.width.value = self.state.width
+        elif action == 'overlay_mode':
+            display.overlay_mode = live.mode.value
+        elif action == 'reference':
+            current = self.stream.latest_analysis()
+            if current:
+                self.image.reference = Reference.measured(displayed_result(current))
+        elif action == 'clear_ref':
+            self.image.reference = None
+            live.x.value = live.y.value = None
+        elif action == 'manual_target':
+            x, y = live.x.value, live.y.value
+            if x is not None and y is not None:
+                self.image.reference = Reference(x, y)
+            else:
+                # Invalidate the previous reference but leave the first draft
+                # coordinate in place until the user enters the other one.
+                self.image.reference = None
+                self.state.seen['reference'] = None
+                live.reference.props('color=primary')
+        else:
+            raise ValueError(f'Unknown action {action}')
+
+    def _sync_devices(self, prefer=None):
+        cameras, bar, seen = self.cameras, self.bar, self.state.seen
+        if cameras.demo:
+            return
+        previous = seen.get('devices')
+        if cameras.devices is not previous:
+            pending = previous[bar.available.value] if previous and bar.available.value is not None else None
+            choices = {i: device_label(d, i) for i, d in enumerate(cameras.devices)}
+            matches = [i for i, d in enumerate(cameras.devices) if pending and (
+                (pending.stable_id and pending.stable_id == d.stable_id)
+                or (pending.camera_name and pending.camera_name == d.camera_name
+                    and d.backend == pending.backend))]
+            bar.available.set_options(choices, value=matches[0] if len(matches) == 1 else None)
+            seen['devices'] = cameras.devices
+        connected = {s.number: session_label(s) for s in cameras.sessions.values()}
+        if connected != bar.connected.options or prefer:
+            number = prefer or bar.connected.value
+            if number not in connected:
+                number = cameras.active.number if cameras.active else next(iter(connected), None)
+            bar.connected.set_options(connected, value=number)
+        count = f'Connected ({cameras.held_count})'
+        if bar.connected.label != count:
+            bar.connected.set_label(count)
+        bar.connected.set_enabled(bool(connected))
+        pending = cameras.devices[bar.available.value] if bar.available.value is not None else None
+        selected = self.selected
+        bar.connect.set_enabled(pending is not None and cameras.conflicting_session(pending) is None)
+        failed_stop = any(s.phase == 'Stop failed' for s in cameras.sessions.values())
+        bar.start.set_enabled(bool(selected and selected.ready and selected is not cameras.active
+                                   and not failed_stop))
+        bar.stop.set_enabled(bool(selected and (selected.desired_active or selected.stop_required)))
+        bar.retry.set_enabled(bool(selected and selected.identity and not selected.busy))
+        bar.disconnect.set_enabled(selected is not None)
+        bar.release.set_enabled(bool(connected))
+        if failed_stop:
+            status = 'Stop failed'
+        elif cameras.active:
+            status = f'Active · {device_name(cameras.active.device)}'
+        elif selected:
+            status = selected.phase
+        else:
+            status = 'Idle'
+        bar.status.set_text(status)
+
+    def _sync_hardware(self):
+        target, live, panel = self.bound, self.live, self.settings
+        seen = self.state.seen
+        config = target.config if target else None
+        ready = bool(target and target.ready and config)
+        for control in [*panel.hardware, live.exposure]:
+            control.set_enabled(ready)
+        panel.format.set_enabled(ready and target.device.backend != 'photometrics')
+        live.auto.set_enabled(ready and self.stream.active is target)
+        live.capture.set_enabled(ready and self.stream.active is target)
+        live.clear_bg.set_enabled(bool(target and self.image.background))
+        live.background.set_text(background_status(target))
+        live.reference.set_enabled(self.stream.latest_analysis() is not None)
+        for control in (live.x, live.y, live.clear, panel.pitch):
+            control.set_enabled(bool(config or self.cameras.demo))
+        if 'bound' in seen and seen.get('bound') is target and seen.get('revision') == (target.revision if target else None):
+            return
+        seen.update(bound=target, revision=target.revision if target else None)
+        for key in ('reference', 'pitch', 'unit'):
+            seen.pop(key, None)
+        if not config:
+            panel.format.set_options([], value=None)
+            panel.readout.set_visibility(False)
+            live.limits.set_text('')
+            panel.exposure_range.set_text('')
+            panel.sensor.set_text('')
+            for control in [*panel.roi, live.exposure, panel.gain]:
+                control.value = None
+            return
+        st = config.status
+        live.exposure.min, live.exposure.max = config.exposure_limits
+        live.exposure.value = st.exposure_us
+        live.exposure.update()
+        low, high = config.exposure_limits
+        live.limits.set_text(f'{low:.0f}–{high:.0f}')
+        panel.exposure_range.set_text(f'{low:.0f} – {high:.0f} us')
+        gain, info = panel.gain, config.gain_info
+        gain.min, gain.max = info.get('min', 0), info.get('max', 30)
+        step = info.get('step', 0.1)
+        gain.set_label('Gain Index' if st.backend == 'photometrics' else 'Gain')
+        gain.format, gain.precision = ('%d', 0) if step >= 1 else ('%.1f', 1)
+        gain.props['step'] = step
+        gain.value = st.gain_value
+        gain.update()
+        x, y, w, h = config.roi
+        for field, value in zip(panel.roi, (x + w // 2, y + h // 2, w, h)):
+            field.value = value
+        panel.sensor.set_text('Sensor: %sx%s' % config.sensor_size)
+        formats = [item['symbolic'] for item in config.formats]
+        if st.pixel_format not in formats:
+            formats.append(st.pixel_format)
+        panel.format.set_options(formats, value=st.pixel_format)
+        readouts = {i: f"{item['speed_name']} | {item['gain_name']} | {item['bit_depth']}-bit"
+                    for i, item in enumerate(config.readout_configs)}
+        current = next((i for i, item in enumerate(config.readout_configs)
+                        if all(item.get(key) == config.readout.get(key)
+                               for key in ('port', 'speed_index', 'gain_index'))), None)
+        panel.readout.set_visibility(bool(readouts))
+        panel.readout.set_options(readouts, value=current)
+
+    def sync(self):
+        """Only changed committed values replace input drafts."""
+        self.syncing = True
+        try:
+            self._sync_devices()
+            self.bound = self.target
+            self._sync_hardware()
+            # A fast A -> B -> A switch can occur entirely between UI ticks.
+            # Clear the previous acquisition before waiting for a new JPEG.
+            if self.state.image_key and self.state.image_key[0] != self.stream.token:
+                self._empty()
+            seen, panel, live = self.state.seen, self.settings, self.live
+            options, display = self.stream.options, self.cameras.display
+            panel.restore.value = self.cameras.preferences.restore_last_camera
+            panel.average.value = options.average
+            for key, field in panel.metrics.items():
+                field.value = options.gaussian if key == 'gaussian' else getattr(display, key)
+            metrics = display.enabled_metrics(options.gaussian)
+            if metrics != live.metric.options or live.metric.value != display.metric:
+                live.metric.set_options(metrics, value=display.metric)
+            if self.bound and self.bound.config:
+                maximum = max_value_for_bit_depth(self.bound.config.bit_depth)
+                if not self.stream.active and options.threshold > maximum:
+                    maximum = None
+            else:
+                maximum = max_value_for_bit_depth(self.stream.bit_depth) if self.cameras.demo else None
+            if live.threshold.props.get('max') != maximum:
+                live.threshold.max = maximum
+                seen.pop('threshold', None)
+            for key, field, value in (
+                ('pitch', panel.pitch, self.image.pixel_size_um),
+                ('analysis_width', panel.analysis_width, options.max_width),
+                ('threshold', live.threshold, options.threshold),
+                ('window', panel.window, options.window_size),
+                ('font', panel.font, display.delta_font),
+            ):
+                if key not in seen or seen[key] != value:
+                    field.value = seen[key] = value
+            units = self.units
+            if units != seen.get('unit'):
+                live.unit.set_options(['px', 'µm', 'mm'] if valid_pixel_pitch(units.pitch) else ['px'],
+                                      value=units.label)
+                seen['unit'] = units
+            ref = self.image.reference
+            if 'reference' not in seen or seen['reference'] != ref:
+                live.reference.props('color=secondary' if ref else 'color=primary')
+                live.x.value = ref.centroid_x if ref and ref.manual else None
+                live.y.value = ref.centroid_y if ref and ref.manual else None
+                seen['reference'] = ref
+        finally:
+            self.syncing = False
+
+    def _status(self, waiting=False):
+        camera = self.bound
+        if self.cameras.demo:
+            detail = 'Demo · synthetic data · 1280×1024'
+        elif camera is None:
+            detail = self.cameras.startup_error or 'Idle · No camera connected'
+        elif camera.unverified_handle:
+            detail = f'{session_label(camera)} · Requested {device_name(camera.device)}'
+        else:
+            d = camera.device
+            detail = f'{camera.phase} · [{d.backend}] {d.model} · {device_name(d)}'
+            if camera.config:
+                s = camera.config.status
+                detail += f' · {s.width}×{s.height} · {s.pixel_format} · {s.transport}'
+        if self.stream.error:
+            detail += ' · Analysis failed. Retrying on new frames.'
+        if self.cameras.scan_errors:
+            detail += ' · Scan warning: ' + ', '.join(self.cameras.scan_errors)
+        failures = [s for s in self.cameras.sessions.values() if s.error]
+        if failures:
+            fault = self.selected if self.selected in failures else failures[0]
+            if fault is not camera:
+                detail += ' · ' + session_label(fault)
+            detail += ' · ' + fault.error
+        if waiting:
+            detail += ' · No live measurements'
+        self.live.status.set_text(detail)
+
+    def _fps(self, publication):
+        state, live = self.state, self.live
+        now = time.monotonic()
+        if state.acquisition != self.stream.token[:2]:
+            state.acquisition = self.stream.token[:2]
+            state.ticks = state.first_frame = state.plots = 0
+            state.started = now
+            live.fps.set_text('Cam: --')
+            live.plot_fps.set_text('Plot: --')
+        state.ticks += 1
+        elapsed = now - state.started
+        if elapsed >= 1:
+            last = publication.frame_snapshot.sequence if publication else 0
+            count = last - state.first_frame if last and state.first_frame else 0
+            live.fps.set_text(f'Cam: {count/elapsed:.1f} fps' if publication else 'Cam: --')
+            live.ui_fps.set_text(f'UI: {state.ticks/elapsed:.1f}')
+            live.plot_fps.set_text(f'Plot: {state.plots/elapsed:.1f}' if publication else 'Plot: --')
+            state.first_frame = last
+            state.started, state.ticks, state.plots = now, 0, 0
+        elif publication and not state.first_frame:
+            state.first_frame = publication.frame_snapshot.sequence
+
+    async def measure_page(self):
+        if not self.authorized or self.state.manual_size:
+            return
+        try:
+            size = await self.client.run_javascript(
+                '(() => { const box = document.querySelector(".q-splitter__before");'
+                'return box ? [box.getBoundingClientRect().width * 0.95, innerHeight - 138] : null })()',
+                timeout=3.0)
+        except TimeoutError:
+            return
+        if size and self.authorized and not self.state.manual_size:
+            width, height = size
+            self.state.width = max(200, min(4000, int(width)))
+            self.state.height = max(200, min(4000, int(height)))
+            if self.state.seen.get('width') != self.state.width:
+                self.settings.width.value = self.state.width
+            self.state.seen['width'] = self.state.width
+
+    def mouse(self, event):
+        if not self.authorized:
+            return
+        state = self.state
+        if (not state.geometry or not isinstance(event.args, dict)
+                or event.args.get('mouse_event_type') != 'mousemove'):
+            state.cursor = None
+        else:
+            state.cursor = _map_display_image_position_to_raw_frame_pixel(
+                event.args.get('image_x'), event.args.get('image_y'), *state.geometry)
+
+    def _warnings(self, publication):
+        config = self.bound.config if self.bound else None
+        warnings = measurement_warning_badge_content(
+            publication.result if publication else None, config.roi if config else None,
+            config.sensor_size if config else None)
+        color = frame_conversion_warning(publication.frame_snapshot.metadata if publication else {})
+        if self.state.seen.get('warnings') == (warnings, color):
+            return
+        self.state.seen['warnings'] = warnings, color
+        for badge, tip, (text, shade, help_text) in zip(
+                (self.live.sat, self.live.edge), self.live.tips, warnings):
+            badge.set_text(text)
+            badge.props(f'color={shade}')
+            tip.set_text(help_text)
+        self.live.color.set_visibility(bool(color))
+        self.live.tips[2].set_text(color)
+
+    def _present(self, publication):
+        live, options = self.live, self.stream.options
+        display = self.cameras.display
+        self._status(waiting=publication is None)
+        self._warnings(publication)
+        live.average.set_visibility(options.average)
+        if options.average:
+            stats = publication.statistics if publication else None
+            live.average.set_text(f'AVG {stats.sample_count if stats else 0}/{options.window_size}')
+        result = displayed_result(publication) if publication else None
+        fields = readouts(result, display.metric, options.gaussian, self.units,
+                          self.image.reference, display.overlay_mode)
+        for widgets, texts in ((live.names, fields.names), (live.values, fields.values),
+                               (live.alignment, fields.alignment)):
+            for key, text in texts.items():
+                widgets[key].set_text(text)
+        frame = publication.frame_snapshot.frame if publication else None
+        for label, value in zip(live.cursor, self.units.cursor(frame, self.state.cursor)):
+            label.set_text(value)
+        svg = ''
+        if result:
+            geometry = self.state.geometry
+            font = overlay_font_size(display.delta_font, fields.overlay, *geometry[:2])
+            svg = render_overlay(result, geometry, self.image.reference, fields.overlay, font)
+        live.image.set_content(svg)
+
+    def _empty(self):
+        state, live = self.state, self.live
+        state.image_key = state.plot_key = None
+        state.cursor = state.geometry = None
+        live.image.set_visibility(False)
+        live.empty.set_visibility(True)
+        if live.image.source:
+            live.image.set_source('')
+        for plot in live.plots:
+            plot.set_content('')
+        if self.cameras.demo or self.cameras.active:
+            title, hint = 'Waiting for a live frame', 'Measurements will appear with the next analysis.'
+        elif self.bound:
+            title = self.bound.phase
+            hint = ('Select a connected camera and click Start.' if title == 'Standby'
+                    else self.bound.error or 'Waiting for the camera.')
+        else:
+            title, hint = 'Idle', 'Select an available camera and click Connect.'
+        live.title.set_text(title)
+        live.hint.set_text(hint)
+        self._present(None)
+
+    def _image_key(self, publication):
+        return (publication.configuration_token, publication.frame_snapshot.token,
+                self.state.width, self.state.height, self.cameras.display.cmap)
+
+    async def update_loop(self):
+        if not self.authorized:
+            return
+        self.sync()
+        for text, kind in self.cameras.take_notifications(self.lease):
+            ui.notify(text, type=kind)
+        publication = self.stream.latest_analysis()
+        self._fps(publication)
+        if publication is None:
+            self._empty()
+            return
+        key = self._image_key(publication)
+        if key != self.state.image_key:
+            image = await asyncio.to_thread(encode_display_image, publication.frame_snapshot.frame,
+                                            self.state.width, self.state.height, self.cameras.display.cmap)
+            if (not self.authorized or self.stream.token != publication.configuration_token
+                    or self.stream.latest_analysis() is None or key != self._image_key(publication)):
+                return
+            if self.state.geometry != image.geometry:
+                self.state.cursor = None
+            self.state.geometry = image.geometry
+            self.state.image_key = key
+            self.live.image.set_source(image.source)
+            self.live.image.set_visibility(True)
+            self.live.empty.set_visibility(False)
+        self._present(publication)
+
+    async def update_plots(self):
+        if not self.authorized:
+            return
+        publication = self.stream.latest_analysis()
+        if (publication is None or self.bound is not self.target or not self.state.image_key
+                or self.state.image_key[0] != publication.configuration_token):
+            return
+        units = self.units
+        key = (publication.configuration_token, publication.frame_snapshot.token, units)
+        if key == self.state.plot_key:
+            return
+        plots = await asyncio.to_thread(render_plots, publication.result, units)
+        if (not self.authorized or self.stream.token != publication.configuration_token
+                or self.stream.latest_analysis() is None or self.units != units):
+            return
+        for widget, svg in zip(self.live.plots, plots):
+            widget.set_content(svg)
+        self.state.plot_key = key
+        self.state.plots += 1

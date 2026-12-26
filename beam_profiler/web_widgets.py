@@ -1,0 +1,283 @@
+"""NiceGUI widgets for the single-camera workspace. Values are bound by MainView."""
+
+from nicegui import ui
+
+from .image_rendering import COLORMAPS
+from .measurement_statistics import MAX_AVERAGE_WINDOW_SIZE, MIN_AVERAGE_WINDOW_SIZE
+
+
+def workspace_styles():
+    ui.add_css("""
+        .beam-toolbar {gap: .45rem; flex-wrap: wrap; min-height: 42px}
+        .beam-toolbar .q-btn {font-size: 13px; padding: 4px 9px; white-space: nowrap}
+        .beam-toolbar .q-field {min-width: 12rem; width: clamp(15rem,17vw,23rem)}
+        .beam-toolbar .q-field__control, .beam-toolbar .q-field__label {color: white}
+        .beam-toolbar .q-field__native {white-space: nowrap; overflow: hidden}
+        .beam-toolbar .q-field__native > span {overflow: hidden; text-overflow: ellipsis}
+        .beam-toolbar .q-badge {padding: 6px 10px; white-space: nowrap; font-weight: 500}
+        .beam-toolbar .beam-actions {gap: .3rem; flex-wrap: nowrap}
+        .beam-toolbar .beam-title {font-size: clamp(16px,1.06vw,22px); font-weight: 600;
+                                   margin-right: auto; white-space: nowrap}
+        .beam-stage {display: flex; align-items: center; justify-content: center;
+                     width: 100%; height: calc(100vh - 140px); min-height: 20rem; background: #101823}
+        .beam-empty {align-items: center; color: #c9d6e4; gap: .625rem; text-align: center}
+        .beam-empty .q-icon {color: #7eadcd}
+        .beam-cursor-contrast svg > g:first-of-type > line, .beam-cursor-contrast svg ellipse,
+        .beam-cursor-contrast svg circle, .beam-cursor-contrast svg [stroke="magenta"] {
+            filter: drop-shadow(1px 0 0 black) drop-shadow(-1px 0 0 black)
+                    drop-shadow(0 1px 0 black) drop-shadow(0 -1px 0 black);
+        }
+        .beam-cursor-contrast svg > g:first-of-type > line {stroke-width: 1.25px}
+        .beam-sidebar {font-variant-numeric: tabular-nums}
+        .beam-sidebar .text-grey {color: #526477 !important}
+        .beam-sidebar .beam-meter {display: grid; grid-template-columns: minmax(0,1.65fr)
+                  minmax(0,.7fr) minmax(0,1fr); column-gap: 1rem; width: 100%}
+        .beam-field {display: grid; column-gap: .25rem; align-items: baseline;
+                     white-space: nowrap; width: 100%}
+        .beam-alignment {display: grid; width: 100%; gap: 0 .4rem; align-items: start;
+                         grid-template-columns: 1.4fr .92fr 1.4fr .62fr; min-height: 3.6rem}
+        .beam-alignment > div {min-width: 0; white-space: nowrap}
+        .beam-plot {width: 100%; min-height: 7.5rem}
+        .beam-plot:empty::before {content: 'Waiting for live data'; display: grid; place-items: center;
+                                    min-height: 7.5rem; color: #62788a; background: #f5f8fb}
+        .beam-plot svg {width: 100%; max-height: min(18vh, 250px); display: block}
+        .beam-status {width: 100%; display: flex; align-items: center; min-height: 20px;
+                      color: #516478; font-size: 13px; font-variant-numeric: tabular-nums}
+        @media (max-width: 1750px) {
+            .beam-toolbar .beam-title {display: none}
+            .beam-toolbar .q-btn {padding: 4px 6px}
+        }
+    """)
+
+
+class Toolbar:
+    def __init__(self, demo, on):
+        with ui.row().classes('beam-toolbar w-full items-center'):
+            ui.label('Laser Beam Profiler').classes('beam-title')
+            if not demo:
+                selects = 'dense dark outlined color=white options-dense'
+                self.available = ui.select([], label='Available').props(selects)
+                with ui.row().classes('beam-actions items-center'):
+                    self.refresh = ui.button(icon='refresh', color=None, on_click=on('refresh')).props('flat dense')
+                    self.refresh.tooltip('Refresh')
+                    self.connect = ui.button('Connect', icon='link', color=None, on_click=on('connect')).props('outline')
+                self.connected = ui.select({}, label='Connected (0)').props(selects)
+                with ui.row().classes('beam-actions items-center'):
+                    self.start = ui.button('Start', icon='play_arrow', on_click=on('start'),
+                                           color='white').props('text-color=primary')
+                    self.stop = ui.button('Stop', icon='stop', color=None, on_click=on('stop')).props('outline')
+                    self.retry = ui.button(icon='sync', color=None, on_click=on('reconnect')).props('flat dense')
+                    self.retry.tooltip('Reconnect selected camera')
+                    self.disconnect = ui.button('Disconnect', color=None, on_click=on('disconnect')).props('flat')
+                    self.release = ui.button('Disconnect All', color=None, on_click=on('disconnect_all')).props('flat')
+            self.status = ui.badge('Demo' if demo else 'Idle', color='blue-grey-8')
+            ui.button(icon='settings', color=None, on_click=on('settings')).props('flat dense').tooltip('Settings')
+            ui.button('Quit', icon='power_settings_new', color='negative', on_click=on('quit'))
+
+
+class Settings:
+    def __init__(self, view):
+        on, cameras = view.on, view.cameras
+        display = cameras.display
+        options = cameras.measurements.options
+        self.panel = ui.card().classes('w-full q-px-md q-py-sm')
+        self.panel.set_visibility(False)
+        with self.panel:
+            with ui.tabs() as tabs:
+                camera_tab = ui.tab('Camera')
+                roi_tab = ui.tab('ROI')
+                display_tab = ui.tab('Display')
+                analysis_tab = ui.tab('Analysis')
+            with ui.tab_panels(tabs, value=camera_tab).classes('w-full'):
+                with ui.tab_panel(camera_tab), ui.row().classes('items-center gap-3'):
+                    self.format = ui.select([], label='Pixel fmt').classes('w-36')
+                    self.format.on('update:model-value', on('pixel_format'))
+                    self.readout = ui.select({}, label='Readout').classes('w-64')
+                    self.readout.on('update:model-value', on('readout'))
+                    self.gain = ui.number('Gain', format='%.1f').classes('w-28')
+                    self.gain.on('blur', on('gain'))
+                    self.exposure_range = ui.label('').classes('text-grey text-caption')
+                    self.save = ui.button('Save', icon='save', on_click=on('save')).props('flat dense')
+                    self.load = ui.button('Load', icon='folder_open', on_click=on('load')).props('flat dense')
+                    self.restore = ui.checkbox('Restore last camera at startup',
+                                               value=cameras.preferences.restore_last_camera)
+                    self.restore.set_enabled(not cameras.demo)
+                    self.restore.on_value_change(on('restore'))
+                with ui.tab_panel(roi_tab), ui.row().classes('items-center gap-2'):
+                    self.roi = [ui.number(name, min=0, format='%d').classes('w-20')
+                                for name in ('CX (px)', 'CY (px)', 'W (px)', 'H (px)')]
+                    ui.label('(center)').classes('text-caption text-grey')
+                    self.set_roi = ui.button('Set ROI', on_click=on('set_roi'))
+                    self.reset_roi = ui.button('Full', on_click=on('reset_roi'))
+                    self.sensor = ui.label('').classes('text-grey text-caption')
+                with ui.tab_panel(display_tab), ui.row().classes('items-center gap-3'):
+                    ui.label('Colormap:')
+                    self.cmap = ui.select(COLORMAPS, value=display.cmap).classes('w-28')
+                    self.cmap.on_value_change(on('cmap'))
+                    ui.label('Max px:')
+                    self.width = ui.number(value=view.state.width, min=200, max=4000,
+                                           format='%d').classes('w-18')
+                    self.width.on('blur', on('display_width'))
+                with ui.tab_panel(analysis_tab):
+                    with ui.row().classes('items-center gap-3'):
+                        ui.label('Analysis px:')
+                        self.analysis_width = ui.number(value=options.max_width, min=128, max=2048,
+                                                        format='%d').classes('w-18')
+                        self.analysis_width.on('blur', on('analysis_width'))
+                        ui.label('Pixel size (µm):')
+                        # Preserve exact input. Validate before any UI rounding or clamping.
+                        self.pitch = ui.number().classes('w-24')
+                        self.pitch.on('blur', on('pitch'))
+                        ui.label('Delta font:')
+                        self.font = ui.number(value=display.delta_font, min=12, max=200,
+                                              format='%d').classes('w-18')
+                        self.font.on('blur', on('font'))
+                        ui.label('Compute:')
+                        with ui.row().classes('gap-1'):
+                            self.metrics = {}
+                            for name, attr, enabled in (
+                                    ('D4σ', 'd4sigma', display.d4sigma), ('FWHM', 'fwhm', display.fwhm),
+                                    ('Gauss', 'gaussian', options.gaussian)):
+                                checkbox = ui.checkbox(name, value=enabled)
+                                checkbox.on_value_change(on('compute', attr))
+                                self.metrics[attr] = checkbox
+                    with ui.row().classes('items-center gap-3'):
+                        ui.label('Statistics:')
+                        self.average = ui.checkbox('Average', value=options.average)
+                        self.average.on_value_change(on('average'))
+                        ui.label('Frames:')
+                        self.window = ui.number(value=options.window_size, min=MIN_AVERAGE_WINDOW_SIZE,
+                                                max=MAX_AVERAGE_WINDOW_SIZE, format='%d').classes('w-20')
+                        self.window.on('blur', on('window'))
+                        ui.button('Reset', icon='restart_alt', on_click=on('reset_average')).props('flat dense')
+        self.hardware = [self.gain, self.save, self.load, *self.roi, self.set_roi, self.reset_roi,
+                         self.readout]
+
+
+
+class LiveWidgets:
+    def __init__(self, view):
+        on = view.on
+        display, options = view.cameras.display, view.cameras.measurements.options
+        with ui.splitter(value=65).classes('w-full') as splitter:
+            with splitter.before, ui.element('div').classes('beam-stage'):
+                self.image = ui.interactive_image('', cross='white', events=['mousemove', 'mouseleave'])
+                self.image.classes('beam-cursor-contrast').style('max-width: 100%; max-height: 100%')
+                self.image.set_visibility(False)
+                self.image.on('mouse', view.mouse, throttle=.05, leading_events=True, trailing_events=True)
+                self.empty = ui.column().classes('beam-empty')
+                with self.empty:
+                    ui.icon('videocam_off', size='42px')
+                    self.title = ui.label('').classes('text-h5')
+                    self.hint = ui.label('').classes('text-body2')
+            with splitter.after, ui.column().classes('beam-sidebar w-full gap-1 q-pa-sm'):
+                with ui.row().classes('items-center gap-2'):
+                    ui.label('Results').classes('text-subtitle2 text-bold')
+                    self.average = ui.badge('').classes('text-caption')
+                    self.metric = ui.select(display.enabled_metrics(options.gaussian),
+                                            value=display.metric).classes('w-20').props('dense')
+                    self.metric.on_value_change(on('metric'))
+                    self.unit = ui.select(['px'], value='px').classes('w-20').props('dense')
+                    self.unit.on_value_change(on('unit'))
+                self.names, self.values = {}, {}
+                with ui.element('div').classes('beam-meter'):
+                    for fields, columns in ((('centroid', 'major', 'minor'), '1fr 1.2fr'),
+                                            (('theta', 'ellipt'), '.9fr 1fr'),
+                                            (('peak', 'power', 'r2'), '.95fr 1fr')):
+                        with ui.column().classes('w-full gap-0 min-w-0'):
+                            for field in fields:
+                                with ui.element('div').classes('beam-field').style(
+                                        f'grid-template-columns: {columns}'):
+                                    self.names[field] = ui.label('').classes('text-caption text-grey')
+                                    self.values[field] = ui.label('').classes('text-body1')
+                ui.separator()
+                ui.label('Cursor').classes('text-subtitle2 text-bold')
+                with ui.element('div').style(
+                    'display: grid; grid-template-columns: max-content max-content minmax(0,1fr) '
+                    'max-content minmax(0,1fr) minmax(0,1.25fr) auto max-content minmax(0,.65fr); '
+                    'column-gap: .5rem; align-items: baseline; width: 100%; white-space: nowrap'
+                ):
+                    ui.label('Position').classes('text-caption text-grey')
+                    ui.label('X').classes('text-caption text-grey')
+                    x = ui.label('--').classes('text-body1')
+                    ui.label('Y').classes('text-caption text-grey')
+                    y = ui.label('--').classes('text-body1')
+                    px = ui.label('').classes('text-caption text-grey')
+                    ui.separator().props('vertical')
+                    ui.label('Gray Value').classes('text-caption text-grey')
+                    gray = ui.label('--').classes('text-body1')
+                    self.cursor = x, y, px, gray
+                ui.separator()
+                ui.label('Alignment').classes('text-subtitle2 text-bold')
+                self.alignment = {}
+                with ui.element('div').classes('beam-alignment'):
+                    for fields in (('ref_centroid', 'ref_width', 'ref_peak'), ('dx', 'dy'),
+                                   ('dsz_maj', 'dsz_min'), ('dtheta',)):
+                        with ui.column().classes('gap-0'):
+                            for field in fields:
+                                style = 'text-caption' if field.startswith('ref_') else 'text-body1'
+                                self.alignment[field] = ui.label('').classes(style)
+                with ui.row().classes('gap-1 items-center'):
+                    self.reference = ui.button('Set Ref', icon='push_pin', on_click=on('reference')).props('flat dense')
+                    self.clear = ui.button('Clear', icon='clear', on_click=on('clear_ref')).props('flat dense')
+                    ui.label('Overlay:').classes('text-caption text-grey')
+                    self.mode = ui.select({'position': 'ΔXY', 'size': 'ΔSize', 'theta': 'Δθ'},
+                                          value=display.overlay_mode).classes('w-24').props('dense options-dense')
+                    self.mode.on_value_change(on('overlay_mode'))
+                    ui.label('Target:').classes('text-caption text-grey')
+                    self.x, self.y = [ui.number(name, min=0, format='%.0f').classes('w-16')
+                                      for name in ('X', 'Y')]
+                    for coordinate in (self.x, self.y):
+                        coordinate.on('update:model-value', on('manual_target'))
+                ui.separator()
+                with ui.element('div').classes('w-full beam-camera-background').style(
+                    'display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); '
+                    'gap: .75rem; align-items: start'
+                ):
+                    with ui.column().classes('w-full gap-1 min-w-0'):
+                        with ui.row().classes('w-full gap-1 items-baseline justify-between'):
+                            ui.label('Camera').classes('text-subtitle2 text-bold')
+                            self.limits = ui.label('').classes('text-grey text-caption')
+                        with ui.element('div').classes('w-full').style(
+                            'display: grid; grid-template-columns: minmax(0, 1fr) auto; '
+                            'gap: .25rem; align-items: center'
+                        ):
+                            self.exposure = ui.number('Exp (us)', format='%.0f').classes('w-full min-w-0')
+                            self.auto = ui.button('Auto Exp', icon='tune', on_click=on('auto')).props('flat dense')
+                    with ui.column().classes('w-full gap-1 min-w-0'):
+                        with ui.row().classes('w-full gap-1 items-baseline justify-between'):
+                            ui.label('Background').classes('text-subtitle2 text-bold')
+                            self.background = ui.label('Bg: OFF').classes('text-caption text-grey')
+                        with ui.element('div').classes('w-full').style(
+                            'display: grid; grid-template-columns: auto auto minmax(0, 1fr); '
+                            'gap: .25rem; align-items: center'
+                        ):
+                            self.capture = ui.button('Bg', icon='dark_mode', on_click=on('capture')).props('flat dense')
+                            self.clear_bg = ui.button('Clr', icon='light_mode', on_click=on('clear_bg')).props('flat dense')
+                            self.threshold = ui.number('Thr:', value=options.threshold, min=0,
+                                                       format='%.1f').classes('w-full min-w-0')
+                self.exposure.on('blur', on('exposure'))
+                self.threshold.on('blur', on('threshold'))
+                ui.separator()
+                with ui.row().classes('gap-2 items-center'):
+                    self.fps = ui.label('Cam: --').classes('text-bold').style('width: 7rem')
+                    self.ui_fps = ui.label('UI: --').classes('text-grey').style('width: 4rem')
+                    self.plot_fps = ui.label('Plot: --').classes('text-grey').style('width: 4rem')
+                    ui.separator().props('vertical').classes('h-5')
+                    self.sat, self.edge, self.color = [
+                        ui.badge(text, color='grey-6').classes('text-caption')
+                        .style('min-width: 5.7rem; justify-content: center')
+                        for text in ('SAT --', 'EDGE --', 'COLOR: mono')]
+                    self.color.set_visibility(False)
+                    self.color.props('color=warning')
+                    self.tips = []
+                    for badge in (self.sat, self.edge, self.color):
+                        with badge:
+                            self.tips.append(ui.tooltip(''))
+                ui.separator()
+                self.plots = []
+                for title, icon in (('X / Y Profiles', 'analytics'), ('Histogram', 'bar_chart')):
+                    with ui.expansion(title, icon=icon, value=True).props('dense').classes('w-full q-pa-none'):
+                        # Only SVG generated by plots.py is accepted here.
+                        self.plots.append(ui.html('', sanitize=False).classes('beam-plot'))
+        self.status = ui.label('').classes('beam-status')

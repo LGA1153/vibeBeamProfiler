@@ -1,467 +1,460 @@
-"""Application state ownership and camera-operation coordination, independent of UI."""
+"""Coordinate camera ownership, intent, and the one live analysis stream."""
+
+from __future__ import annotations
 
 import asyncio
 from collections import deque
-from dataclasses import dataclass
-import math
-import threading
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, replace
+from pathlib import Path
 
-import numpy as np
-
-from ._camera_base import CameraStopError
-from .analysis_service import AnalysisService, AnalysisSettings, AnalysisSnapshot
-from .measurement_statistics import RollingBeamStatistics
-from .utils import max_value_for_bit_depth
-
-
-@dataclass(frozen=True)
-class BackgroundSnapshot:
-    frame: np.ndarray
-    camera_identity: str | None
-    roi: tuple[int, int, int, int]
-    pixel_format: str | None
-    exposure_us: float | None
-    gain: float | None
-    readout: str
-
-    def for_roi(self, camera_identity, roi):
-        if camera_identity != self.camera_identity:
-            return None
-        x, y, width, height = roi
-        bx, by, bw, bh = self.roi
-        dx, dy = x - bx, y - by
-        if dx < 0 or dy < 0 or dx + width > bw or dy + height > bh:
-            return None
-        return self.frame[dy:dy + height, dx:dx + width]
+from .camera import DeviceInfo, enumerate_all_devices_with_errors, get_camera_class
+from ._camera_base import CameraError, CameraIdentityError, CameraStopError, _stable_camera_id
+from .application_state import CameraSession, DisplayOptions, ImageState, SavedCamera
+from .camera_operations import (
+    apply_connection, camera_log, open_verified, read_camera_configuration,
+    restore_configuration, run_io,
+)
+from .camera_recovery import CameraRecovery
+from .control import Control, Lease
+from .camera_controls import CameraControls
+from .measurements import Measurements
+from .preferences import StartupPreferences, matching_devices, startup_target
 
 
-def read_camera_configuration(manager):
-    """Blocking full readback; callers retain operation ownership throughout."""
-    status = manager.get_status()
-    if not status.width or not status.height or not status.pixel_format:
-        raise RuntimeError('Camera configuration readback is incomplete')
-    return {
-        'manager': manager, 'status': status, 'roi': manager.get_roi(),
-        'formats': manager.get_supported_pixel_formats(),
-        'readout_configs': manager.get_supported_readout_configs(),
-        'current_readout': manager.get_readout_config(),
-        'exposure_limits': manager.get_exposure_limits(),
-        'gain_info': manager.get_gain_info(),
-        'reference_compatible': True, 'background_compatible': True, 'warnings': [],
-    }
+@dataclass(eq=False)
+class _Request:
+    action: str
+    target: CameraSession | None
+    lease: Lease | None
 
 
-class _CameraOperation:
-    """Event-loop lock plus analysis invalidation and actual state readback."""
-
-    def __init__(self, session):
-        self.session = session
-        self._lock = asyncio.Lock()
-
-    def locked(self):
-        return self._lock.locked()
-
-    async def __aenter__(self):
-        await self._lock.acquire()
-        self.session.invalidate()
-        return self
-
-    async def __aexit__(self, exc_type, exc, tb):
-        try:
-            manager = self.session.state.get('mgr')
-            if manager is not None:
-                if isinstance(exc, CameraStopError):
-                    self.session.retain_failed_stop(manager, exc)
-                else:
-                    try:
-                        configuration = await self.session.run_io(
-                            read_camera_configuration, manager)
-                        if exc is not None:
-                            status = configuration['status']
-                            actual_roi = (status.offset_x, status.offset_y, status.width, status.height)
-                            if self.session.state.get('_roi') != actual_roi:
-                                self.session.state['_snap'] = None
-                        self.session.apply_readback(configuration)
-                    except Exception as read_error:
-                        self.session.state['connection_state'] = 'disconnected'
-                        self.session.state['connection_error'] = str(read_error)
-                        self.session.state['status_text'] = (
-                            'Camera state unavailable; reconnect. See terminal.')
-                        print(f'[camera] readback failed: {read_error}', flush=True)
-            self.session.invalidate()
-        finally:
-            self._lock.release()
+def same_device(a: DeviceInfo, b: DeviceInfo) -> bool:
+    """Do not rely on the discovery index, even after a failed release."""
+    if a.backend != b.backend:
+        return False
+    if a.camera_name and a.camera_name == b.camera_name:
+        return True
+    if a.stable_id and a.stable_id == b.stable_id:
+        return True
+    mac = _stable_camera_id(a.backend, '', a.mac)
+    if mac and mac == _stable_camera_id(b.backend, '', b.mac):
+        return True
+    # With no stable ID or distinct backend selection key, a second open
+    # cannot be proved to target a different physical camera.
+    return not (a.stable_id and b.stable_id) and not (a.camera_name and b.camera_name)
 
 
 class CameraSessionController:
-    """Own shared measurement state; legacy dict keys remain UI adapters only."""
+    """All transitions run on the event loop. Native calls are awaited under one lock."""
 
-    def __init__(self, state):
-        self.state = state
-        self.lock = threading.RLock()
-        self.measurement_generation = 0
-        self.background_generation = 0
-        self.retained_manager = None
+    def __init__(self, runtime_dir: Path, *, demo: bool = False):
+        self.demo = demo
+        self.runtime_dir = runtime_dir
+        self.preferences = StartupPreferences()
+        self._unsaved = False
+        self._preference_lock = asyncio.Lock()
+        self.control = Control()
+        self.measurements = Measurements(demo)
+        self.display = DisplayOptions()
+        self.demo_image = ImageState()
+        self.operation_lock = asyncio.Lock()
+        self._waiting: list[_Request] = []
+        self.devices: list[DeviceInfo] = []
+        self.scan_errors: dict[str, str] = {}
+        self.sessions: dict[int, CameraSession] = {}
+        self._next_number = 1
+        self._cache: dict[str, SavedCamera] = {}
+        self.recovery = CameraRecovery(self)
+        self.controls = CameraControls(self)
         self.notifications = deque(maxlen=100)
-        self.notification_sequence = 0
-        self.operation_lock = _CameraOperation(self)
-        self.statistics = state.setdefault('_average_statistics', RollingBeamStatistics(
-            state.get('average_window_size', 10)))
-        self.analysis = AnalysisService(self)
-        state['_camera_operation_lock'] = self.operation_lock
-        state.setdefault('_running', True)
-        state.setdefault('_analysis_snapshot', None)
-        state.setdefault('_analysis_error', None)
-        state.setdefault('_background_snapshot', None)
+        self.startup_error = ''
+        self.shutting_down = False
 
-    def configuration_token(self):
-        state = self.state
-        return (
-            self.measurement_generation, state.get('mgr'),
-            state.get('_current_device_id'), tuple(state.get('_roi') or ()),
-            state.get('max_analysis_width', 512), state.get('threshold', 0.0),
-            state.get('do_gaussian', False), state.get('_bit_depth', 8),
-            id(state.get('dark_frame')), state.get('exposure_us'),
-            state.get('gain_db'), state.get('_pixel_format'),
-            repr(state.get('_readout_config')), state.get('average_enabled', False),
-            state.get('average_window_size', 10),
-            state.get('_average_reset_generation', 0),
-            state.get('connection_state'),
-        )
+    @property
+    def active(self) -> CameraSession | None:
+        return self.measurements.active
 
-    async def run_io(self, callback, *args, **kwargs):
-        """Keep the operation owner until an uncancellable native call completes.
+    @property
+    def held_count(self) -> int:
+        return sum(s.manager is not None for s in self.sessions.values())
 
-        Cancelling the Python await does not cancel an SDK call. Defer cancellation
-        here so its returned manager/result is still adopted and can be closed.
-        Explicit operation generations decide whether that result is still usable.
-        """
-        task = asyncio.create_task(asyncio.to_thread(callback, *args, **kwargs))
-        while True:
-            try:
-                return await asyncio.shield(task)
-            except asyncio.CancelledError:
-                if task.cancelled():
-                    raise
-                print('[camera] waiting for native operation before releasing ownership', flush=True)
+    @property
+    def preferences_path(self) -> Path:
+        return self.runtime_dir / 'user_settings.json'
 
-    def invalidate(self):
-        with self.lock:
-            self.measurement_generation += 1
-            self.statistics.reset()
-            self.state['_average_reset_generation'] = (
-                self.state.get('_average_reset_generation', 0) + 1)
-            self.state['_analysis_snapshot'] = None
-            self.state['_latest_result'] = None
-            self.state['_latest_frame'] = None
-            self.state['_average_snapshot'] = None
+    def notify(self, message: str, kind: str = 'info') -> None:
+        if message:
+            self.notifications.append((message, kind))
 
-    def notify(self, message, kind='info'):
-        with self.lock:
-            self.notification_sequence += 1
-            self.notifications.append((self.notification_sequence, message, kind))
+    def take_notifications(self, lease: Lease) -> list[tuple[str, str]]:
+        self.control.check(lease)
+        messages = list(self.notifications)
+        self.notifications.clear()
+        return messages
 
-    def set_pixel_pitch(self, value):
-        if value is not None and not valid_pixel_pitch(value):
-            raise ValueError('Pixel size must be a finite positive value')
-        value = float(value) if value is not None else None
-        self.state['pixel_size_um'] = value
-        identity = self.state.get('_current_device_id')
-        if identity:
-            self.state.setdefault('_pixel_pitches_by_identity', {})[identity] = value
-        if value is None:
-            self.state['display_unit'] = 'px'
+    def _check(self, lease: Lease | None) -> None:
+        # Only application-owned operations omit the lease.
+        if lease is not None:
+            self.control.check(lease)
+        if self.shutting_down:
+            raise CameraError('Application is shutting down')
 
-    def set_display_unit(self, unit):
-        if unit not in ('px', 'um', 'mm'):
-            raise ValueError('Unknown display unit')
-        if unit != 'px' and not valid_pixel_pitch(self.state.get('pixel_size_um')):
-            raise ValueError('Enter a verified pixel size before selecting physical units')
-        self.state['display_unit'] = unit
+    def _queued(self, action: str, target: CameraSession | None = None) -> bool:
+        return any(r.action == action and (target is None or r.target is target)
+                   and (r.lease is None or r.lease is self.control.owner) for r in self._waiting)
 
-    def set_threshold(self, value: float | None) -> None:
-        """Apply an absolute ADC threshold against the current camera range."""
-        with self.lock:
-            if value is None or not math.isfinite(value):
-                return
-            depth = self.state.get('_bit_depth') or 8
-            maximum = max_value_for_bit_depth(depth)
-            self.state['_thresh_max'] = maximum
-            threshold = min(max(0.0, value), maximum)
-            if threshold == self.state.get('threshold'):
-                return
-            self.state['threshold'] = threshold
-            self.invalidate()
-            if value > maximum:
-                self.notify(
-                    f'Threshold reduced from {value:g} to {maximum} ADC ({depth}-bit maximum).',
-                    'warning',
-                )
+    def releasing(self, session: CameraSession | None) -> bool:
+        return (self.shutting_down or self._queued('quit') or self._queued('disconnect_all')
+                or (session is not None and self._queued('disconnect', session)))
 
-    def apply_connection(self, device, configuration, snapshot, known_pitches,
-                         *, camera_changed=False, restored_from_cache=False):
-        """Apply connection state without retaining or invoking any page controls."""
-        with self.lock:
-            state = self.state
-            status = configuration['status']
-            if (snapshot and not camera_changed and not restored_from_cache
-                    and device.stable_id and device.stable_id == state.get('_current_device_id')
-                    and snapshot.get('stable_id') == device.stable_id):
-                # Clr and reference edits remain available while a same-device
-                # open is in flight. Apply them before the compatibility checks.
-                reference = state.get('_snap')
-                snapshot = dict(snapshot, snap=dict(reference) if reference else None)
-                if state.get('dark_frame') is None:
-                    snapshot.update(dark_frame=None, background_snapshot=None,
-                                    background_stale_reasons=[], background_restored_from_cache=False)
-            state.update(mgr=configuration['manager'], camera_index=device.index,
-                         backend=device.backend, _current_device_id=device.stable_id,
-                         _current_device_info=device)
-            state['_roi'] = (status.offset_x, status.offset_y, status.width, status.height)
-            cleared, restored = [], []
-            if snapshot and configuration['background_compatible']:
-                state['dark_frame'] = snapshot.get('dark_frame')
-                state['_background_snapshot'] = snapshot.get('background_snapshot')
-                state['_background_stale_reasons'] = list(snapshot.get('background_stale_reasons', []))
-                state['_background_restored_from_cache'] = bool(
-                    state['dark_frame'] is not None and (restored_from_cache
-                    or snapshot.get('background_restored_from_cache', False)))
-                if restored_from_cache and state['dark_frame'] is not None:
-                    restored.append('background')
-            else:
-                state['dark_frame'] = None
-                state['_background_snapshot'] = None
-                state['_background_stale_reasons'] = []
-                state['_background_restored_from_cache'] = False
-                if snapshot and snapshot.get('dark_frame') is not None:
-                    cleared.append('background')
-            if snapshot and configuration['reference_compatible']:
-                state['_snap'] = snapshot.get('snap')
-                if restored_from_cache and state['_snap'] is not None:
-                    restored.append('alignment reference')
-            else:
-                state['_snap'] = None
-                if snapshot and snapshot.get('snap') is not None:
-                    cleared.append('alignment reference')
-            if camera_changed or not snapshot:
-                pitches = state.setdefault('_pixel_pitches_by_identity', {})
-                pitch = pitches.get(device.stable_id, known_pitches.get(status.device_model))
-                state['pixel_size_um'] = pitch
-                state['display_unit'] = 'um' if valid_pixel_pitch(pitch) else 'px'
-            self.apply_readback(configuration)
-            state['_initialized'] = True
-            state['sensor_label'] = f'Sensor: {status.sensor_width}x{status.sensor_height}'
-            state['_cursor_frame_pixel'] = None
-            state['_cursor_display_geometry'] = None
-            self.invalidate()
-            return cleared, restored
-
-    def make_background_snapshot(self, frame):
-        state = self.state
-        roi = state.get('_roi') or (0, 0, frame.shape[1], frame.shape[0])
-        return BackgroundSnapshot(
-            frame, state.get('_current_device_id'), tuple(roi),
-            state.get('_pixel_format'), state.get('exposure_us'),
-            state.get('gain_db'), repr(state.get('_readout_config')),
-        )
-
-    def background_for_analysis(self):
-        state = self.state
-        dark = state.get('dark_frame')
-        if dark is None:
-            return None
-        record = state.get('_background_snapshot')
-        if record is None or record.frame is not dark:
-            # Migrate an existing in-memory capture once, before further changes.
-            record = self.make_background_snapshot(dark)
-            state['_background_snapshot'] = record
-        roi = tuple(state.get('_roi') or record.roi)
-        matched = record.for_roi(state.get('_current_device_id'), roi)
-        incompatible = matched is None
-        if incompatible != state.get('_background_geometry_error', False):
-            state['_background_geometry_error'] = incompatible
-            state['_bg_status_dirty'] = True
-        return matched
-
-    def analysis_job(self):
-        with self.lock:
-            if self.operation_lock.locked() or self.retained_manager is not None:
-                return None
-            manager = self.state.get('mgr')
-            if not self.state.get('demo') and (
-                manager is None or self.state.get('connection_state') != 'connected'
-            ):
-                return None
-            settings = AnalysisSettings(
-                max_width=int(self.state.get('max_analysis_width', 512)),
-                threshold=float(self.state.get('threshold', 0.0)),
-                gaussian=bool(self.state.get('do_gaussian', False)),
-                bit_depth=int(self.state.get('_bit_depth') or 8),
-                background=self.background_for_analysis(),
-            )
-            return manager, self.configuration_token(), settings
-
-    def publish(self, token, frame_snapshot, result):
-        with self.lock:
-            if self.operation_lock.locked() or token != self.configuration_token():
-                return False
-            average = None
-            if self.state.get('average_enabled'):
-                size = self.state.get('average_window_size', 10)
-                if self.statistics.window_size != size:
-                    self.statistics.set_window_size(size)
-                average = self.statistics.add(
-                    (self.state.get('mgr'), frame_snapshot.token), result)
-            snapshot = AnalysisSnapshot(frame_snapshot, result, average, token)
-            self.state['_analysis_snapshot'] = snapshot
-            self.state['_latest_result'] = result
-            self.state['_latest_frame'] = frame_snapshot.frame
-            self.state['_average_snapshot'] = average
-            self.state['_analysis_error'] = None
-            self.state['_frame_count'] = self.state.get('_frame_count', 0) + 1
+    def superseded(self, session: CameraSession) -> bool:
+        """Called on the event loop after each uninterruptible recovery step."""
+        if (self.releasing(session) or self._queued('stop', session)
+                or self._queued('reconnect', session)):
             return True
+        return any(other is not session and other.phase == 'Standby'
+                   and self._queued('start', other) and not self.releasing(other)
+                   for other in self.sessions.values())
 
-    def latest_analysis(self):
-        with self.lock:
-            snapshot = self.state.get('_analysis_snapshot')
-            if (snapshot is None or self.operation_lock.locked()
-                    or snapshot.configuration_token != self.configuration_token()):
-                return None
-            return snapshot
+    @asynccontextmanager
+    async def operation(self, action: str, session: CameraSession | None, lease: Lease | None):
+        self._check(lease)
+        request = _Request(action, session, lease)
+        self._waiting.append(request)
+        try:
+            await self.operation_lock.acquire()
+        finally:
+            self._waiting.remove(request)
+        previous = self.preferences
+        try:
+            self._check(lease)
+            if action not in ('quit', 'disconnect', 'disconnect_all', 'stop') and self.releasing(session):
+                raise CameraError('Operation superseded by release')
+            if session and self.sessions.get(session.number) is not session and action != 'disconnect':
+                raise CameraError('Camera session has changed')
+            yield
+        finally:
+            self.operation_lock.release()
+            if previous is not self.preferences:
+                await self.flush_preferences()
 
-    def report_analysis_error(self, token, error):
-        with self.lock:
-            if token != self.configuration_token() or self.operation_lock.locked():
-                return False
-            self.state['_analysis_snapshot'] = None
-            self.state['_latest_result'] = None
-            self.state['_analysis_error'] = error
-            return True
+    async def scan(self) -> None:
+        self.devices, self.scan_errors = await run_io(
+            enumerate_all_devices_with_errors, allow_camera_open=False)
+        for backend, detail in self.scan_errors.items():
+            camera_log(f'{backend} scan failed: {detail}')
 
-    def clear_background(self):
-        with self.lock:
-            self.background_generation += 1
-            self.state['dark_frame'] = None
-            self.state['_background_snapshot'] = None
-            self.state['_background_geometry_error'] = False
-            self.state['_background_restored_from_cache'] = False
-            self.state['_background_stale_reasons'] = []
-            self.state['_bg_status_dirty'] = True
-            self.invalidate()
+    async def refresh(self, *, lease: Lease | None = None) -> None:
+        async with self.operation('refresh', None, lease):
+            if not self.demo:
+                await self.scan()
 
-    async def capture_background(self):
-        manager = self.state.get('mgr')
-        if manager is None or self.state.get('demo'):
-            return False
-        generation = self.background_generation
-        async with self.operation_lock:
-            if manager is not self.state.get('mgr') or generation != self.background_generation:
-                return False
-            token = self.configuration_token()
-            frame = await self.run_io(manager.capture_dark_frame, 10)
-            with self.lock:
-                if (frame is None or token != self.configuration_token()
-                        or generation != self.background_generation):
-                    return False
-                self.state['dark_frame'] = frame
-                self.state['_background_snapshot'] = self.make_background_snapshot(frame)
-                self.state['_background_stale_reasons'] = []
-                self.state['_background_geometry_error'] = False
-                self.state['_background_restored_from_cache'] = False
-                self.state['_bg_status_dirty'] = True
-                return True
+    def _remember(self, preferences: StartupPreferences) -> None:
+        if self.demo or (self.preferences == preferences and not self._unsaved):
+            return
+        self.preferences = preferences
+        self._unsaved = True
 
-    def apply_readback(self, configuration):
-        with self.lock:
-            state = self.state
-            status = configuration['status']
-            # Capture legacy provenance BEFORE replacing the ROI/settings.
-            self.background_for_analysis()
-            record = state.get('_background_snapshot')
-            for key, new, reason, captured in (
-                ('exposure_us', status.exposure_us, 'exposure change', 'exposure_us'),
-                # The legacy state key holds the backend's native control value.
-                ('gain_db', status.gain_value, 'gain change', 'gain'),
-                ('_pixel_format', status.pixel_format, 'pixel format change', 'pixel_format'),
-                ('_readout_config', configuration['current_readout'], 'readout change', 'readout'),
-            ):
-                comparison = repr(new) if captured == 'readout' else new
-                if record is not None and getattr(record, captured) != comparison:
-                    reasons = state.setdefault('_background_stale_reasons', [])
-                    if reason not in reasons:
-                        reasons.append(reason)
-                    state['_bg_status_dirty'] = True
-                state[key] = new
-            state['_roi'] = (status.offset_x, status.offset_y, status.width, status.height)
-            state['_bit_depth'] = (
-                status.bit_depth or (configuration['current_readout'] or {}).get('bit_depth') or 8
-            )
-            # Clamp before analysis can resume, including partial writes and camera switches.
-            self.set_threshold(state.get('threshold', 0.0))
-            state['_sensor_size'] = (status.sensor_width or status.width,
-                                     status.sensor_height or status.height)
-            state['_camera_profile'] = {
-                'roi': state['_roi'], 'pixel_format': status.pixel_format,
-                'bit_depth': state['_bit_depth'],
-                'readout_config': configuration['current_readout'],
-            }
-            state['_hardware_configuration'] = configuration
-            state['_hardware_revision'] = state.get('_hardware_revision', 0) + 1
-            self.background_for_analysis()
+    async def flush_preferences(self) -> None:
+        """Serialize disk writes independently of the SDK. The latest choice wins."""
+        async with self._preference_lock:
+            while self._unsaved:
+                choice = self.preferences
+                try:
+                    await run_io(choice.write, self.preferences_path)
+                except OSError as exc:
+                    camera_log(f'Cannot save startup preferences: {exc}')
+                    self.notify('Could not save startup preferences. See terminal.', 'warning')
+                    return
+                self._unsaved = self.preferences != choice
 
-    def retain_failed_stop(self, manager, error):
-        self.retained_manager = manager
-        self.state['connection_state'] = 'disconnected'
-        self.state['connection_error'] = str(error)
-        self.state['status_text'] = 'Camera stop failed; retry Reconnect. See terminal.'
-        self.invalidate()
+    async def set_restore(self, enabled: bool, *, lease: Lease | None = None) -> None:
+        async with self.operation('preference', None, lease):
+            self._remember(replace(self.preferences, restore_last_camera=enabled))
 
-    async def open_for_reconnect(self, generation: int, open_camera, device, snapshot):
-        """Own the transition until the new handle is ready or confirmed closed.
-
-        Manual selection and shutdown may supersede a blocked SDK call. Neither
-        may acquire the camera lock before the discarded handle has been closed.
-        The caller must adopt a returned configuration before its next await.
-        """
-        async with self.operation_lock:
-            if generation != self.state['_recovery_generation']:
-                return None
-            manager = self.state.get('mgr')
-            if manager is not None or self.retained_manager is not None:
-                self.state['mgr'] = None
-                await self.run_io(self.close_camera, manager)
-                if generation != self.state['_recovery_generation']:
-                    return None
-            result = await self.run_io(open_camera, device, snapshot)
-            if generation != self.state['_recovery_generation']:
-                await self.run_io(self.close_camera, result['manager'])
-                return None
-            return result
-
-    def close_camera(self, manager):
-        """Blocking; failed close keeps a strong reference and blocks new opens."""
-        manager = self.retained_manager or manager
-        if manager is None:
+    async def startup(self, requested: int | None) -> None:
+        if self.demo:
             return
         try:
-            manager.stop_streaming()
-            manager.close()
+            self.preferences = await run_io(StartupPreferences.read, self.preferences_path)
+        except (OSError, ValueError) as exc:
+            self.notify(f'Cannot read startup preferences. {exc}', 'warning')
+            camera_log(f'Invalid startup preferences: {exc}')
+        try:
+            await self.refresh()
+            device, active = startup_target(self.preferences, self.devices, requested)
+            if device is not None:
+                await self.connect(device, start=active, initialize=requested is not None)
         except Exception as exc:
-            self.retain_failed_stop(manager, exc)
-            raise CameraStopError(str(exc)) from exc
-        self.retained_manager = None
+            self.startup_error = str(exc)
+            self.notify(f'Camera startup failed. {exc}', 'negative')
+            camera_log(f'Camera startup failed: {exc}')
 
+    def conflicting_session(self, device: DeviceInfo,
+                            current: CameraSession | None = None) -> CameraSession | None:
+        """A failed identity check can leave a handle for a different physical device."""
+        for owner in self.sessions.values():
+            if owner is current or owner.device.backend != device.backend:
+                continue
+            if owner.unverified_handle or same_device(owner.device, device):
+                return owner
+        return None
 
-def get_camera_session(state):
-    session = state.get('_camera_session')
-    if session is None:
-        session = CameraSessionController(state)
-        state['_camera_session'] = session
-    return session
+    def _validate(self, device: DeviceInfo, current: CameraSession | None = None) -> None:
+        if self.demo or device not in self.devices:
+            raise CameraError('Camera selection changed. Refresh devices.')
+        if device.stable_id and sum(d.stable_id == device.stable_id for d in self.devices) > 1:
+            raise CameraIdentityError('Ambiguous camera identity. Refresh devices.')
+        owner = self.conflicting_session(device, current)
+        if owner is not None:
+            if owner.unverified_handle:
+                raise CameraError('Release the unverified handle before opening this backend again')
+            raise CameraError('Camera already owned or cannot be distinguished from an owned device')
 
+    async def connect(self, device: DeviceInfo, *, start: bool = False,
+                      initialize: bool = False, lease: Lease | None = None) -> CameraSession:
+        async with self.operation('connect', None, lease):
+            self._validate(device)
+            if start and self.sessions:
+                raise CameraError('Use Start to switch an existing source')
+            session = CameraSession(self._next_number, device)
+            self._next_number += 1
+            self.sessions[session.number] = session
+            try:
+                await self._open(session, device, initialize=initialize, start=start)
+            except Exception:
+                if session.manager is None:
+                    self.sessions.pop(session.number)
+                raise
+            self.startup_error = ''
+            self._remember(self.preferences.opened(session.device, start))
+            return session
 
-def valid_pixel_pitch(value):
-    try:
-        return value is not None and math.isfinite(float(value)) and float(value) > 0
-    except (TypeError, ValueError):
-        return False
+    async def _open(self, session: CameraSession, device: DeviceInfo, *,
+                    initialize: bool = False, start: bool = False, recovering: bool = False) -> None:
+        """Own even a partially opened handle until close is confirmed."""
+        if session.manager is not None:
+            raise CameraError('Previous handle has not been released')
+        self._validate(device, session)
+        session.phase, session.error = 'Opening', ''
+
+        def check_intent():
+            if self.releasing(session) or (recovering and start and self.superseded(session)):
+                raise CameraError('Open superseded by a newer request')
+
+        try:
+            manager = get_camera_class(device.backend)()
+            session.manager = manager
+            session.unverified_handle = True
+            actual = await run_io(open_verified, manager, device, initialize)
+            if recovering:
+                # A manual retry may use a PVCAM name to find the candidate.
+                # Only the original verified identity can authorize restoration.
+                session.device.verify_identity(actual.backend, actual.serial, actual.mac)
+            identity = actual.stable_id
+            if identity and any(d != device and d.stable_id == identity for d in self.devices):
+                raise CameraIdentityError('Ambiguous camera identity. Refresh devices.')
+            if self.conflicting_session(actual, session):
+                raise CameraError('Camera is already owned')
+            saved = None
+            from_cache = False
+            if identity and not initialize:
+                if session.config and session.identity == identity:
+                    saved = SavedCamera(session.config, session.image)
+                else:
+                    saved = self._cache.get(identity)
+                    from_cache = saved is not None
+            session.device = actual
+            session.unverified_handle = False
+            check_intent()
+            warnings = []
+            if saved:
+                warnings = await run_io(restore_configuration, manager, saved.config)
+            elif initialize:
+                await run_io(manager.reset_roi)
+            check_intent()
+            config = await run_io(read_camera_configuration, manager)
+            check_intent()
+            apply_connection(session, config, saved, warnings, from_cache=from_cache)
+            session.phase = 'Standby'
+            if start:
+                await self._start(session)
+                check_intent()
+            if device.backend == 'photometrics' and identity:
+                manager.remember_device_info(actual)
+                self.devices = [actual if d == device else d for d in self.devices]
+            if identity:
+                # The live session now owns the image state. Retaining the cache
+                # could pin a superseded full-resolution dark frame in memory.
+                self._cache.pop(identity, None)
+            else:
+                warnings.append('No verified camera identity. Automatic recovery and cache disabled.')
+            for message in warnings:
+                self.notify(message, 'warning')
+            camera_log(f'{session.phase}: {actual.model} {identity or "unidentified"}')
+        except Exception:
+            if session.phase != 'Stop failed':
+                await self._release(session)
+            raise
+
+    async def start(self, session: CameraSession, *, lease: Lease | None = None) -> None:
+        async with self.operation('start', session, lease):
+            if self.active is session:
+                return
+            if session.phase != 'Standby' or session.manager is None:
+                raise CameraError('Connect the target camera before starting')
+            choice = self.preferences
+            try:
+                for other in self.sessions.values():
+                    if other is session or not (other.recovery or other.desired_active):
+                        continue
+                    other.cancel()
+                    choice = choice.update_target(other.device, False)
+                    if other.manager is not None:
+                        await self._stop_driver(other)
+                    else:
+                        other.phase, other.error = 'Disconnected', 'Recovery cancelled by switch'
+                if self.releasing(session) or self._queued('stop', session):
+                    return
+                await self._start(session)
+                choice = choice.update_target(session.device, True)
+            finally:
+                # Filesystem delays must not sit between stopping one camera and
+                # starting the next. Persist the outgoing state even on failure.
+                self._remember(choice)
+
+    async def stop(self, session: CameraSession, *, lease: Lease | None = None) -> None:
+        async with self.operation('stop', session, lease):
+            session.cancel()
+            try:
+                if session.manager is None:
+                    session.phase, session.error = 'Disconnected', 'Recovery cancelled'
+                else:
+                    await self._stop_driver(session)
+            finally:
+                self._remember(self.preferences.update_target(session.device, False))
+
+    async def reconnect(self, session: CameraSession, *, lease: Lease | None = None) -> None:
+        """Explicit retry of a known session, including an unreleased handle."""
+        async with self.operation('reconnect', session, lease):
+            active = session.desired_active
+            session.cancel()
+            await self._release(session)
+            try:
+                await self.scan()
+                matches = matching_devices(self.devices, session.identity)
+                if session.device.camera_name and not matches:
+                    matches = [d for d in self.devices
+                               if d.backend == session.device.backend
+                               and (not d.stable_id or d.stable_id == session.identity)
+                               and d.camera_name == session.device.camera_name]
+                if len(matches) != 1 or not session.identity:
+                    raise CameraError('Original identity unavailable. Disconnect and select a camera.')
+                await self._open(session, matches[0], start=active, recovering=True)
+            except Exception as exc:
+                if session.manager is None:
+                    session.phase, session.error = 'Disconnected', str(exc)
+                raise
+            self._remember(self.preferences.opened(session.device, active))
+
+    async def _start(self, session: CameraSession) -> None:
+        if any(s.stop_required for s in self.sessions.values()):
+            raise CameraStopError('Confirm the previous camera has stopped before starting')
+        session.phase, session.error = 'Starting', ''
+        session.stop_required = True
+        try:
+            await run_io(session.manager.start_streaming)
+            if not session.manager.is_streaming:
+                raise CameraError('Driver did not start acquisition')
+        except Exception as exc:
+            await self._stop_driver(session)
+            session.phase, session.error = 'Standby', str(exc)
+            raise
+        session.phase, session.desired_active = 'Active', True
+        session.revision += 1
+        self.notify(self.measurements.select(session), 'warning')
+
+    async def _stop_driver(self, session: CameraSession, *, temporary=False) -> None:
+        if self.active is session and not temporary:
+            self.measurements.select(None)
+        if not session.stop_required:
+            return
+        session.phase = 'Stopping'
+        session.revision += 1
+        try:
+            await run_io(session.manager.stop_streaming)
+            health = session.manager.get_acquisition_health()
+            if health.is_streaming or health.thread_alive:
+                raise CameraStopError('Acquisition has not stopped')
+            session.manager.discard_latest_frame()
+        except Exception as exc:
+            if self.active is session:
+                self.measurements.select(None)
+            session.phase, session.error = 'Stop failed', str(exc)
+            session.desired_active = False
+            raise CameraStopError(f'Camera stop failed. {exc}') from exc
+        session.stop_required = False
+        session.phase, session.error = 'Standby', ''
+
+    async def _release(self, session: CameraSession) -> None:
+        if session.manager is not None:
+            await self._stop_driver(session)
+            try:
+                await run_io(session.manager.close)
+                if session.manager.is_open:
+                    raise CameraStopError('Driver still reports an open handle')
+            except Exception as exc:
+                session.phase = 'Release failed'
+                if session.unverified_handle:
+                    session.error = f'Handle identity unconfirmed. Retry Disconnect. {exc}'
+                    raise CameraStopError(session.error) from exc
+                session.error = str(exc)
+                raise CameraStopError(f'Handle retained for {session.identity}. {exc}') from exc
+            session.manager = None
+            session.unverified_handle = False
+        session.phase = 'Disconnected'
+
+    async def begin_recovery(self, session: CameraSession, reason: str) -> None:
+        await self._release(session)
+        session.phase, session.error = 'Recovering', reason
+
+    async def reopen(self, session: CameraSession, device: DeviceInfo) -> None:
+        await self._open(session, device, start=True, recovering=True)
+
+    async def _disconnect(self, session: CameraSession) -> None:
+        session.cancel()
+        await self._release(session)
+        if session.identity and session.config:
+            if sum(d.stable_id == session.identity for d in self.devices) <= 1:
+                self._cache[session.identity] = SavedCamera(session.config, replace(session.image))
+            else:
+                self._cache.pop(session.identity, None)
+        self.sessions.pop(session.number, None)
+
+    async def disconnect(self, session: CameraSession, *, lease: Lease | None = None) -> None:
+        async with self.operation('disconnect', session, lease):
+            if self.sessions.get(session.number) is not session:
+                return
+            try:
+                await self._disconnect(session)
+            finally:
+                self._remember(self.preferences.update_target(session.device, None))
+
+    async def disconnect_all(self, *, lease: Lease | None = None) -> None:
+        async with self.operation('disconnect_all', None, lease):
+            self._remember(replace(self.preferences, last_camera=None))
+            await self.release_all()
+
+    async def release_all(self) -> None:
+        """Caller holds the operation lock. Shutdown deliberately preserves preference."""
+        for session in self.sessions.values():
+            session.cancel()
+        failures = []
+        for session in list(self.sessions.values()):
+            try:
+                await self._disconnect(session)
+            except CameraStopError as exc:
+                failures.append(f'{session.identity}: {exc}')
+        if failures:
+            raise CameraStopError(' | '.join(failures))

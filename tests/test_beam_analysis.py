@@ -11,10 +11,10 @@ from beam_profiler.beam_analysis import (
     d4sigma_width,
 )
 from beam_profiler.measurement_statistics import RollingBeamStatistics
-from live_profiler_web import (
+from beam_profiler.image_rendering import make_svg_overlay
+from beam_profiler.presentation import (
     image_axis_angle_degrees,
     image_axis_angle_difference_degrees,
-    make_svg_overlay,
     measurement_warning_badge_content,
 )
 

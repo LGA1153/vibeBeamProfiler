@@ -11,6 +11,7 @@ Usage:
         enumerate_all_devices, enumerate_all_devices_with_errors)
 """
 
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -31,15 +32,15 @@ from .auto_exposure import (
 
 
 def _stable_camera_id(backend: str, serial: str, mac: str) -> str | None:
-    serial = serial.strip()
+    serial = (serial or "").strip()
     if serial and serial.upper() not in {"N/A", "UNKNOWN", "NONE"}:
         return f"{backend}:serial:{serial}"
 
-    mac = mac.strip().lower().replace("-", ":")
-    if mac and mac.upper() not in {"N/A", "UNKNOWN", "NONE"}:
+    mac = (mac or "").strip().lower().replace("-", ":")
+    if re.fullmatch(r"[0-9a-f]{12}|(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", mac):
         compact = mac.replace(":", "")
-        if compact and set(compact) != {"0"}:
-            return f"{backend}:mac:{mac}"
+        if compact not in {"0" * 12, "f" * 12}:
+            return f"{backend}:mac:{bytes.fromhex(compact).hex(':')}"
     return None
 
 
@@ -66,6 +67,7 @@ class DeviceInfo:
     manufacturer: str
     backend: str = ""
     camera_name: str = ""  # PVCAM selection key, not a physical identity
+    identity_hint: bool = False  # A cached name-to-serial mapping cannot authorize recovery.
 
     @property
     def stable_id(self) -> Optional[str]:
@@ -84,7 +86,7 @@ class DeviceInfo:
         if expected and observed != expected:
             print(f"[camera] identity mismatch: expected={expected}, observed={observed}",
                   flush=True)
-            raise CameraError("Camera identity changed or unavailable. Refresh devices.")
+            raise CameraIdentityError("Camera identity changed or unavailable. Refresh devices.")
 
     def summary(self) -> str:
         lines = [
@@ -228,6 +230,10 @@ class CameraNotAvailable(CameraError):
     """SDK not installed or no camera connected."""
 
 
+class CameraIdentityError(CameraError):
+    """Do not retry an open when the physical identity cannot be confirmed."""
+
+
 class CameraStopError(CameraError):
     """Acquisition termination was not confirmed; keep hardware ownership."""
 
@@ -274,6 +280,8 @@ class BaseCamera:
         self._opened: bool = False
         self._streaming: bool = False
         self._exit: bool = False
+        self._stop_error: str | None = None
+        self._driver_stopped = False
         self._roi_aligned: bool = False
         self._stream_started_time: Optional[float] = None
         self._last_frame_time: Optional[float] = None
@@ -375,12 +383,14 @@ class BaseCamera:
 
     def get_frame_snapshot(
         self, after_token: tuple[int, int] | None = None,
-        timeout: float = 0.0,
+        timeout: float = 0.0, *, copy: bool = True,
     ) -> FrameSnapshot | None:
         """Atomically read a new publication; unchanged polls never copy pixels.
 
         A condition (rather than the legacy single-consumer event) permits
         analysis and background capture to wait independently for fresh frames.
+        Read-only consumers can share the Python-owned publication. Drivers
+        replace it on every frame and never reuse the published array.
         """
         with self._frame_condition:
             def available():
@@ -390,15 +400,25 @@ class BaseCamera:
 
             if not self._frame_condition.wait_for(available, timeout=timeout):
                 return None
-            return FrameSnapshot(
-                frame=self._latest_frame.copy(),
-                metadata=dict(self._latest_frame_info or {}),
-                acquisition_generation=self._acquisition_generation,
-                sequence=self._publication_sequence,
-                timestamp=self._last_frame_time,
-            )
+            frame = self._latest_frame
+            metadata = dict(self._latest_frame_info or {})
+            generation, sequence = self._acquisition_generation, self._publication_sequence
+            timestamp = self._last_frame_time
+        if copy:
+            frame = frame.copy()
+        else:
+            frame = frame.view()
+            frame.setflags(write=False)
+        return FrameSnapshot(frame, metadata, generation, sequence, timestamp)
+
+    @property
+    def stop_error(self) -> str | None:
+        """Driver stop is independent of whether the Python worker exited."""
+        return self._stop_error
 
     def _check_start_allowed(self):
+        if self._stop_error:
+            raise CameraStopError(self._stop_error)
         if self._exit and self._thread is not None:
             raise CameraStopError('Previous acquisition stop is not confirmed; retry stop')
 
@@ -450,19 +470,28 @@ class BaseCamera:
                 consecutive_errors=self._consecutive_acquisition_errors,
             )
 
+    def _clear_frame_locked(self):
+        self._latest_frame = None
+        self._latest_frame_info = None
+        self._new_frame_event.clear()
+
+    def discard_latest_frame(self):
+        """Drop the stopped source's buffer without invalidating existing snapshots."""
+        with self._lock:
+            self._clear_frame_locked()
+
     def _mark_stream_started(self):
         """Reset frame/error health when a new acquisition starts."""
         with self._lock:
+            self._driver_stopped = False
             self._acquisition_generation += 1
             self._stream_started_time = time.monotonic()
             self._last_frame_time = None
             self._last_acquisition_error = None
             self._last_acquisition_error_time = None
             self._consecutive_acquisition_errors = 0
-            self._latest_frame = None
-            self._latest_frame_info = None
+            self._clear_frame_locked()
             self._frame_count = 0
-            self._new_frame_event.clear()
 
     def _publish_frame(self, frame: np.ndarray, info: dict,
                        frame_count: Optional[int] = None):
@@ -676,7 +705,7 @@ class BaseCamera:
         timeout = max(1.0, 2.0 * exposure_us / 1_000_000.0 + 1.0)
         total = None
         for _ in range(n_frames):
-            snapshot = self.get_frame_snapshot(token, timeout=timeout)
+            snapshot = self.get_frame_snapshot(token, timeout=timeout, copy=False)
             if snapshot is None or snapshot.acquisition_generation != token[0]:
                 return None
             token = snapshot.token

@@ -3,7 +3,7 @@ import unittest
 
 import numpy as np
 
-from live_profiler_web import (
+from beam_profiler.presentation import (
     _format_cursor_gray_value,
     _format_cursor_position_values,
     _map_display_image_position_to_raw_frame_pixel,

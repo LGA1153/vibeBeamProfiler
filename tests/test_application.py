@@ -1,0 +1,236 @@
+import asyncio
+from dataclasses import replace
+import tempfile
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+from beam_profiler.application import ProfilerApplication
+from beam_profiler.preferences import StartupPreferences
+from live_profiler_web import _build_argument_parser
+from tests.fake_camera import FakeBus, Gate, device
+
+
+class TestStartup(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.bus = FakeBus('A', 'B')
+        self.bus.install(self)
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.path = self.folder / 'user_settings.json'
+        self.choice = StartupPreferences().opened(self.bus.devices[1], True)
+
+    async def start(self, **kwargs):
+        app = ProfilerApplication(runtime_dir=self.folder, **kwargs)
+        self.addAsyncCleanup(app.shutdown)
+        await app.startup()
+        return app
+
+    def test_cli_zero_is_not_an_omitted_index(self):
+        parser = _build_argument_parser()
+        self.assertIsNone(parser.parse_args([]).camera)
+        self.assertEqual(parser.parse_args(['--camera', '0']).camera, 0)
+
+    async def test_first_use_scan_and_rescan_do_not_open_handles(self):
+        app = await self.start()
+        self.assertIsNone(app.cameras.active)
+        self.assertEqual(len(app.cameras.devices), 2)
+        for _ in range(4):
+            await app.cameras.refresh()
+        self.bus.devices.clear()
+        await app.cameras.refresh()
+        self.assertFalse(app.cameras.devices)
+        self.assertFalse(self.path.exists())
+        self.assertEqual(self.bus.events, [('', 'init')])
+        self.assertEqual(self.bus.scans, 6)
+
+    async def test_demo_does_not_even_initialize_an_sdk_or_change_preferences(self):
+        self.choice.write(self.path)
+        before = self.path.read_bytes()
+        app = await self.start(demo=True, camera=0)
+        await app.cameras.refresh()
+        await app.cameras.set_restore(False)
+        await app.shutdown()
+        self.assertEqual(self.bus.scans, 0)
+        self.assertFalse(self.bus.events)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    async def test_explicit_camera_wins_and_shutdown_preserves_active_target(self):
+        replace(self.choice, restore_last_camera=False).write(self.path)
+        app = await self.start(camera=0)
+        self.assertEqual(app.cameras.active.device.serial, 'A')
+        self.assertEqual(app.cameras.active.config.status.exposure_us, 10000)
+        self.assertTrue(await app.shutdown())
+        self.assertTrue(await app.shutdown())
+        self.assertEqual(self.bus.events.count(('A', 'close')), 1)
+        self.assertEqual(self.bus.events.count(('', 'finalize')), 1)
+        prefs = StartupPreferences.read(self.path)
+        self.assertFalse(prefs.restore_last_camera)
+        self.assertTrue(prefs.last_camera.active)
+        self.assertEqual(prefs.last_camera.identity, 'fake:serial:A')
+        app = await self.start()
+        self.assertEqual(app.cameras.held_count, 0)
+
+    async def test_invalid_explicit_camera_stays_idle_without_falling_back(self):
+        self.choice.write(self.path)
+        for index in (5, -1):
+            app = await self.start(camera=index)
+            self.assertIn('not found', app.cameras.startup_error)
+            self.assertEqual(app.cameras.held_count, 0)
+            await app.shutdown()
+        self.assertEqual(self.bus.peak_handles, 0)
+        self.assertEqual(StartupPreferences.read(self.path), self.choice)
+
+    async def test_damaged_incomplete_or_invalid_records_are_idle(self):
+        for data in ('', '{', '[]', '{"restore_last_camera":1}', '{"restore_last_camera":true,'
+                     '"last_camera":{"backend":"fake","identity":"fake:index:1","active":true}}',
+                     '{"restore_last_camera":true,"last_camera":42}'):
+            with self.subTest(data=data):
+                self.path.write_text(data)
+                app = await self.start()
+                self.assertFalse(app.cameras.sessions)
+                self.assertTrue(app.cameras.notifications)
+                await app.shutdown()
+                self.assertEqual(self.path.read_text(), data)
+        self.assertEqual(self.bus.peak_handles, 0)
+
+    async def test_automatic_restore_never_uses_missing_duplicated_or_cached_identity(self):
+        self.choice.write(self.path)
+        for devices in ([], [device('A')], [device('')], [device('B'), device('B', 1)],
+                        [replace(device('B'), identity_hint=True)]):
+            self.bus.devices = devices
+            app = await self.start()
+            self.assertTrue(app.cameras.startup_error)
+            self.assertFalse(app.cameras.sessions)
+            await app.shutdown()
+        self.assertEqual(self.bus.peak_handles, 0)
+
+    async def test_failed_open_readback_or_start_is_cleaned_up_and_not_replaced(self):
+        self.choice.write(self.path)
+        for action in ('open', 'read', 'start'):
+            self.bus.failures = {('B', action)}
+            app = await self.start()
+            self.assertIn(action, app.cameras.startup_error)
+            self.assertFalse(self.bus.opened)
+            self.assertFalse(app.cameras.sessions)
+            await app.shutdown()
+        self.assertNotIn(('A', 'open'), self.bus.events)
+        self.assertEqual(StartupPreferences.read(self.path), self.choice)
+
+    async def test_close_failure_retains_ownership_and_blocks_sdk_cleanup_until_retry(self):
+        self.bus.failures = {('A', 'start'), ('A', 'close')}
+        app = await self.start(camera=0)
+        self.assertEqual(app.cameras.held_count, 1)
+        self.assertIn('retained', app.cameras.startup_error)
+        self.assertFalse(await app.shutdown())
+        self.assertNotIn(('', 'finalize'), self.bus.events)
+        self.bus.failures.clear()
+        self.assertTrue(await app.shutdown())
+        self.assertFalse(self.bus.opened)
+
+    async def test_restore_standby_and_active_after_reorder(self):
+        self.bus.devices = [device('B'), device('A', 1)]
+        for active in (False, True):
+            StartupPreferences().opened(self.bus.devices[0], active).write(self.path)
+            app = await self.start()
+            self.assertEqual(app.cameras.held_count, 1)
+            self.assertEqual(len(self.bus.streaming), int(active))
+            self.assertEqual(self.bus.events.count(('B', 'start')), int(active))
+            self.assertEqual(self.bus.events.count(('A', 'open')), 0)
+            self.assertEqual(app.cameras.active is not None, active)
+            await app.shutdown()
+            self.assertEqual(StartupPreferences.read(self.path).last_camera.active, active)
+
+    async def test_manual_disconnect_and_disconnect_all_clear_target(self):
+        for all_devices in (False, True):
+            app = await self.start(camera=1)
+            if all_devices:
+                await app.cameras.disconnect_all()
+            else:
+                await app.cameras.disconnect(app.cameras.active)
+            self.assertIsNone(StartupPreferences.read(self.path).last_camera)
+            await app.shutdown()
+            app = await self.start()
+            self.assertFalse(app.cameras.sessions)
+            await app.shutdown()
+
+    async def test_monitor_recovers_before_first_page_and_ignores_standby(self):
+        app = await self.start(camera=0)
+        source = app.cameras.active
+        previous = source.manager
+        previous.worker_alive = False
+        self.bus.devices = [device('B'), device('A', 1)]
+        async with asyncio.timeout(5):
+            while source.manager is previous or app.cameras.active is None:
+                await asyncio.sleep(.025)
+        self.assertFalse(previous.is_open)
+        self.assertEqual(source.device.index, 1)
+        self.assertEqual(self.bus.peak_handles, 1)
+        self.assertEqual(self.bus.events.count(('A', 'open')), 2)
+        await app.shutdown()
+        self.choice.opened(self.bus.devices[1], False).write(self.path)
+        app = await self.start()
+        for _ in range(3):
+            app.cameras.recovery.check()
+        self.assertFalse(app.cameras.recovery.tasks)
+        self.assertIsNone(app.cameras.measurements.analysis_job())
+
+    async def test_disconnect_invalidates_a_blocked_recovery_open(self):
+        app = await self.start(camera=0)
+        source = app.cameras.active
+        source.manager.worker_alive = False
+        gate = self.bus.gates['A', 'open'] = Gate()
+        app.cameras.recovery.check()
+        try:
+            self.assertTrue(await asyncio.to_thread(gate.entered.wait, 3))
+            disconnect = asyncio.create_task(app.cameras.disconnect(source))
+            await asyncio.sleep(0)
+        finally:
+            gate.release.set()
+        await disconnect
+        await app.cameras.recovery.finish()
+        self.assertFalse(self.bus.opened)
+        self.assertFalse(app.cameras.sessions)
+        self.assertEqual(self.bus.events.count(('A', 'start')), 1)
+        self.assertEqual(self.bus.events.count(('A', 'close')), 2)
+
+    async def test_disconnect_during_retry_wait_does_not_open_again(self):
+        app = await self.start(camera=0)
+        source = app.cameras.active
+        source.manager.worker_alive = False
+        self.bus.devices = []
+        app.cameras.recovery.check()
+        async with asyncio.timeout(2):
+            while self.bus.scans < 2:
+                await asyncio.sleep(.005)
+        await app.cameras.disconnect_all()
+        self.bus.devices = [device('A')]
+        async with asyncio.timeout(1):
+            await app.cameras.recovery.finish()
+        self.assertEqual(self.bus.events.count(('A', 'open')), 1)
+        self.assertFalse(self.bus.opened)
+
+
+    async def test_transient_windows_replace_denial_cannot_resurrect_disconnected_camera(self):
+        app = await self.start(camera=1)
+        replace_file = Path.replace
+        calls = []
+
+        def deny_once(source, target):
+            calls.append(target)
+            if len(calls) == 1:
+                raise PermissionError('sharing violation')
+            return replace_file(source, target)
+
+        with patch.object(Path, 'replace', deny_once):
+            await app.cameras.disconnect_all()
+        self.assertEqual(calls, [self.path, self.path])
+        self.assertIsNone(StartupPreferences.read(self.path).last_camera)
+        self.assertFalse(list(self.folder.glob('*.tmp')))
+
+    async def test_persistent_save_failure_warns_and_is_retried_before_shutdown(self):
+        app = await self.start(camera=1)
+        with patch.object(StartupPreferences, 'write', side_effect=PermissionError('busy')):
+            await app.cameras.stop(app.cameras.active)
+        self.assertEqual(app.cameras.notifications[-1][1], 'warning')
+        await app.shutdown()
+        self.assertFalse(StartupPreferences.read(self.path).last_camera.active)

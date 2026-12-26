@@ -1,7 +1,6 @@
 import asyncio
-import threading
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import numpy as np
 
@@ -11,24 +10,19 @@ from beam_profiler._camera_base import (
     AutoExposureResult,
     AutoExposureStatus,
     BaseCamera,
-    CameraStatus,
+    CameraError,
     DeviceInfo,
     enumerate_all_devices,
     enumerate_all_devices_with_errors,
 )
-from live_profiler_web import (
-    RECONNECT_ATTEMPT_DELAYS,
-    acquisition_fault_reason,
-    camera_background_snapshot_compatible,
-    camera_reference_snapshot_compatible,
-    camera_snapshot_compatible,
-    camera_state_restore_warning,
-    camera_stale_timeout,
-    find_device_by_stable_id,
-    unique_device_stable_id,
-    auto_exposure_notification,
-    build_app,
+from beam_profiler.camera_recovery import (
+    RECONNECT_ATTEMPT_DELAYS, acquisition_fault_reason, camera_stale_timeout,
 )
+from beam_profiler.application_state import Reference
+from beam_profiler.preferences import matching_devices
+from beam_profiler.presentation import auto_exposure_notification
+from tests.test_camera_commands import SessionTest
+from tests.fake_camera import device
 
 
 def make_device(index=0, serial='SERIAL-1', mac='N/A', backend='fake'):
@@ -104,28 +98,31 @@ class TestDeviceIdentity(unittest.TestCase):
         first = make_device(index=0)
         moved = make_device(index=7)
         self.assertEqual(first.stable_id, moved.stable_id)
-        self.assertIs(find_device_by_stable_id([moved], first.stable_id), moved)
+        self.assertEqual(matching_devices([moved], first.stable_id), [moved])
 
     def test_mac_is_used_when_serial_is_missing(self):
         device = make_device(serial='', mac='AA-BB-CC-DD-EE-FF')
         self.assertEqual(device.stable_id, 'fake:mac:aa:bb:cc:dd:ee:ff')
+        self.assertEqual(device.stable_id, make_device(serial='', mac='aabbccddeeff').stable_id)
+
+    def test_placeholder_and_malformed_addresses_are_not_identities(self):
+        for mac in ('00:00:00:00:00:00', 'ff:ff:ff:ff:ff:ff', 'invalid', 'aa:bb', '12:34:56:78:90:xy'):
+            with self.subTest(mac=mac):
+                self.assertIsNone(make_device(serial='Unknown', mac=mac).stable_id)
 
     def test_missing_or_duplicate_identity_is_not_auto_selected(self):
         unidentified = make_device(serial='', mac='N/A')
         self.assertIsNone(unidentified.stable_id)
-        self.assertIsNone(unique_device_stable_id([unidentified], unidentified))
+        self.assertFalse(matching_devices([unidentified], None))
         duplicate_a = make_device(index=0)
         duplicate_b = make_device(index=1)
-        self.assertIsNone(find_device_by_stable_id(
-            [duplicate_a, duplicate_b], duplicate_a.stable_id))
-        self.assertIsNone(unique_device_stable_id(
-            [duplicate_a, duplicate_b], duplicate_a))
+        self.assertEqual(len(matching_devices(
+            [duplicate_a, duplicate_b], duplicate_a.stable_id)), 2)
 
     def test_unique_identity_is_safe_for_per_camera_state(self):
         device = make_device()
         self.assertEqual(
-            unique_device_stable_id([device], device),
-            device.stable_id,
+            matching_devices([device], device.stable_id), [device],
         )
 
 
@@ -215,637 +212,132 @@ class TestRecoveryPolicy(unittest.TestCase):
         self.assertEqual(
             RECONNECT_ATTEMPT_DELAYS, (0.0, 5.0, 15.0, 30.0, 60.0))
 
-    def test_image_dependent_state_requires_matching_configuration(self):
-        status = CameraStatus(
-            offset_x=10, offset_y=20, width=100, height=80,
-            pixel_format='Mono16', bit_depth=16,
-        )
-        snapshot = {
-            'roi': (10, 20, 100, 80),
-            'pixel_format': 'Mono16',
-            'bit_depth': 16,
-            'dark_frame': np.zeros((80, 100), dtype=np.float32),
-        }
-        self.assertTrue(camera_snapshot_compatible(snapshot, status))
-        snapshot['roi'] = (0, 0, 100, 80)
-        self.assertFalse(camera_snapshot_compatible(snapshot, status))
 
-    def test_reference_and_background_compatibility_are_independent(self):
-        status = CameraStatus(
-            offset_x=10, offset_y=20, width=100, height=80,
-            pixel_format='Mono16', bit_depth=16,
-        )
-        snapshot = {
-            'roi': (10, 20, 100, 80),
-            'pixel_format': 'Mono16',
-            'bit_depth': 16,
-            'dark_frame': np.zeros((80, 100), dtype=np.float32),
-        }
-        self.assertTrue(
-            camera_reference_snapshot_compatible(snapshot, status))
-        self.assertTrue(
-            camera_background_snapshot_compatible(snapshot, status))
-
-        different_format = CameraStatus(
-            offset_x=10, offset_y=20, width=100, height=80,
-            pixel_format='Mono8', bit_depth=8,
-        )
-        self.assertTrue(
-            camera_reference_snapshot_compatible(snapshot, different_format))
-        self.assertFalse(
-            camera_background_snapshot_compatible(snapshot, different_format))
-
-        different_roi = CameraStatus(
-            offset_x=0, offset_y=0, width=100, height=80,
-            pixel_format='Mono16', bit_depth=16,
-        )
-        self.assertFalse(
-            camera_reference_snapshot_compatible(snapshot, different_roi))
-        self.assertFalse(
-            camera_background_snapshot_compatible(snapshot, different_roi))
-
-    def test_cached_camera_warning_describes_restore_and_clearing(self):
-        warning = camera_state_restore_warning(
-            ['background'], ['alignment reference'])
-        self.assertIn("Restored this camera's background", warning)
-        self.assertIn('assumes the optical setup', warning)
-        self.assertIn(
-            "Cleared this camera's incompatible alignment reference",
-            warning,
-        )
-        self.assertEqual(camera_state_restore_warning([], []), '')
-
-
-class TestGuiReconnect(unittest.TestCase):
-    def test_reordered_open_cannot_restore_settings_to_another_camera(self):
-        devices = [make_device(i, serial) for i, serial in enumerate(('A', 'B'))]
-        calls = Mock()
-
-        class ReorderedBackend(BaseCamera):
-            @staticmethod
-            def is_sdk_available():
-                return True
-
-            @staticmethod
-            def enumerate_devices():
-                return devices
-
-            def open(self, device_index=0):
-                self.serial = ('B', 'A')[device_index]
-                self._opened = True
-                calls.open(self.serial)
-
-            def get_status(self):
-                return CameraStatus(backend='fake', device_serial=self.serial)
-
-            def stop_streaming(self):
-                self._streaming = False
-
-            def close(self):
-                self._opened = False
-                calls.close(self.serial)
-
-            set_exposure = calls.set_exposure
-            set_gain = calls.set_gain
-            set_roi = calls.set_roi
-            reset_roi = calls.reset_roi
-            start_streaming = calls.start_streaming
-
-        state = dict(mgr=None, demo=False, camera_index=0, _devices=devices,
-                     _current_device_id=devices[0].stable_id,
-                     _current_device_info=devices[0], _roi=(0, 0, 64, 48))
-        build_app(shared=state)
-        self.addCleanup(state['_camera_session'].analysis.stop)
-
-        async def exercise():
-            old = ReorderedBackend()
-            old.serial = 'A'
-            old._opened = True
-            state.update(mgr=old, connection_state='connected')
-            state['_check_camera_health']()
-            await state['_recovery_task']
-            self.assertEqual(state['connection_state'], 'disconnected')
-            self.assertIsNone(state['mgr'])
-            self.assertEqual(state['_current_device_id'], devices[0].stable_id)
-            calls.open.assert_called_once_with('B')
-            calls.close.assert_called_with('B')
-            await state['_reconnect'](devices[0])
-            self.assertEqual(state['connection_state'], 'disconnected')
-            self.assertIsNone(state['mgr'])
-            self.assertEqual(calls.open.call_count, 2)
-            calls.set_exposure.assert_not_called()
-            calls.set_gain.assert_not_called()
-            calls.set_roi.assert_not_called()
-            calls.reset_roi.assert_not_called()
-            calls.start_streaming.assert_not_called()
-
-        with patch.dict(_camera_base._BACKEND_REGISTRY, {'fake': ReorderedBackend}, clear=True), \
-                patch('live_profiler_web.RECONNECT_ATTEMPT_DELAYS', (0.0,)), \
-                patch('live_profiler_web._camera_log'):
-            asyncio.run(exercise())
-
-    def test_auto_exposure_and_reconnect_operations_are_coordinated(self):
-        device = make_device(backend='fake-ui')
-
-        class FakeCamera(BaseCamera):
-            original_available = True
-            auto_exposure_started = threading.Event()
-            auto_exposure_release = threading.Event()
-
-            @staticmethod
-            def is_sdk_available():
-                return True
-
-            @staticmethod
-            def enumerate_devices():
-                serial = ('SERIAL-1' if FakeCamera.original_available
-                          else 'OTHER-CAMERA')
-                return [make_device(serial=serial, backend='')]
-
-            def __init__(self):
-                super().__init__()
-                self.roi = (0, 0, 64, 48)
-                self.exposure = 10_000.0
-                self.gain = 0.0
-
-            def open(self, device_index=0, exposure_us=None, gain=None):
-                self._opened = True
-
-            def close(self):
-                self.stop_streaming()
-                self._opened = False
-
-            def start_streaming(self):
-                self._streaming = True
-                self._mark_stream_started()
-                self._thread = AliveThread()
-
-            def stop_streaming(self):
-                self._streaming = False
-                self._thread = None
-
-            def reset_roi(self):
-                self.roi = (0, 0, 64, 48)
-                return self.roi
-
-            def set_roi(self, x, y, width, height):
-                self.roi = (x, y, width, height)
-                return self.roi
-
-            def get_roi(self):
-                x, y, width, height = self.roi
-                return {'offset_x': x, 'offset_y': y,
-                        'width': width, 'height': height}
-
-            def get_sensor_size(self):
-                return 64, 48
-
-            def set_exposure(self, value):
-                self.exposure = value
-                return self.exposure
-
-            def get_exposure(self):
-                return self.exposure
-
-            def set_gain(self, value):
-                self.gain = value
-
-            def get_gain(self):
-                return self.gain
-
-            def get_exposure_limits(self):
-                return 10.0, 500_000.0
-
-            def get_gain_info(self):
-                return {'value': self.gain, 'min': 0, 'max': 30,
-                        'step': 0.1, 'label': 'Gain', 'unit': 'dB'}
-
-            def auto_exposure(self, target_pct=0.9):
-                was_streaming = self._streaming
-                if was_streaming:
-                    self.stop_streaming()
-                FakeCamera.auto_exposure_started.set()
-                try:
-                    if not FakeCamera.auto_exposure_release.wait(timeout=5.0):
-                        raise TimeoutError('test did not release auto exposure')
-                    self.exposure = 12_345.0
-                    return AutoExposureResult(
-                        status=AutoExposureStatus.CONVERGED,
-                        exposure_us=self.exposure,
-                        peak_value=230.0,
-                        max_value=255.0,
-                        iterations=2,
-                    )
-                finally:
-                    if was_streaming:
-                        self.start_streaming()
-
-            def get_status(self):
-                x, y, width, height = self.roi
-                return CameraStatus(
-                    device_model='Test Camera', device_serial='SERIAL-1',
-                    sensor_width=64, sensor_height=48,
-                    width=width, height=height, offset_x=x, offset_y=y,
-                    exposure_us=self.exposure, gain_db=self.gain,
-                    pixel_format='Mono8', bit_depth=8, transport='USB3',
-                    backend='fake-ui', is_connected=self._opened,
-                    is_streaming=self._streaming,
-                )
-
-            def get_supported_pixel_formats(self):
-                return [{'value': 0, 'symbolic': 'Mono8'}]
-
-            def set_pixel_format(self, _value):
-                return True
-
-            def get_supported_readout_configs(self):
-                return []
-
-            def get_readout_config(self):
-                return {}
-
-        shared = {
-            'mgr': None,
-            'demo': False,
-            'camera_index': 0,
-            '_devices': [device],
-            '_current_device_id': device.stable_id,
-            '_current_device_info': device,
-            'connection_state': 'disconnected',
-            'status_text': 'Disconnected',
-            '_panel_measured': False,
-            '_cleanup_done': False,
-        }
-        with patch.dict(_camera_base._BACKEND_REGISTRY,
-                        {'fake-ui': FakeCamera}, clear=True):
-            build_app(demo=False, shared=shared)
-            async def exercise_reconnects():
-                await shared['_reconnect']()
-                self.assertEqual(shared['connection_state'], 'connected')
-                self.assertIsInstance(shared['mgr'], FakeCamera)
-                first_manager = shared['mgr']
-                shared['dark_frame'] = np.zeros(
-                    (48, 64),
-                    dtype=np.float32,
-                )
-
-                auto_exposure_task = asyncio.create_task(
-                    shared['_auto_expose']())
-                for _ in range(100):
-                    if FakeCamera.auto_exposure_started.is_set():
-                        break
-                    await asyncio.sleep(0.01)
-                self.assertTrue(FakeCamera.auto_exposure_started.is_set())
-                self.assertFalse(first_manager.is_streaming)
-                self.assertTrue(shared['_camera_operation_lock'].locked())
-                self.assertFalse(shared['_camera_controls_enabled'])
-                shared['_check_camera_health']()
-                recovery_task = shared.get('_recovery_task')
-                self.assertTrue(
-                    recovery_task is None or recovery_task.done())
-                self.assertIs(shared['mgr'], first_manager)
-                FakeCamera.auto_exposure_release.set()
-                await auto_exposure_task
-                self.assertIs(shared['mgr'], first_manager)
-                self.assertTrue(first_manager.is_streaming)
-                self.assertEqual(shared['exposure_us'], 12_345.0)
-                self.assertTrue(shared['_camera_controls_enabled'])
-                self.assertEqual(
-                    shared['_background_stale_reasons'],
-                    ['exposure change'],
-                )
-
-                background = np.zeros((48, 64), dtype=np.float32)
-                reference = {'_manual': False, 'centroid_x': 10,
-                             'centroid_y': 12}
-                shared['dark_frame'] = background
-                shared['_snap'] = reference
-                for _ in range(3):
-                    first_manager._record_acquisition_error('device disconnected')
-                shared['_check_camera_health']()
-                await shared['_recovery_task']
-                self.assertIsNot(shared['mgr'], first_manager)
-                self.assertIs(shared['dark_frame'], background)
-                self.assertEqual(
-                    shared['_background_stale_reasons'],
-                    ['exposure change'],
-                )
-                self.assertEqual(shared['_snap'], reference)
-
-                FakeCamera.original_available = False
-                recovered_manager = shared['mgr']
-                for _ in range(3):
-                    recovered_manager._record_acquisition_error(
-                        'device disconnected again')
-                with patch('live_profiler_web.RECONNECT_ATTEMPT_DELAYS',
-                           (0.0, 0.0, 0.0, 0.0, 0.0)):
-                    shared['_check_camera_health']()
-                    await shared['_recovery_task']
-                self.assertEqual(shared['connection_state'], 'disconnected')
-                self.assertIsNone(shared['mgr'])
-                self.assertEqual(shared['_current_device_id'], device.stable_id)
-
-            with patch('live_profiler_web._camera_log') as camera_log:
-                asyncio.run(exercise_reconnects())
-            messages = [call.args[0] for call in camera_log.call_args_list]
-            self.assertTrue(any('fault detected' in msg for msg in messages))
-            self.assertTrue(any('attempt 5/5' in msg for msg in messages))
-            self.assertEqual(shared['_current_device_id'], device.stable_id)
-            shared['_running'] = False
-            if shared['mgr'] is not None:
-                shared['mgr'].close()
-
-    def test_manual_switch_restores_each_camera_own_cached_state(self):
-        devices = [
-            make_device(index=0, serial='SERIAL-A', backend='fake-switch'),
-            make_device(index=1, serial='SERIAL-B', backend='fake-switch'),
-            make_device(index=2, serial='SERIAL-C', backend='fake-switch'),
-        ]
-
-        class FakeSwitchCamera(BaseCamera):
-            failed_indices = set()
-            rejected_pixel_format_indices = set()
-            instances = []
-
-            @staticmethod
-            def is_sdk_available():
-                return True
-
-            @staticmethod
-            def enumerate_devices():
-                return [
-                    make_device(
-                        index=device.index,
-                        serial=device.serial,
-                        backend='',
-                    )
-                    for device in devices
-                ]
-
-            def __init__(self):
-                super().__init__()
-                self.device_index = None
-                self.roi = (0, 0, 64, 48)
-                self.exposure = 20_000.0
-                self.gain = 2.0
-                self.restore_calls = []
-                FakeSwitchCamera.instances.append(self)
-
-            def open(self, device_index=0, exposure_us=None, gain=None):
-                if device_index in FakeSwitchCamera.failed_indices:
-                    raise RuntimeError(f'camera {device_index} unavailable')
-                self.device_index = device_index
-                self.exposure = 20_000.0 + device_index
-                self.gain = 2.0 + device_index
-                self._opened = True
-
-            def close(self):
-                self.stop_streaming()
-                self._opened = False
-
-            def start_streaming(self):
-                self._streaming = True
-                self._mark_stream_started()
-                self._thread = AliveThread()
-
-            def stop_streaming(self):
-                self._streaming = False
-                self._thread = None
-
-            def reset_roi(self):
-                self.restore_calls.append('reset_roi')
-                self.roi = (0, 0, 64, 48)
-                return self.roi
-
-            def set_roi(self, x, y, width, height):
-                self.restore_calls.append('set_roi')
-                self.roi = (x, y, width, height)
-                return self.roi
-
-            def get_roi(self):
-                x, y, width, height = self.roi
-                return {
-                    'offset_x': x, 'offset_y': y,
-                    'width': width, 'height': height,
-                }
-
-            def get_sensor_size(self):
-                return 64, 48
-
-            def set_exposure(self, value):
-                self.restore_calls.append('set_exposure')
-                self.exposure = value
-
-            def get_exposure(self):
-                return self.exposure
-
-            def set_gain(self, value):
-                self.restore_calls.append('set_gain')
-                self.gain = value
-
-            def get_gain(self):
-                return self.gain
-
-            def get_exposure_limits(self):
-                return 10.0, 500_000.0
-
-            def get_gain_info(self):
-                return {
-                    'value': self.gain, 'min': 0, 'max': 30,
-                    'step': 0.1, 'label': 'Gain', 'unit': 'dB',
-                }
-
-            def get_status(self):
-                x, y, width, height = self.roi
-                mono16 = self.device_index == 2
-                return CameraStatus(
-                    device_model=f'Test Camera {self.device_index}',
-                    device_serial=f'SERIAL-{chr(ord("A") + self.device_index)}',
-                    sensor_width=64, sensor_height=48,
-                    width=width, height=height, offset_x=x, offset_y=y,
-                    exposure_us=self.exposure, gain_db=self.gain,
-                    pixel_format='Mono16' if mono16 else 'Mono8',
-                    bit_depth=16 if mono16 else 8,
-                    transport='USB3', backend='fake-switch',
-                    is_connected=self._opened, is_streaming=self._streaming,
-                )
-
-            def get_supported_pixel_formats(self):
-                symbolic = 'Mono16' if self.device_index == 2 else 'Mono8'
-                return [{'value': 0, 'symbolic': symbolic}]
-
-            def set_pixel_format(self, _value):
-                self.restore_calls.append('set_pixel_format')
-                if (self.device_index in
-                        FakeSwitchCamera.rejected_pixel_format_indices):
-                    raise RuntimeError('pixel format restore rejected')
-                return True
-
-            def get_supported_readout_configs(self):
-                return []
-
-            def get_readout_config(self):
-                return {'port': 0, 'speed_index': 0, 'gain_index': 0}
-
-            def set_readout_config(self, **_kwargs):
-                self.restore_calls.append('set_readout_config')
-
-        shared = {
-            'mgr': None,
-            'demo': False,
-            'camera_index': 0,
-            '_devices': devices,
-            '_current_device_id': devices[0].stable_id,
-            '_current_device_info': devices[0],
-            'connection_state': 'disconnected',
-            'status_text': 'Disconnected',
-            '_panel_measured': False,
-            '_cleanup_done': False,
-        }
-        with patch.dict(
-                _camera_base._BACKEND_REGISTRY,
-                {'fake-switch': FakeSwitchCamera}, clear=True):
-            build_app(demo=False, shared=shared)
-
-            async def exercise_switches():
-                await shared['_reconnect']()
-                self.assertEqual(
-                    shared['_current_device_id'], devices[0].stable_id)
-
-                background_a = np.zeros((48, 64), dtype=np.float32)
-                reference_a = {
-                    '_manual': False,
-                    'centroid_x': 10,
-                    'centroid_y': 12,
-                }
-                shared['dark_frame'] = background_a
-                shared['_snap'] = reference_a
-
-                FakeSwitchCamera.failed_indices.add(1)
-                await shared['_reconnect'](devices[1])
-                self.assertEqual(shared['connection_state'], 'disconnected')
-                self.assertEqual(
-                    shared['_current_device_id'], devices[0].stable_id)
-                self.assertIs(shared['dark_frame'], background_a)
-                self.assertEqual(shared['_snap'], reference_a)
-
-                FakeSwitchCamera.failed_indices.clear()
-                await shared['_reconnect'](devices[1])
-                first_b_manager = shared['mgr']
-                self.assertEqual(
-                    shared['_current_device_id'], devices[1].stable_id)
-                self.assertIsNone(shared['dark_frame'])
-                self.assertIsNone(shared['_snap'])
-                self.assertFalse(shared['_background_restored_from_cache'])
-                snapshots = shared['_camera_snapshots_by_stable_id']
-                self.assertIs(
-                    snapshots[devices[0].stable_id]['dark_frame'],
-                    background_a,
-                )
-                self.assertIn('reset_roi', first_b_manager.restore_calls)
-                self.assertNotIn('set_roi', first_b_manager.restore_calls)
-                self.assertNotIn('set_pixel_format',
-                                 first_b_manager.restore_calls)
-                self.assertNotIn('set_readout_config',
-                                 first_b_manager.restore_calls)
-                self.assertNotIn('set_exposure',
-                                 first_b_manager.restore_calls)
-                self.assertNotIn('set_gain', first_b_manager.restore_calls)
-
-                background_b = np.ones((48, 64), dtype=np.float32)
-                reference_b = {
-                    '_manual': False,
-                    'centroid_x': 20,
-                    'centroid_y': 22,
-                }
-                shared['dark_frame'] = background_b
-                shared['_snap'] = reference_b
-
-                await shared['_reconnect'](devices[0])
-                restored_a_manager = shared['mgr']
-                self.assertEqual(
-                    shared['_current_device_id'], devices[0].stable_id)
-                self.assertIs(shared['dark_frame'], background_a)
-                self.assertEqual(shared['_snap'], reference_a)
-                self.assertTrue(shared['_background_restored_from_cache'])
-                for operation in (
-                        'set_roi', 'set_pixel_format',
-                        'set_readout_config', 'set_exposure', 'set_gain'):
-                    self.assertIn(
-                        operation, restored_a_manager.restore_calls)
-
-                await shared['_reconnect'](devices[1])
-                restored_b_manager = shared['mgr']
-                self.assertEqual(
-                    shared['_current_device_id'], devices[1].stable_id)
-                self.assertIs(shared['dark_frame'], background_b)
-                self.assertEqual(shared['_snap'], reference_b)
-                self.assertTrue(shared['_background_restored_from_cache'])
-                for operation in (
-                        'set_roi', 'set_pixel_format',
-                        'set_readout_config', 'set_exposure', 'set_gain'):
-                    self.assertIn(
-                        operation, restored_b_manager.restore_calls)
-
-                await shared['_reconnect'](devices[2])
-                self.assertEqual(
-                    shared['_current_device_id'], devices[2].stable_id)
-                self.assertIsNone(shared['dark_frame'])
-                self.assertIsNone(shared['_snap'])
-                self.assertFalse(shared['_background_restored_from_cache'])
-                snapshots = shared['_camera_snapshots_by_stable_id']
-                self.assertIs(
-                    snapshots[devices[0].stable_id]['dark_frame'],
-                    background_a,
-                )
-                self.assertIs(
-                    snapshots[devices[1].stable_id]['dark_frame'],
-                    background_b,
-                )
-
-                background_c = np.full((48, 64), 2.0, dtype=np.float32)
-                reference_c = {
-                    '_manual': False,
-                    'centroid_x': 30,
-                    'centroid_y': 32,
-                }
-                shared['dark_frame'] = background_c
-                shared['_snap'] = reference_c
-                await shared['_reconnect'](devices[1])
-                FakeSwitchCamera.rejected_pixel_format_indices.add(2)
-                await shared['_reconnect'](devices[2])
-                self.assertIsNone(shared['dark_frame'])
-                self.assertEqual(shared['_snap'], reference_c)
-                self.assertFalse(shared['_background_restored_from_cache'])
-                cached_c = shared['_camera_snapshots_by_stable_id'][
-                    devices[2].stable_id
-                ]
-                self.assertIsNone(cached_c['dark_frame'])
-                self.assertEqual(cached_c['snap'], reference_c)
-
-            with patch('live_profiler_web._camera_log') as camera_log:
-                asyncio.run(exercise_switches())
-            messages = [call.args[0] for call in camera_log.call_args_list]
-            self.assertTrue(any(
-                'target=fake-switch:serial:SERIAL-A' in message and
-                'restored=background, alignment reference' in message
-                for message in messages
-            ))
-            self.assertTrue(any(
-                'target=fake-switch:serial:SERIAL-B' in message and
-                'restored=background, alignment reference' in message
-                for message in messages
-            ))
-            self.assertTrue(any(
-                'target=fake-switch:serial:SERIAL-C' in message and
-                'restored=alignment reference' in message and
-                'cleared=background' in message
-                for message in messages
-            ))
-            shared['_running'] = False
-            if shared['mgr'] is not None:
-                shared['mgr'].close()
-
-
-if __name__ == '__main__':
-    unittest.main()
+    def test_standby_has_no_stream_fault(self):
+        camera = BaseCamera()
+        camera._opened = True
+        self.assertIsNone(acquisition_fault_reason(camera.get_acquisition_health(), 10000,
+                                                  expected_active=False))
+
+
+class TestHeadlessRecovery(SessionTest):
+    async def recover(self, source):
+        source.manager.worker_alive = False
+        self.cameras.recovery.check()
+        task = source.recovery
+        self.assertIsNotNone(task)
+        self.cameras.recovery.check()
+        self.assertIs(source.recovery, task)
+        async with asyncio.timeout(3):
+            await task
+        self.assertIsNone(source.recovery)
+
+    async def test_manual_retry_retains_failure_detail_and_never_picks_another_camera(self):
+        s = await self.cameras.connect(self.a, start=True)
+        self.bus.devices = [device('B')]
+        with self.assertRaisesRegex(CameraError, 'identity unavailable'):
+            await self.cameras.reconnect(s)
+        self.assertEqual(s.phase, 'Disconnected')
+        self.assertIn('identity unavailable', s.error)
+        self.assertIsNone(s.manager)
+        self.assertNotIn(('B', 'open'), self.bus.events)
+        self.bus.devices = [self.a]
+        await self.cameras.reconnect(s)
+        self.assertEqual(s.phase, 'Standby')
+        self.assertFalse(s.error)
+
+    async def test_retry_exhaustion_then_reconnect_manual(self):
+        s = await self.cameras.connect(self.a, start=True)
+        self.cameras.recovery.delays = (0.,) * 5
+        self.bus.devices.clear()
+        with patch('beam_profiler.camera_recovery.camera_log') as log:
+            await self.recover(s)
+        self.assertEqual(self.bus.scans, 6)
+        self.assertIn('5/5', str(log.call_args_list))
+        self.assertIn('exhausted', s.error)
+        self.assertEqual(s.phase, 'Disconnected')
+        self.assertIsNone(s.manager)
+        self.bus.devices = [self.a, self.b]
+        await self.cameras.reconnect(s)
+        self.assertEqual(s.phase, 'Standby')
+        await self.cameras.start(s)
+        self.assertIs(self.cameras.active, s)
+
+    async def test_duplicate_identity_stops_at_first_scan_without_open(self):
+        s = await self.cameras.connect(self.a, start=True)
+        self.bus.devices = [self.a, device('A', 1)]
+        await self.recover(s)
+        self.assertIn('Ambiguous', s.error)
+        self.assertEqual(self.bus.scans, 2)
+        self.assertEqual(self.bus.events.count(('A', 'open')), 1)
+        self.assertFalse(self.bus.opened)
+
+    async def test_no_original_identity_never_reopens_even_if_model_matches(self):
+        self.bus.devices = [device('')]
+        await self.cameras.refresh()
+        s = await self.cameras.connect(self.bus.devices[0], start=True)
+        self.bus.devices = [self.a]
+        await self.recover(s)
+        self.assertFalse(self.bus.opened)
+        self.assertIn('stable', s.error)
+        self.assertNotIn(('A', 'open'), self.bus.events)
+
+    async def test_reordered_handle_cannot_restore_settings_to_another_camera(self):
+        s = await self.cameras.connect(self.a, start=True)
+        self.cameras.recovery.delays = (0.,) * 2
+        original = self.driver.open
+
+        def reorder(camera, device_index=0, **kwargs):
+            self.bus.devices = [device('B'), device('A', 1)]
+            original(camera, 0)
+
+        self.bus.events.clear()
+        with patch.object(self.driver, 'open', reorder):
+            await self.recover(s)
+        self.assertIsNone(s.manager)
+        self.assertEqual([event for serial, event in self.bus.events if serial == 'B'],
+                         ['open', 'read', 'close'])
+        self.assertIn('identity', s.error)
+        self.assertIsNone(self.cameras.active)
+
+    async def test_recovery_restores_parameters_and_image_state_without_new_startup_choice(self):
+        a = await self.cameras.connect(self.a, start=True)
+        await self.controls.set_exposure(a, 12345)
+        await self.controls.set_gain(a, 3)
+        await self.controls.set_roi(a, 20, 15, 16, 12)
+        await self.capture(a, 6)
+        a.image.reference = Reference(4, 8)
+        await self.cameras.connect(self.b)
+        pref = self.cameras.preferences
+        original = a.manager
+        await self.recover(a)
+        self.assertIsNot(a.manager, original)
+        self.assertEqual(a.config.roi, (12, 9, 16, 12))
+        self.assertEqual(a.config.status.exposure_us, 12345)
+        self.assertEqual(a.config.status.gain_value, 3)
+        self.assertEqual(a.image.reference, Reference(4, 8))
+        self.assertEqual(a.dark_frame.mean(), 6)
+        self.assertEqual(self.cameras.preferences, pref)
+
+    async def test_failed_restore_clears_only_incompatible_image_state(self):
+        a = await self.cameras.connect(self.a, start=True)
+        await self.capture(a)
+        a.image.reference = Reference(3, 7)
+        self.bus.failures.add(('A', 'format'))
+        await self.recover(a)
+        self.assertIsNone(a.image.background)
+        self.assertTrue(any('Cleared incompatible background' in t for t, _ in self.cameras.notifications))
+        self.assertIsNotNone(a.image.reference)
+        self.bus.failures = {('A', 'roi')}
+        await self.recover(a)
+        self.assertIsNone(a.image.reference)
+
+    async def test_release_failure_preserves_exact_handle_and_stops_attempts(self):
+        a = await self.cameras.connect(self.a, start=True)
+        handle = a.manager
+        self.bus.failures.add(('A', 'close'))
+        await self.recover(a)
+        self.assertEqual(a.phase, 'Release failed')
+        self.assertIs(a.manager, handle)
+        self.assertEqual(self.bus.events.count(('A', 'open')), 1)
+        self.assertEqual(self.bus.scans, 1)

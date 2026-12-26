@@ -80,8 +80,7 @@ class TestPortCommandLine(unittest.TestCase):
     def test_explicit_conflict_exits_before_ui_or_camera_startup(self, available):
         with patch.object(sys, 'argv', ['live_profiler_web.py', '--port', '9000']), \
                 patch('nicegui.ui.run') as run_ui, \
-                patch.object(live_profiler_web,
-                             'enumerate_all_devices_with_errors') as enumerate_devices, \
+                patch('beam_profiler.camera_session.enumerate_all_devices_with_errors') as enumerate_devices, \
                 contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit) as exc:
                 live_profiler_web.main()
