@@ -771,11 +771,11 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                     device_select.value = _device_label(selected)
                 refresh_button = ui.button(
                     'Refresh', icon='refresh',
-                    on_click=lambda: state.get('_refresh_devices', lambda: None)(),
+                    on_click=lambda: _refresh_devices(),
                 ).props('dense')
                 reconnect_button = ui.button(
                     'Reconnect', icon='link',
-                    on_click=lambda: state.get('_reconnect', lambda: None)(),
+                    on_click=lambda: reconnect(),
                 ).props('dense')
                 badge_state = state['connection_state']
                 badge_text = {
@@ -795,7 +795,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 elif device_select.value is None:
                     reconnect_button.disable()
                 ui.button(icon='settings',
-                           on_click=lambda: state.get('_toggle_settings', lambda: None)()
+                           on_click=lambda: _toggle_settings()
                            ).props('dense').tooltip('Settings')
                 ui.button('Quit', icon='power_settings_new', color='negative',
                            on_click=lambda: state.get('_quit', lambda: None)()
@@ -1110,12 +1110,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                         on_click=_reset_average_statistics,
                     ).props('flat dense')
 
-    _settings_visible = False
     def _toggle_settings():
-        nonlocal _settings_visible
-        _settings_visible = not _settings_visible
-        settings_panel.set_visibility(_settings_visible)
-    state['_toggle_settings'] = _toggle_settings
+        settings_panel.set_visibility(not settings_panel.visible)
 
     # ====== Main content: left-right splitter ======
     with ui.splitter(value=state.get('_splitter_pct', 65)).classes('w-full') as splitter:
@@ -1870,6 +1866,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
     def _update_device_options(devices, preserve_id=None):
         if getattr(page_client, '_deleted', False):
             return
+        page_seen['devices'] = devices
         device_map.clear()
         labels = []
         for device in devices:
@@ -1927,11 +1924,9 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                     _notify('No cameras found', type='warning')
             return devices, errors
         finally:
-            if notify_user:
+            if notify_user and not getattr(page_client, '_deleted', False):
                 refresh_button.props(remove='loading')
                 refresh_button.enable()
-
-    state['_refresh_devices'] = _refresh_devices
 
     def _make_reconnect_snapshot():
         profile = dict(state.get('_camera_profile', {}))
@@ -2063,12 +2058,23 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             ref_y_input.value = None
 
     page_seen = {'hardware': -1, 'connection': None, 'units': None,
+                 'devices': state['_devices'], 'manager': state.get('mgr'),
                  'notification': session.notification_sequence, 'reference': None}
 
     def _sync_page_camera_controls():
         if getattr(page_client, '_deleted', False):
             return
         state_name = state.get('connection_state', 'disconnected')
+        if not state['demo']:
+            # A scan preserves each page's pending selection by identity. A
+            # successful switch must identify the active camera on every page.
+            manager = state.get('mgr')
+            if manager is not None and manager is not page_seen['manager']:
+                _update_device_options(state['_devices'], state.get('_current_device_id'))
+            elif state['_devices'] is not page_seen['devices']:
+                pending = device_map.get(device_select.value)
+                _update_device_options(state['_devices'], pending.stable_id if pending else None)
+            page_seen['manager'] = manager
         enabled = state_name == 'connected' and not operation_lock.locked()
         connection = (state_name, enabled, state.get('connection_error'))
         if connection != page_seen['connection']:
@@ -2150,7 +2156,6 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         _set_connection_state('connected', text)
         session.invalidate()
         _sync_page_camera_controls()
-        _update_device_options(state.get('_devices', []), device.stable_id)
         print(f'Camera ready: {status.device_model} S/N:{status.device_serial} '
               f'{status.width}x{status.height} {status.pixel_format} {status.transport}')
         if result['warnings']:
@@ -2270,9 +2275,10 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 'disconnected', str(exc),
                 f'Connection failed: {exc}', 'negative')
         finally:
-            reconnect_button.props(remove='loading')
-            if device_select.value in device_map:
-                reconnect_button.enable()
+            if not getattr(page_client, '_deleted', False):
+                reconnect_button.props(remove='loading')
+                if device_select.value in device_map:
+                    reconnect_button.enable()
 
     state['_reconnect'] = reconnect
 

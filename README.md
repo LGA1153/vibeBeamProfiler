@@ -249,7 +249,9 @@ coordinates, normalized to `[0°, 180°)`.
 **Header bar:** Camera selector (brand, index, serial) + Refresh · Reconnect · connection status · Settings toggle · Quit
 
 - **Refresh** rescans every installed camera backend without interrupting a healthy stream. Enumeration failures are reported separately from an empty device list.
-- MVS checks the selected serial or MAC again before applying settings.
+- Each tab has its own Settings panel and pending camera selection. **Reconnect**
+  uses the selection in the tab you clicked. A successful switch updates all tabs.
+  MVS checks the selected serial or MAC again before applying settings.
   While a camera is open, PVCAM lists names without opening additional handles.
   On connection it checks the name and reads the serial before restoring saved state.
   If a handle cannot be released, the app keeps it and blocks new opens until release succeeds.

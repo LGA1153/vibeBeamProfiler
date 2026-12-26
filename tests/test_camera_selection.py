@@ -84,6 +84,15 @@ class TestCameraSelection(unittest.IsolatedAsyncioTestCase):
                       if isinstance(element, ui.timer) and element.callback.__name__ == 'update_loop')
         return selector, callbacks, update
 
+    async def test_buttons_use_clicked_page_and_other_pages_observe_switch(self):
+        first, buttons, _ = self.build_page()
+        second, _, update_second = self.build_page()
+        first.value = web._device_label(self.devices[1])
+        await buttons['Reconnect']()
+        self.assertEqual(self.state['mgr'].serial, 'B')
+        update_second()
+        self.assertEqual(second.value, first.value)
+
     async def test_incomplete_readback_closes_manager_before_adoption(self):
         self.build_page()
         camera = SelectionCamera()
@@ -114,6 +123,18 @@ class TestCameraSelection(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(probe.is_open)
         self.assertIsNone(self.session.retained_manager)
         self.assertEqual(self.state['mgr'].serial, 'B')
+
+    async def test_refresh_preserves_each_pages_pending_selection(self):
+        first, buttons, _ = self.build_page()
+        second, _, update_second = self.build_page()
+        first.value = web._device_label(self.devices[1])
+        devices = SelectionCamera.enumerate_devices()
+        devices[0].index, devices[1].index = 1, 0
+        with patch.object(web, 'enumerate_all_devices_with_errors', return_value=(devices, {})):
+            await buttons['Refresh']()
+        self.assertEqual(first.value, web._device_label(devices[1]))
+        update_second()
+        self.assertEqual(second.value, web._device_label(devices[0]))
 
     async def test_superseded_auto_open_closes_before_manual_open(self):
         self.build_page()
