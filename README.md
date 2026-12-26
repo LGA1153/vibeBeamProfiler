@@ -89,6 +89,9 @@ and are not hidden by the documentation.
 
 - A camera frame is a 2D array of ADC counts. Supported MVS monochrome formats
   preserve their native count values and enter the application as `float32`.
+  This includes legacy `Mono10Packed` and `Mono12Packed`. Earlier versions
+  mixed bits between adjacent pixels in these formats. Recheck measurements
+  made with those versions before comparing them with new results.
 - Non-monochrome MVS formats use a best-effort SDK conversion to Mono8. Bayer
   sampling and wavelength-dependent color response are not calibrated. Converted
   frames show a `COLOR: mono` badge with a sampling/spectral-response warning.

@@ -173,29 +173,20 @@ def buffer_to_numpy(p_buf_addr, width: int, height: int,
         arr = np.frombuffer(buf.contents, dtype=np.uint16).reshape(height, width)
         return arr.astype(np.float32)
 
-    if en_pixel_type == PIXEL_TYPE_MONO10_PACKED:
-        # 3 bytes = 2 pixels
+    if en_pixel_type in (PIXEL_TYPE_MONO10_PACKED, PIXEL_TYPE_MONO12_PACKED):
+        # Legacy GigE Vision Packed (distinct from Mono10p/Mono12p). Bytes
+        # 0 and 2 are the high bytes. The middle byte holds pixel 0's low
+        # bits at bit 0 and pixel 1's at bit 4, with padding in Mono10Packed.
+        if width % 2:
+            raise ValueError("Packed monochrome rows require pairs of pixels")
+        low_bits = 2 if en_pixel_type == PIXEL_TYPE_MONO10_PACKED else 4
+        mask = (1 << low_bits) - 1
         n_bytes = width * height * 3 // 2
-        raw = ctypes.string_at(p_buf_addr, n_bytes)
-        arr = np.frombuffer(raw, dtype=np.uint8)
-        # Unpack: 3 bytes → 2 x 10-bit pixels
-        even = (arr[0::3].astype(np.uint16) << 2) | (arr[1::3] >> 6)
-        odd = ((arr[1::3].astype(np.uint16) & 0x3F) << 4) | (arr[2::3] >> 4)
+        buf = ctypes.cast(p_buf_addr, ctypes.POINTER(ctypes.c_ubyte * n_bytes))
+        first, middle, second = np.frombuffer(buf.contents, dtype=np.uint8).reshape(-1, 3).T
         out = np.empty(width * height, dtype=np.uint16)
-        out[0::2] = even
-        out[1::2] = odd
-        return out.reshape(height, width).astype(np.float32)
-
-    if en_pixel_type == PIXEL_TYPE_MONO12_PACKED:
-        # 3 bytes = 2 pixels
-        n_bytes = width * height * 3 // 2
-        raw = ctypes.string_at(p_buf_addr, n_bytes)
-        arr = np.frombuffer(raw, dtype=np.uint8)
-        even = (arr[0::3].astype(np.uint16) << 4) | (arr[1::3] >> 4)
-        odd = ((arr[1::3].astype(np.uint16) & 0x0F) << 8) | arr[2::3]
-        out = np.empty(width * height, dtype=np.uint16)
-        out[0::2] = even
-        out[1::2] = odd
+        out[0::2] = (first.astype(np.uint16) << low_bits) | (middle & mask)
+        out[1::2] = (second.astype(np.uint16) << low_bits) | ((middle >> 4) & mask)
         return out.reshape(height, width).astype(np.float32)
 
     # Fallback: treat as 8-bit

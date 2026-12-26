@@ -85,6 +85,8 @@ python live_profiler_web.py --native
 
 - 相机帧是二维 ADC counts 数组。受支持的 MVS 单色格式会保留原生计数值，
   并以 `float32` 进入程序。
+  其中包括旧式打包格式 `Mono10Packed` 和 `Mono12Packed`。旧版程序解码这两种格式时
+  会混用相邻像素的位。用旧版测得的数据与新结果比较前，请先复核。
 - 非单色 MVS 格式由 SDK 以 best-effort 方式转换为 Mono8。程序未标定 Bayer
   采样及随波长变化的颜色响应；转换后的帧显示 `COLOR: mono` 标记，提示采样和光谱响应可能影响结果。
 - `x` 是图像列，`y` 是图像行，当前 ROI 的左上角像素是局部坐标 `(0, 0)`。

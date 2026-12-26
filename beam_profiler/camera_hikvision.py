@@ -35,7 +35,6 @@ import numpy as np
 from ._camera_base import (BaseCamera, DeviceInfo, CameraStatus,
                            CameraError, CameraNotAvailable, register_backend)
 from .utils import (
-    PIXEL_TYPE_MONO8,
     buffer_to_numpy,
     is_hb_format,
     is_mono_format,
@@ -1003,6 +1002,8 @@ class HikvisionCamera(BaseCamera):
         en_src = fi.enPixelType
         src_data = st_frame.pBufAddr
         src_len = fi.nFrameLen
+        if not src_data or not src_len:
+            return None
 
         if is_hb_format(en_src):
             dbuf = (c_ubyte * (w * h * 3))()
@@ -1018,7 +1019,12 @@ class HikvisionCamera(BaseCamera):
             src_len = sd.nDstBufLen
             en_src = sd.enDstPixelType
 
-        if is_mono_format(en_src) or en_src == PIXEL_TYPE_MONO8:
+        if is_mono_format(en_src):
+            # ctypes pointers do not carry a length. Reject truncated rows
+            # before exposing either native or HB-decoded memory to NumPy.
+            storage_bits = (en_src >> 16) & 0xFF
+            if src_len * 8 < w * h * storage_bits:
+                return None
             return buffer_to_numpy(src_data, w, h, en_src)
 
         dbuf = (c_ubyte * (w * h))()
