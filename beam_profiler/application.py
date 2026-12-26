@@ -19,7 +19,7 @@ class ProfilerApplication:
                  runtime_dir: Path | None = None):
         self.requested_camera = camera
         self.cameras = CameraSessionController(runtime_dir or RUNTIME_DIR, demo=demo)
-        self._drivers = []
+        self.drivers: dict[str, type] = {}
         self._monitor: asyncio.Task | None = None
         self._stop = asyncio.Event()
         self._shutdown_lock = asyncio.Lock()
@@ -35,7 +35,7 @@ class ProfilerApplication:
                 driver = get_camera_class(backend)
                 try:
                     await run_io(driver.init_sdk)
-                    self._drivers.append(driver)
+                    self.drivers[backend] = driver
                 except Exception as exc:
                     camera_log(f'{backend} initialization failed: {exc}')
                     self.cameras.notify(f'{backend} initialization failed. {exc}', 'warning')
@@ -55,7 +55,7 @@ class ProfilerApplication:
                 except Exception as exc:
                     camera_log(f'Health check failed: {exc}')
 
-    async def shutdown(self, *, lease: Lease | None = None) -> bool:
+    async def shutdown(self, *, lease: Lease | None = None, console: bool = False) -> bool:
         """Wait for native work, attempt every release, finalize only on full success."""
         cameras = self.cameras
         if lease is not None:
@@ -63,12 +63,12 @@ class ProfilerApplication:
         async with self._shutdown_lock:
             if self.closed:
                 return True
-            if lease is None:
+            if lease is None and not console:
                 cameras.shutting_down = True
                 operation = cameras.operation_lock
             else:
                 # Register a pending Quit so a blocked recovery cannot restart
-                # acquisition. A takeover invalidates the queued page request.
+                # acquisition. A takeover invalidates only a queued page request.
                 operation = cameras.operation('quit', None, lease)
             async with operation:
                 cameras.shutting_down = True
@@ -77,7 +77,7 @@ class ProfilerApplication:
                 except Exception as exc:
                     camera_log(f'Shutdown incomplete. SDK remains initialized: {exc}')
                     cameras.notify(f'Quit failed. {exc}. Retry Disconnect All or Quit.', 'negative')
-                    if lease is not None:
+                    if lease is not None or console:
                         cameras.shutting_down = False
                     return False
             await cameras.flush_preferences()
@@ -86,11 +86,11 @@ class ProfilerApplication:
                 await self._monitor
             await cameras.recovery.finish()
             await run_io(cameras.measurements.analysis.stop, timeout=None)
-            for driver in self._drivers:
+            for driver in self.drivers.values():
                 try:
                     await run_io(driver.finalize_sdk)
                 except Exception as exc:
                     camera_log(f'SDK finalization failed: {exc}')
-            self._drivers.clear()
+            self.drivers.clear()
             self.closed = True
             return True

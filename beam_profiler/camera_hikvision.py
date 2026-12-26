@@ -12,6 +12,7 @@ Provides:
 """
 
 import ctypes
+import logging
 import os
 import platform
 import sys
@@ -87,6 +88,10 @@ try:
     _MVS_AVAILABLE = True
 except ImportError:
     _MVS_AVAILABLE = False
+except OSError as exc:
+    # MvImport loads MvCameraControl.dll during import, even before discovery.
+    _MVS_AVAILABLE = False
+    logging.getLogger(__name__).warning('MVS unavailable. Check the runtime DLLs and PATH. %s', exc)
 
 # Device type constants
 MV_GIGE_DEVICE = 0x00000001

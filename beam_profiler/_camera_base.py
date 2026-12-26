@@ -11,6 +11,7 @@ Usage:
         enumerate_all_devices, enumerate_all_devices_with_errors)
 """
 
+import logging
 import re
 import threading
 import time
@@ -84,8 +85,8 @@ class DeviceInfo:
         expected = self.stable_id
         observed = _stable_camera_id(backend, serial or "", mac or "")
         if expected and observed != expected:
-            print(f"[camera] identity mismatch: expected={expected}, observed={observed}",
-                  flush=True)
+            logging.getLogger(__name__).warning(
+                'Identity mismatch: expected=%s, observed=%s', expected, observed)
             raise CameraIdentityError("Camera identity changed or unavailable. Refresh devices.")
 
     def summary(self) -> str:
@@ -378,6 +379,12 @@ class BaseCamera:
     def frame_count(self) -> int:
         with self._lock:
             return self._frame_count
+
+    @property
+    def frame_progress(self) -> tuple[int, int, float | None]:
+        """Read publication counters without querying the SDK or retaining pixels."""
+        with self._lock:
+            return self._acquisition_generation, self._publication_sequence, self._last_frame_time
 
     # ---- frame access (default impls — may override) ----------------
 

@@ -13,22 +13,33 @@ PCIe sCMOS (PVCAM/PyVCAM)
 
 [中文说明](README_zh.md)
 
-## Prerequisites
+## Starting on Windows
 
-### Python environment
+### Using the portable ZIP
 
-This project uses **uv** for dependency management (Python 3.12):
+1. **Extract the entire Windows x64 ZIP** to a writable folder. Keep `app/` next to the EXE.
+2. Double-click **`VibeBeamProfiler.exe`**. The browser opens automatically and the terminal shows the server status. Python, uv and an internet connection are unnecessary on the receiving machine.
+3. To try synthetic data without a camera, open PowerShell in that folder and run `.\VibeBeamProfiler.exe --demo`. Install the appropriate vendor drivers for real hardware.
 
-```
-uv sync
-```
+If the browser closes, press **O** in the original terminal to reopen the running server.
+Use **Quit** in the browser or **Q** in the dashboard and keep the terminal open until the app exits.
 
-All dependencies are locked in `uv.lock` for reproducible installs across lab members.
-Run the app with `.venv\Scripts\python live_profiler_web.py`.
+### From source
+
+Double-click **`VibeBeamProfiler.cmd`** on Windows. The launcher uses the project's
+`.venv\Scripts\python.exe` if present. Otherwise it uses an installed copy of uv
+to run `uv run --locked`. The first run from source may need internet access.
+Run `uv sync --locked` in the project root after dependency changes.
+
+Development uses Python 3.12 with `pyproject.toml` and `uv.lock`.
+Both `python live_profiler_web.py` and `uv run live_profiler_web.py` remain supported.
 
 ### Camera SDKs (install only what you need)
 
 Install the SDK for each camera family you use. Demo and idle mode work without a camera SDK.
+If the console lists a backend as unavailable, check its driver and runtime.
+Hikvision MVS requires both the Python bindings and the 64-bit runtime DLLs.
+After installation, launch from a new terminal to pick up the updated \`PATH\`.
 
 #### Hikvision (MVS SDK)
 
@@ -42,11 +53,14 @@ No additional Python package needed (the MVS Python bindings ship with the SDK).
 #### Teledyne Photometrics (PVCAM)
 
 1. Install the [PVCAM driver](https://www.teledynevisionsolutions.com/products/pvcam-sdk-amp-driver/)
-2. PyVCAM is already included in `pyproject.toml` — installed automatically by `uv sync`
+2. PyVCAM ships in the portable ZIP. For a source checkout, uv installs it.
 
 The PVCAM runtime DLLs are bundled with the driver; no environment variable needed.
 
 ## Quick start
+
+The examples assume an activated project environment. Replace `python live_profiler_web.py`
+with `.\VibeBeamProfiler.cmd` or `.\VibeBeamProfiler.exe` to use the same options with either launcher.
 
 ```
 # Browser mode. Restore the last camera or stay idle.
@@ -61,15 +75,26 @@ python live_profiler_web.py --demo
 # Use a specific server port
 python live_profiler_web.py --port 8090
 
-# Native desktop window instead of browser
+# Start the server and open the browser later
+python live_profiler_web.py --no-browser
+
+# Plain log output
+python live_profiler_web.py --no-tui
+
+# Native window, requires a separate pywebview installation
 python live_profiler_web.py --native
+
+# Check the version and options
+python live_profiler_web.py --version
+python live_profiler_web.py --help
 ```
 
-Open the URL printed in the terminal (typically `http://localhost:8080`). If
+The terminal displays the local URL (typically `http://127.0.0.1:8080`). If
 port 8080 is busy, browser mode automatically tries ports 8081 through 8179.
 An explicitly specified `--port` is used strictly and reports an error if it
 is already occupied. Native mode continues to choose an available port
-automatically unless `--port` is specified.
+automatically unless `--port` is specified. The locked environment and the
+portable ZIP omit optional pywebview. Browser mode is the default.
 
 On first use, select a device in **Available**, click **Connect**, then click
 **Start**. In subsequent sessions, **Settings → Camera → Restore last camera at
@@ -87,6 +112,44 @@ starts that device. A failed selection never falls back to index 0.
 `--demo` takes precedence over both, skips hardware discovery and leaves
 real-camera preferences untouched. Startup never loads an SDK snapshot,
 background or reference from disk.
+
+### Status console and logs
+
+The interactive Windows dashboard updates once per second. **Web UI** shows whether a
+page has control. **Acquisition** counts new frames published by the current source.
+**Analysis** counts results accepted for the current configuration. Each row shows
+the rate per second and the time since the last update. Rates reset on a source switch.
+`Idle` means there is no active source. `Waiting` means the first update is pending.
+The dashboard never scans for or opens cameras.
+
+| Key | Action |
+| --- | --- |
+| **O** | Open the running server on its actual port. Take over manually if another page has control. |
+| **L** | Open `runtime/logs/` to inspect past events in a text editor. |
+| **Q** | Request a clean shutdown. If release fails, the handle is retained. Check the connection and retry. |
+
+The panel shows up to six recent events. Redirected input or output, unsupported
+terminals, windows smaller than 58 columns by 17 lines and `--no-tui` use plain
+logs without dashboard shortcuts. Logs are written asynchronously to
+`runtime/logs/profiler-<port>.log` or `profiler-native.log` for an automatic native port.
+Each file rolls at about 10 MiB with up to five backups. If the writer falls behind
+and the queue fills, the app skips records and reports the count. Logs can include
+device identifiers. Review them before sharing.
+
+### Building the Windows x64 ZIP
+
+On a Windows x64 development machine with uv, run this from the project root
+
+```powershell
+uv run --locked --managed-python --python 3.12 tools/build_windows.py
+```
+
+The script prepares a separate temporary environment with `uv sync --locked`,
+uses uv-managed CPython and the Windows launcher bundled with its pip,
+checks the EXE version and module imports, then creates
+`dist/VibeBeamProfiler-<version>-windows-x64.zip`. Distribute that ZIP.
+It excludes the project's `.venv/`, `runtime/`, camera settings and vendor SDKs.
+On launch, the extracted app creates its own `runtime/` beside the EXE.
 
 ## Beam metrics
 
@@ -313,7 +376,7 @@ Readouts appear only after a new frame has been analyzed.
   cleanup. Retry **Stop**, **Disconnect** or **Disconnect All** after
   checking the connection. If identity verification and release both fail,
   the app blocks further opens on that backend until the unverified handle
-  is released. The terminal includes driver and retry details.
+  is released. The runtime logs include driver and retry details.
 - Each verified camera has separate in-memory settings, pixel pitch, background
   and reference. Reopening it in the same process attempts to restore compatible
   state. Check the optical setup when you see `Bg: ON (restored)`. Incompatible
@@ -355,7 +418,7 @@ current values. An incomplete ROI is rejected before any camera write.
 
 ### Daily beam profiling workflow
 
-1. Run `python live_profiler_web.py`. If idle, select **Available → Connect**. Select the desired camera in **Connected** and click **Start** if it is in standby.
+1. Launch the profiler. If idle, select **Available → Connect**. Select the desired camera in **Connected** and click **Start** if it is in standby.
 2. Click **Auto Exp** — exposure targets 90% of ADC full scale and succeeds within 85–95%. A blocked/absent beam restores the previous exposure; an unreachable target or camera error is shown as a warning/error rather than success
 3. Block the laser, click **Bg** in Background to capture a background frame at the same exposure, then unblock. Background subtraction is now active
 4. If D4σ is noisy, set **Thr** (threshold, next to Background controls) to suppress residual background noise — e.g. 3–5 counts. This zeroes out low-level pixels *after* dark-frame subtraction and improves D4σ accuracy. Threshold max auto-adjusts to the camera's bit depth (255 @ 8-bit, 4095 @ 12-bit, 65535 @ 16-bit)
@@ -391,6 +454,8 @@ beam_profiler/               # Core library
 ├── beam_analysis.py         # Centroid, Gaussian fit, D4σ, FWHM
 ├── analysis_service.py      # Shared analysis jobs and versioned publications
 ├── application.py           # Process lifecycle and health monitor
+├── status_console.py        # Read-only status, Windows terminal and shortcuts
+├── runtime_log.py           # Asynchronous rotating logs and recent events
 ├── application_state.py     # Per-camera state, readbacks and image snapshots
 ├── preferences.py           # Startup selection and persistent intent
 ├── camera_session.py        # Connections, source switching and release
@@ -410,6 +475,8 @@ beam_profiler/               # Core library
 └── utils.py                 # Pixel format conversion utilities
 tests/                       # Standard-library unittest suite
 live_profiler_web.py         # NiceGUI browser-based profiler (primary UI)
+VibeBeamProfiler.cmd         # Windows launcher for a source checkout
+tools/build_windows.py       # Windows x64 portable ZIP builder
 AGENTS.md                    # Agent-only repository contract
 runtime/                     # Ignored local configs, captures, exports, logs
 ```

@@ -20,6 +20,7 @@ Usage:
 """
 
 import ctypes
+import logging
 import os
 import sys
 import threading
@@ -42,7 +43,9 @@ try:
     from pyvcam.camera import Camera as _PyVCAMCamera
     from pyvcam import constants as _const
     _PVCAM_AVAILABLE = True
-except ImportError:
+except (ImportError, OSError) as exc:
+    if isinstance(exc, OSError):
+        logging.getLogger(__name__).warning('PVCAM unavailable. Check the driver installation. %s', exc)
     pvc = None  # type: ignore
     _PyVCAMCamera = None  # type: ignore
     _const = None  # type: ignore

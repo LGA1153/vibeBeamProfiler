@@ -6,6 +6,7 @@ import asyncio
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
+import logging
 from pathlib import Path
 
 from .camera import DeviceInfo, enumerate_all_devices_with_errors, get_camera_class
@@ -86,6 +87,8 @@ class CameraSessionController:
     def notify(self, message: str, kind: str = 'info') -> None:
         if message:
             self.notifications.append((message, kind))
+            level = {'negative': logging.ERROR, 'warning': logging.WARNING}.get(kind, logging.INFO)
+            logging.getLogger(__name__).log(level, message)
 
     def take_notifications(self, lease: Lease) -> list[tuple[str, str]]:
         self.control.check(lease)
@@ -180,7 +183,6 @@ class CameraSessionController:
             self.preferences = await run_io(StartupPreferences.read, self.preferences_path)
         except (OSError, ValueError) as exc:
             self.notify(f'Cannot read startup preferences. {exc}', 'warning')
-            camera_log(f'Invalid startup preferences: {exc}')
         try:
             await self.refresh()
             device, active = startup_target(self.preferences, self.devices, requested)
@@ -189,7 +191,6 @@ class CameraSessionController:
         except Exception as exc:
             self.startup_error = str(exc)
             self.notify(f'Camera startup failed. {exc}', 'negative')
-            camera_log(f'Camera startup failed: {exc}')
 
     def conflicting_session(self, device: DeviceInfo,
                             current: CameraSession | None = None) -> CameraSession | None:
@@ -292,7 +293,8 @@ class CameraSessionController:
                 warnings.append('No verified camera identity. Automatic recovery and cache disabled.')
             for message in warnings:
                 self.notify(message, 'warning')
-            camera_log(f'{session.phase}: {actual.model} {identity or "unidentified"}')
+            camera_log(f'Connected #{session.number} {actual.model} ({session.phase}) '
+                       f'{identity or "unidentified"}')
         except Exception:
             if session.phase != 'Stop failed':
                 await self._release(session)
@@ -374,6 +376,7 @@ class CameraSessionController:
         session.phase, session.desired_active = 'Active', True
         session.revision += 1
         self.notify(self.measurements.select(session), 'warning')
+        camera_log(f'Acquisition started on #{session.number} {session.device.model}')
 
     async def _stop_driver(self, session: CameraSession, *, temporary=False) -> None:
         if self.active is session and not temporary:
@@ -396,6 +399,7 @@ class CameraSessionController:
             raise CameraStopError(f'Camera stop failed. {exc}') from exc
         session.stop_required = False
         session.phase, session.error = 'Standby', ''
+        camera_log(f'Acquisition stopped on #{session.number} {session.device.model}')
 
     async def _release(self, session: CameraSession) -> None:
         if session.manager is not None:
@@ -431,6 +435,7 @@ class CameraSessionController:
             else:
                 self._cache.pop(session.identity, None)
         self.sessions.pop(session.number, None)
+        camera_log(f'Disconnected #{session.number} {session.device.model}')
 
     async def disconnect(self, session: CameraSession, *, lease: Lease | None = None) -> None:
         async with self.operation('disconnect', session, lease):

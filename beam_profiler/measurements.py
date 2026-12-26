@@ -3,6 +3,7 @@
 from dataclasses import replace
 import math
 import threading
+import time
 
 from .analysis_service import AnalysisService, AnalysisSettings, AnalysisSnapshot
 from .application_state import AnalysisOptions, CameraSession
@@ -20,6 +21,8 @@ class Measurements:
         self.statistics = RollingBeamStatistics(self.options.window_size)
         self.analysis = AnalysisService(self)
         self._snapshot: AnalysisSnapshot | None = None
+        self._result_count = 0
+        self._published_at: float | None = None
         self.error = ''
         self._acquisition = 0
         self._version = 0
@@ -111,12 +114,20 @@ class Measurements:
             if self.options.average:
                 average = self.statistics.add(frame_snapshot.token, result)
             self._snapshot = AnalysisSnapshot(frame_snapshot, result, average, token)
+            self._result_count += 1
+            self._published_at = time.monotonic()
             self.error = ''
             return True
 
     def latest_analysis(self) -> AnalysisSnapshot | None:
         with self._condition:
             return self._snapshot
+
+    @property
+    def result_progress(self) -> tuple[int, float | None]:
+        """Count accepted results only. Invalidated results have no live timestamp."""
+        with self._condition:
+            return self._result_count, self._published_at if self._snapshot is not None else None
 
     def report_analysis_error(self, token, error) -> bool:
         with self._condition:

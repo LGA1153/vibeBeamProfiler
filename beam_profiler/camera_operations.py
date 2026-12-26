@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+import logging
 from pathlib import Path
-import time
 
 from ._camera_base import BaseCamera, CameraError, CameraIdentityError, DeviceInfo
 from .application_state import CameraConfiguration, CameraSession, ImageState, SavedCamera
@@ -20,11 +20,11 @@ async def run_io(callback, *args, **kwargs):
         except asyncio.CancelledError:
             if task.cancelled():
                 raise
-            print('[camera] waiting for native operation before releasing ownership', flush=True)
+            logging.getLogger(__name__).warning('Waiting for native operation before releasing ownership')
 
 
 def camera_log(message: str) -> None:
-    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [camera] {message}", flush=True)
+    logging.getLogger('beam_profiler.camera').info(message)
 
 
 def read_camera_configuration(manager: BaseCamera) -> CameraConfiguration:

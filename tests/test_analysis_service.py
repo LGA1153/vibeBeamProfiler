@@ -71,8 +71,9 @@ class TestAnalysisLifecycle(unittest.TestCase):
         camera, session = make_session()
         camera._publish_frame(np.ones((8, 8)), {'frame_num': 1})
         with patch.object(session.analysis, 'analyzer', side_effect=ValueError('bad frame')):
-            with patch('beam_profiler.analysis_service.traceback.print_exc'):
+            with self.assertLogs('beam_profiler.analysis_service', level='ERROR') as log:
                 self.assertFalse(session.analysis.process_next())
+            self.assertIn('bad frame', log.output[0])
         self.assertEqual(session.error, 'bad frame')
         self.assertFalse(session.analysis.process_next())
         camera._publish_frame(np.ones((8, 8)), {'frame_num': 2})

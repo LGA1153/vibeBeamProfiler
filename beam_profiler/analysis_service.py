@@ -1,10 +1,10 @@
 """Application-owned analysis, with explicit immutable job/publication contracts."""
 
 from dataclasses import dataclass
+import logging
 import math
 import threading
 import time
-import traceback
 from typing import Callable
 
 import cv2
@@ -123,7 +123,7 @@ class AnalysisService:
         self.error = None
         self._last_acquisition = None
         self._last_token = None
-        self._demo_sequence = 0
+        self.demo_progress: tuple[int, float | None] = (0, None)
 
     @property
     def is_alive(self):
@@ -159,9 +159,9 @@ class AnalysisService:
         snapshot = None
         try:
             if self.session.demo:
-                self._demo_sequence += 1
                 snapshot = FrameSnapshot(make_demo_frame(), {}, 0,
-                                         self._demo_sequence, time.monotonic())
+                                         self.demo_progress[0] + 1, time.monotonic())
+                self.demo_progress = snapshot.sequence, snapshot.timestamp
             elif manager is not None:
                 snapshot = manager.get_frame_snapshot(self._last_token, copy=False)
             if snapshot is None:
@@ -174,9 +174,8 @@ class AnalysisService:
         except Exception as exc:
             if self.session.report_analysis_error(configuration_token, str(exc)):
                 if self.error != str(exc):
-                    print(f'[analysis] manager={manager!r}, frame='
-                          f'{snapshot.token if snapshot else None}: {exc}', flush=True)
-                    traceback.print_exc()
+                    logging.getLogger(__name__).exception(
+                        'Analysis failed on frame %s: %s', snapshot.token if snapshot else None, exc)
                 self.error = str(exc)
         return False
 
@@ -187,7 +186,7 @@ class AnalysisService:
             except Exception as exc:
                 # Invalid transient settings must not kill the service itself.
                 if self.error != str(exc):
-                    traceback.print_exc()
+                    logging.getLogger(__name__).exception('Analysis worker error: %s', exc)
                 self.error = str(exc)
                 self.session.report_analysis_error(self.session.token, str(exc))
             self._stop.wait(0.1 if self.session.demo else 0.01)

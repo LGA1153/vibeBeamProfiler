@@ -68,6 +68,35 @@ class TestPortSelection(unittest.TestCase):
 
 
 class TestPortCommandLine(unittest.TestCase):
+    def test_automatic_start_and_independent_console_flags(self):
+        parser = _build_argument_parser()
+        defaults = parser.parse_args([])
+        self.assertFalse(defaults.no_browser or defaults.no_tui or defaults.native)
+        self.assertIsNone(defaults.port)
+        args = parser.parse_args(['--no-tui', '--no-browser', '--demo',
+                                  '--port', '8140', '--camera', '0'])
+        self.assertTrue(args.no_browser and args.no_tui and args.demo)
+        self.assertEqual((args.port, args.camera), (8140, 0))
+
+    def test_help_and_version_do_not_start_the_app(self):
+        for arg in ('--help', '--version'):
+            output = io.StringIO()
+            with self.subTest(arg=arg), contextlib.redirect_stdout(output), \
+                    patch('live_profiler_web._run') as run, self.assertRaises(SystemExit) as exc:
+                live_profiler_web.main([arg])
+            self.assertEqual(exc.exception.code, 0)
+            self.assertIn('VibeBeamProfiler', output.getvalue())
+            run.assert_not_called()
+
+    def test_missing_native_window_support_is_reported_before_startup(self):
+        error = io.StringIO()
+        with patch('live_profiler_web.importlib.util.find_spec', return_value=None), \
+                patch('live_profiler_web._run') as run, contextlib.redirect_stderr(error), \
+                self.assertRaises(SystemExit):
+            live_profiler_web.main(['--native'])
+        self.assertIn('pywebview', error.getvalue())
+        run.assert_not_called()
+
     def test_invalid_ports_are_rejected(self):
         parser = _build_argument_parser()
         for value in ('0', '65536', 'not-a-port'):

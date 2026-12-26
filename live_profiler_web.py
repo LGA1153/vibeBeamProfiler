@@ -2,16 +2,34 @@
 """Laser Beam Profiler. Run with --help for camera, Demo and server options."""
 
 import argparse
-import atexit
 import asyncio
+import importlib.util
+import logging
 import os
+from pathlib import Path
 import socket
+import sys
 
-from beam_profiler.application import ProfilerApplication
+from beam_profiler.runtime_log import RuntimeLog
+from beam_profiler.status_console import StatusConsole, interactive
 
 
 _DEFAULT_WEB_PORT = 8080
 _WEB_PORT_SCAN_LIMIT = 100
+_ROOT = Path(__file__).resolve().parent
+log = logging.getLogger('beam_profiler')
+
+
+def _version() -> str:
+    try:
+        import tomllib
+    except ImportError:  # Running from source on Python 3.10
+        return 'dev'
+    with (_ROOT / 'pyproject.toml').open('rb') as file:
+        return tomllib.load(file)['project']['version']
+
+
+VERSION = _version()
 
 
 class _PortSelectionError(RuntimeError):
@@ -69,65 +87,116 @@ def _select_server_port(requested_port: int | None, native: bool) -> int | None:
 
 
 def _build_argument_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description='Laser Beam Profiler — NiceGUI')
+    parser = argparse.ArgumentParser(description='VibeBeamProfiler - Laser Beam Profiler')
+    parser.add_argument('--version', action='version', version=f'VibeBeamProfiler {VERSION}')
     parser.add_argument('--demo', action='store_true', help='Synthetic data (no camera)')
     parser.add_argument('--camera', type=int, default=None,
                         help='Start this camera index (default: restore last camera or stay idle)')
     parser.add_argument('--native', action='store_true', help='Desktop window mode')
+    parser.add_argument('--no-browser', action='store_true', help='Do not open a browser automatically')
+    parser.add_argument('--no-tui', action='store_true', help='Use plain logs instead of the Windows dashboard')
     parser.add_argument(
         '--port', type=_parse_port, default=None,
         help='Server port (default: first available port from 8080 to 8179)')
     return parser
 
 
-def main():
+def main(argv=None, *, runtime_dir: Path | None = None):
     parser = _build_argument_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     try:
         server_port = _select_server_port(args.port, args.native)
     except _PortSelectionError as exc:
         parser.error(str(exc))
-    if (not args.native and args.port is None
-            and server_port != _DEFAULT_WEB_PORT):
-        print(f'Port {_DEFAULT_WEB_PORT} is in use; using {server_port} instead.')
+    if args.native and importlib.util.find_spec('webview') is None:
+        parser.error('--native requires optional pywebview. Omit --native to use the browser.')
+    runtime = (runtime_dir or _ROOT / 'runtime').resolve()
+    with RuntimeLog(runtime / 'logs', server_port) as journal:
+        flags = ' '.join(sys.argv[1:] if argv is None else argv)
+        log.info('VibeBeamProfiler %s | Python %s | %s', VERSION, sys.version.split()[0],
+                 flags or 'Default startup')
+        if not args.native and args.port is None and server_port != _DEFAULT_WEB_PORT:
+            log.info('Port %s is in use; using %s instead.', _DEFAULT_WEB_PORT, server_port)
+        original_directory = Path.cwd()
+        try:
+            _run(args, server_port, runtime, journal)
+        except Exception:
+            log.exception('Profiler failed')
+            raise
+        finally:
+            os.chdir(original_directory)
+
+
+def _run(args, server_port, runtime, journal):
+    # Keep relative SDK output (including MvSDKLog) with the other runtime data.
+    try:
+        runtime.mkdir(parents=True, exist_ok=True)
+        os.chdir(runtime)
+    except OSError as exc:
+        log.warning('Cannot use runtime directory %s: %s', runtime, exc)
 
     from nicegui import app, ui
+    from beam_profiler.application import ProfilerApplication
     from beam_profiler.server_shutdown import configure_websocket_shutdown
     from beam_profiler.web_ui import ProfilerSite
 
-    profiler = ProfilerApplication(camera=args.camera, demo=args.demo)
+    profiler = ProfilerApplication(camera=args.camera, demo=args.demo, runtime_dir=runtime)
     site = ProfilerSite(profiler)
+    console = None
+    started = False
     app.on_startup(configure_websocket_shutdown)
-    app.on_startup(profiler.startup)
+
+    @app.on_startup
+    async def startup():
+        nonlocal console, started
+        port = server_port or int(os.environ['NICEGUI_PORT'])
+        url = f'http://127.0.0.1:{port}'
+        log.info('Web UI: %s', url)
+        started = True
+        await profiler.startup()
+        if profiler.cameras.shutting_down:
+            return
+        if args.demo:
+            log.info('Demo started. Camera discovery skipped.')
+        else:
+            log.info('Initialized backends: %s. Found %d cameras.',
+                     ', '.join(profiler.drivers) or 'none', len(profiler.cameras.devices))
+        if not args.no_tui and interactive():
+            console = StatusConsole(profiler, journal, VERSION, url, app.shutdown)
+            console.start()
 
     @app.on_shutdown
     async def shutdown():
         await profiler.shutdown()
 
-    def cleanup():
-        if not profiler.closed and not profiler.cameras.operation_lock.locked():
-            asyncio.run(profiler.shutdown())
-
-    atexit.register(cleanup)
-
     @ui.page('/')
     def index():
         site.index()
 
-    ui.run(
-        title='Laser Beam Profiler',
-        native=args.native,
-        port=server_port,
-        # On Windows 3.12 a rapid page reload can reset a Proactor socket
-        # during shutdown, before its transport closes and detaches. Use the
-        # socket selector for this web server only. Keep native mode unchanged.
-        loop='asyncio:SelectorEventLoop' if os.name == 'nt' and not args.native else 'auto',
-        dark=False,
-        reload=False,
-        show=True,
-    )
+    try:
+        ui.run(
+            title='Laser Beam Profiler',
+            native=args.native,
+            port=server_port,
+            # Avoid Windows Proactor socket resets during rapid page reloads.
+            loop='asyncio:SelectorEventLoop' if os.name == 'nt' and not args.native else 'auto',
+            dark=False,
+            reload=False,
+            show=not args.no_browser,
+            show_welcome_message=False,
+            log_config=None,
+        )
+    finally:
+        if console:
+            console.close()
+        # If the server failed outside its normal lifespan, clean up while the
+        # thread pool and logging are still available, before interpreter exit.
+        if started and not profiler.closed and not profiler.cameras.operation_lock.locked():
+            asyncio.run(profiler.shutdown())
+        if profiler.closed:
+            log.info('Profiler stopped')
 
 
-if __name__ in {'__main__', '__mp_main__'}:
+if __name__ == '__main__':
     main()

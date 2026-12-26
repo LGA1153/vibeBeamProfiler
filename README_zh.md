@@ -11,22 +11,31 @@
 
 [English](README.md)
 
-## 环境准备
+## Windows 启动方式
 
-### Python 环境
+### 拿到便携包
 
-本项目使用 **uv** 管理依赖（Python 3.12）：
+1. 把 Windows x64 ZIP **完整解压**到有写入权限的文件夹，保留 EXE 旁的 `app/`。
+2. 双击 **`VibeBeamProfiler.exe`**。浏览器自动打开，终端显示后端状态。无需安装 Python、uv 或联网下载依赖。
+3. 没有相机也可以运行。在解压目录打开 PowerShell，执行 `.\VibeBeamProfiler.exe --demo` 即可观察合成光斑。使用真机前请安装对应的厂商驱动。
 
-```
-uv sync
-```
+浏览器意外关闭时，在原终端按 **O** 重新打开，避免重复启动进程。
+退出时用网页 **Quit** 或在状态面板按 **Q**。请保留终端窗口直到程序退出。
 
-所有依赖锁定在 `uv.lock` 中，实验室成员可复现安装。
-运行：`.venv\Scripts\python live_profiler_web.py`
+### 从源码运行
+
+在 Windows 上双击 **`VibeBeamProfiler.cmd`**。启动脚本优先使用项目的
+`.venv\Scripts\python.exe`，缺少环境时通过已安装的 uv 执行 `uv run --locked`。
+第一次从源码启动可能需要联网。依赖更新后，在项目根目录执行 `uv sync --locked`。
+
+开发环境使用 Python 3.12，依赖由 `pyproject.toml` 和 `uv.lock` 管理。
+原入口 `python live_profiler_web.py` 和 `uv run live_profiler_web.py` 仍然可用。
 
 ### 相机 SDK（按需安装）
 
 按相机类型安装所需的 SDK。没有相机 SDK 时也能使用 Demo 或进入空闲界面。
+若控制台显示某个后端不可用，请检查相应驱动和运行库。海康 MVS 的 Python
+绑定和 64 位运行库都要能找到，安装后请在新终端启动，让更新的 \`PATH\` 生效。
 
 #### 海康威视 (MVS SDK)
 
@@ -40,11 +49,14 @@ MVCAM_COMMON_RUNENV=C:\Program Files (x86)\MVS\Development
 #### Teledyne Photometrics (PVCAM)
 
 1. 安装 [PVCAM 驱动](https://www.teledynevisionsolutions.com/products/pvcam-sdk-amp-driver/)
-2. PyVCAM 已包含在 `pyproject.toml` 中，`uv sync` 自动安装
+2. 便携包已包含 PyVCAM，源码环境由 uv 安装该包。
 
 PVCAM 运行时 DLL 随驱动一起提供，无需设置环境变量。
 
 ## 快速开始
+
+以下示例使用已激活的项目环境。也可把每条命令中的 `python live_profiler_web.py`
+替换为 `.\VibeBeamProfiler.cmd` 或 `.\VibeBeamProfiler.exe`，启动参数相同。
 
 ```
 # 浏览器模式，恢复上次相机或保持空闲
@@ -59,14 +71,25 @@ python live_profiler_web.py --demo
 # 使用指定的服务器端口
 python live_profiler_web.py --port 8090
 
-# 原生桌面窗口（而非浏览器）
+# 启动服务，稍后自行打开浏览器
+python live_profiler_web.py --no-browser
+
+# 只输出普通日志
+python live_profiler_web.py --no-tui
+
+# 原生桌面窗口，需要另外配置 pywebview
 python live_profiler_web.py --native
+
+# 查看版本和参数
+python live_profiler_web.py --version
+python live_profiler_web.py --help
 ```
 
-打开终端中打印的 URL（通常为 `http://localhost:8080`）。如果 8080 已被
+本机地址显示在终端中（通常为 `http://127.0.0.1:8080`）。如果 8080 已被
 占用，浏览器模式会自动依次尝试 8081 至 8179。显式指定的 `--port` 会被
 严格使用，如果该端口已被占用，程序将直接报告错误。未指定 `--port` 时，
-原生模式仍会自动选择空闲端口。
+原生模式仍会自动选择空闲端口。当前锁定依赖和便携包均不含可选的
+pywebview，默认使用浏览器。
 
 首次使用时，在 **Available** 选择设备，点击 **Connect**，再点击 **Start**。
 **Settings → Camera → Restore last camera at startup** 默认开启。
@@ -80,6 +103,39 @@ python live_profiler_web.py --native
 身份不确定时保持空闲。显式 `--camera N` 优先启动指定设备，失败时提示原因，
 不会改选第 0 台。`--demo` 优先级最高，跳过硬件枚举，保留上次真机记录。
 启动时不会从磁盘加载 SDK 快照、本底或对准参考。
+
+### 状态控制台与日志
+
+Windows 交互式终端默认每秒更新一次。**Web UI** 表示是否有持有控制权的页面。
+**Acquisition** 统计当前来源发布的新帧，**Analysis** 统计通过当前配置校验的分析结果。
+两行分别显示每秒的数量和距上次更新的时间。切换来源后从新计数，空闲显示
+`Idle`，等待首次更新时显示 `Waiting`。控制台不额外扫描或打开相机。
+
+| 按键 | 操作 |
+| --- | --- |
+| **O** | 用实际端口打开当前服务，已有主界面时仍需手动接管。 |
+| **L** | 打开 `runtime/logs/`，可用文本编辑器查看历史事件。 |
+| **Q** | 请求释放相机并退出。释放失败时保留句柄，检查连接后可以重试。 |
+
+面板最多显示最近六条事件。重定向输入或输出、终端不支持动态显示、窗口小于
+58 列 × 17 行或指定 `--no-tui` 时，程序使用普通日志，面板快捷键不生效。
+日志按端口异步写入 `runtime/logs/profiler-<端口>.log`，原生模式自动选端口时使用
+`profiler-native.log`。每份文件上限约 10 MiB，最多保留 5 份轮转备份。
+写入过慢导致队列满时会丢弃部分日志并报告数量。日志可能包含设备标识，分享前请检查。
+
+### 构建 Windows x64 便携包
+
+在安装了 uv 的 Windows x64 开发机上，从项目根目录运行
+
+```powershell
+uv run --locked --managed-python --python 3.12 tools/build_windows.py
+```
+
+构建脚本用 `uv sync --locked` 准备独立的临时环境，复用 uv 管理的 CPython
+及其 pip 随附的 Windows 启动器，检查 EXE 版本和模块导入，再生成
+`dist/VibeBeamProfiler-<版本>-windows-x64.zip`。只需分发 ZIP。
+项目的 `.venv/`、`runtime/`、厂商 SDK 和相机配置均不随包分发。
+解压后的程序会在 EXE 旁创建自己的 `runtime/`。
 
 ## 光束指标
 
@@ -259,7 +315,7 @@ UI 明确显示对应的完整 `1/e²` 直径 (`4σ`)。
 - 停采失败时禁止启动其他设备。释放失败的句柄仍在列表中，确认释放前禁止重新
   打开同一台设备或清理 SDK。检查连接后可重试 **Stop**、**Disconnect** 或
   **Disconnect All**。若身份核验和释放同时失败，在释放该未知句柄之前，
-  程序会暂停打开同一后端的其他设备。终端记录故障和恢复过程。
+  程序会暂停打开同一后端的其他设备。故障和恢复详情写入运行日志。
 - 程序按核实的唯一身份在内存中分别保存采集参数、像元尺寸、本底和对准参考。
   同一进程内再次打开设备时尝试恢复兼容状态。看到 `Bg: ON (restored)` 时应核对
   光路与采集条件。不兼容的数据会被清除并提示。恢复期间主动清除的本底或参考不会再次出现。
@@ -297,7 +353,7 @@ ROI 参数不全时，程序会提示并取消写入。
 
 ### 日常光斑测量流程
 
-1. 运行 `python live_profiler_web.py`。空闲时从 **Available** 选取相机并点击 **Connect**。在 **Connected** 中选中待机设备，点击 **Start**。
+1. 启动程序。空闲时从 **Available** 选取相机并点击 **Connect**。在 **Connected** 中选中待机设备，点击 **Start**。
 2. 点击 **Auto Exp** — 曝光以 ADC 满量程的 90% 为目标，85–95% 判定成功。光束被遮挡或不存在时恢复原曝光；目标不可达或相机错误会显示警告/错误，而不是成功
 3. 遮挡激光，点击 Background 区域的 **Bg** 采集本底帧，然后恢复激光。本底扣除即生效
 4. 如 D4σ 噪声较大，设置 **Thr**（阈值，位于 Background 控件旁）抑制残余本底噪声——例如 3–5 counts。阈值在本底扣除*之后*将低值像素归零，可提升 D4σ 精度。阈值上限自动适配相机位深（8-bit → 255，12-bit → 4095，16-bit → 65535）
@@ -333,6 +389,8 @@ beam_profiler/               # 核心库
 ├── beam_analysis.py         # 质心、高斯拟合、D4σ、FWHM
 ├── analysis_service.py      # 共享分析任务与带版本的结果发布
 ├── application.py           # 应用生命周期和健康监控
+├── status_console.py        # 只读状态、Windows 终端和快捷键
+├── runtime_log.py           # 异步轮转日志和最近事件
 ├── application_state.py     # 设备状态、回读和图像快照
 ├── preferences.py           # 启动偏好与目标选择
 ├── camera_session.py        # 连接、采集切换和释放
@@ -352,6 +410,8 @@ beam_profiler/               # 核心库
 └── utils.py                 # 像素格式转换工具
 tests/                       # 标准库 unittest 测试
 live_profiler_web.py         # NiceGUI 浏览器端光束分析仪（主入口）
+VibeBeamProfiler.cmd         # Windows 源码启动脚本
+tools/build_windows.py       # Windows x64 便携包构建
 AGENTS.md                    # 仅供编码代理使用的仓库契约
 runtime/                     # 被忽略的本地配置、采集、导出与日志
 ```
