@@ -110,7 +110,9 @@ and are not hidden by the documentation.
   **camera sensor plane only**; no imaging magnification is included.
 - Known camera models use the `PIXEL_SIZE_UM` table. Unknown models initially
   display px and have no assumed pitch. Physical units remain unavailable until
-  a verified finite positive pitch is entered; manual values are cached per camera identity.
+  a verified finite positive pitch is entered. Manual values are cached per camera identity.
+  The field keeps the entered precision. A nonpositive value leaves the previous
+  pitch in place. Clearing the field switches the display back to px.
 
 ### Per-frame processing order
 

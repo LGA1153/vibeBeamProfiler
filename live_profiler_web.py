@@ -1008,14 +1008,17 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                     anal_w = ui.number(value=state.get('max_analysis_width', 512),
                                        min=128, max=2048, format='%d').classes('w-18')
                     ui.label('Pixel size (µm):')
-                    pixel_size_input = ui.number(value=state['pixel_size_um'],
-                                                 min=0.1, max=100.0, format='%.2f').classes('w-24')
+                    # NiceGUI clamps and rounds on blur before our validation.
+                    # Never silently replace a sensor pitch with a different value.
+                    pixel_size_input = ui.number(value=state['pixel_size_um']).classes('w-24')
                     def _on_pixel_pitch():
                         try:
-                            session.set_pixel_pitch(pixel_size_input.value)
+                            if (page_seen['manager'] is state.get('mgr')
+                                    and pixel_size_input.value != page_seen['units'][0]):
+                                session.set_pixel_pitch(pixel_size_input.value)
                         except ValueError as exc:
-                            pixel_size_input.value = state.get('pixel_size_um')
                             _notify(str(exc), type='warning')
+                        _sync_unit_controls(force=True)
                     pixel_size_input.on('blur', _on_pixel_pitch)
 
                     def _on_analysis_width():
@@ -2041,7 +2044,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             ref_x_input.value = None
             ref_y_input.value = None
 
-    page_seen = {'hardware': -1, 'connection': None, 'units': None,
+    page_seen = {'hardware': -1, 'connection': None,
+                 'units': (state['pixel_size_um'], state['display_unit']),
                  'devices': state['_devices'], 'manager': state.get('mgr'),
                  'threshold': (state['_thresh_max'], state['threshold']),
                  'notification': session.notification_sequence, 'reference': None}
@@ -2052,6 +2056,17 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         if force or current != page_seen['threshold']:
             threshold_input.max, threshold_input.value = current
             page_seen['threshold'] = current
+
+    def _sync_unit_controls(*, force=False):
+        units = (state.get('pixel_size_um'), state.get('display_unit', 'px'))
+        if force or units != page_seen['units']:
+            pitch, unit = units
+            if not valid_pixel_pitch(pitch):
+                unit = state['display_unit'] = 'px'
+            pixel_size_input.value = pitch
+            unit_select.set_options(['px', 'µm', 'mm'] if valid_pixel_pitch(pitch) else ['px'],
+                                    value='µm' if unit == 'um' else unit)
+            page_seen['units'] = (pitch, unit)
 
     def _sync_page_camera_controls():
         if getattr(page_client, '_deleted', False):
@@ -2117,15 +2132,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             readout_select.set_visibility(bool(state['_rc_map']))
             page_seen['hardware'] = revision
             _set_camera_controls_enabled(enabled)
-        units = (state.get('pixel_size_um'), state.get('display_unit', 'px'))
-        if units != page_seen['units']:
-            pitch, unit = units
-            if not valid_pixel_pitch(pitch):
-                unit = state['display_unit'] = 'px'
-            pixel_size_input.value = pitch
-            unit_select.set_options(['px', 'µm', 'mm'] if valid_pixel_pitch(pitch) else ['px'],
-                                    value='µm' if unit == 'um' else unit)
-            page_seen['units'] = (pitch, unit)
+        _sync_unit_controls()
         reference = repr(state.get('_snap'))
         if reference != page_seen['reference']:
             _restore_reference_widgets(None)

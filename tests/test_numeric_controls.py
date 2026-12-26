@@ -47,6 +47,23 @@ class TestNumericControls(unittest.IsolatedAsyncioTestCase):
                 if result is not None:
                     await result
 
+    async def test_pixel_pitch_validation_precedes_clamping_and_rounding(self):
+        field = self.field('Pixel size (µm):')
+        for invalid in (-2, 0):
+            await self.blur(field, invalid)
+            self.assertIsNone(self.state['pixel_size_um'])
+            self.assertIsNone(field.value)
+        await self.blur(field, 2.3456)
+        self.assertEqual(self.state['pixel_size_um'], 2.3456)
+        self.session.set_display_unit('um')
+        await self.blur(field, -1)
+        self.assertEqual(field.value, 2.3456)
+        self.assertEqual(self.state['_pixel_pitches_by_identity']['fake:serial:A'], 2.3456)
+        self.assertEqual(self.state['display_unit'], 'um')
+        await self.blur(field, None)
+        self.assertIsNone(self.state['pixel_size_um'])
+        self.assertEqual(self.state['display_unit'], 'px')
+
     def test_switch_from_gain_index_preserves_fractional_db(self):
         gain = self.field('Gain')
         update = next(e.callback for e in self.elements
