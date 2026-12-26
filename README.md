@@ -92,6 +92,8 @@ and are not hidden by the documentation.
   This includes legacy `Mono10Packed` and `Mono12Packed`. Earlier versions
   mixed bits between adjacent pixels in these formats. Recheck measurements
   made with those versions before comparing them with new results.
+  Recognized MVS high-bandwidth (HB) formats go through SDK decompression
+  first. HB monochrome uses the native ADC range.
 - Non-monochrome MVS formats use a best-effort SDK conversion to Mono8. Bayer
   sampling and wavelength-dependent color response are not calibrated. Converted
   frames show a `COLOR: mono` badge with a sampling/spectral-response warning.

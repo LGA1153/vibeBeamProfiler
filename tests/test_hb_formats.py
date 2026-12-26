@@ -1,0 +1,123 @@
+"""MVS high-bandwidth input codes and the decoded analysis range."""
+
+import ctypes
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+from beam_profiler import camera_hikvision as mvs
+from beam_profiler.analysis_service import frame_conversion_warning
+from beam_profiler.utils import is_hb_format, is_hb_mono, is_mono_format, max_for_pixel_format
+
+
+class _SdkRecord(ctypes.Structure):
+    """Allow the grab loop to zero its SDK structs without loading the MVS DLL."""
+    _fields_ = []
+
+
+class TestHighBandwidthFormats(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.multiple(
+            mvs, create=True, _MVS_AVAILABLE=True, MV_FRAME_OUT=_SdkRecord,
+            MV_CC_HB_DECODE_PARAM=_SdkRecord, MV_CC_PIXEL_CONVERT_PARAM_EX=_SdkRecord,
+            PixelType_Gvsp_Mono8=0x01080001,
+        ))
+        self.camera = mvs.HikvisionCamera()
+        self.camera._cam = Mock()
+
+    def test_signed_frame_and_unsigned_property_codes_use_same_native_range(self):
+        # Independent MVS PixelType_header.py values, including packed mono.
+        for code, bits in ((0x81080001, 8), (0x81100003, 10), (0x810C0004, 10),
+                           (0x81100005, 12), (0x810C0006, 12), (0x81100007, 16)):
+            for value in (code, ctypes.c_int32(code).value):
+                with self.subTest(value=value):
+                    self.assertTrue(is_hb_format(value))
+                    self.assertTrue(is_hb_mono(value))
+                    self.assertFalse(is_mono_format(value))
+                    self.camera.get_pixel_format = Mock(return_value={'value': value})
+                    self.assertEqual(self.camera.get_bit_depth(), bits)
+                    self.assertEqual(self.camera._get_auto_exposure_max_value(), 2**bits - 1)
+
+    def test_color_codes_require_decode_then_mono8_conversion(self):
+        for code in (0x81080008, 0x81080046, 0x81100013, 0x810C002A,
+                     0x8210001F, 0x82180014, 0x82200017, 0x82300033, 0x82400051):
+            for value in (code, ctypes.c_int32(code).value):
+                with self.subTest(value=value):
+                    self.assertTrue(is_hb_format(value))
+                    self.assertFalse(is_hb_mono(value))
+                    self.assertEqual(max_for_pixel_format(value), 255)
+
+    def test_plain_and_non_hb_custom_formats_bypass_hb_decode(self):
+        for code in (0x01080001, 0x01100005, 0x02180014, 0x02100005, 0xFFFFFFFF):
+            self.assertFalse(is_hb_format(code))
+            self.assertFalse(is_hb_mono(code))
+
+    def grab_one(self, code, decoded, *, expect_frame=True):
+        def receive(frame, timeout):
+            self.camera._exit = True
+            frame.pBufAddr = (ctypes.c_ubyte * 1)(0)
+            frame.stFrameInfo = SimpleNamespace(
+                nWidth=2, nHeight=1, nFrameLen=1, enPixelType=ctypes.c_int32(code).value,
+                nFrameNum=1, nDevTimeStampHigh=0, nDevTimeStampLow=0,
+                fExposureTime=100, fGain=0, nLostPacket=0)
+            return 0
+
+        def decode(params):
+            params.nWidth, params.nHeight = 2, 1
+            params.enDstPixelType = code & 0x7FFFFFFF
+            params.pDstBuf[:len(decoded)] = decoded
+            params.nDstBufLen = len(decoded)
+            return 0
+
+        sdk = self.camera._cam
+        sdk.MV_CC_GetImageBuffer.side_effect = receive
+        sdk.MV_CC_HBDecode.side_effect = decode
+        self.camera._grab_loop()
+        sdk.MV_CC_HBDecode.assert_called_once()
+        sdk.MV_CC_FreeImageBuffer.assert_called_once()
+        snapshot = self.camera.get_frame_snapshot()
+        if not expect_frame:
+            self.assertIsNone(snapshot)
+            return
+        self.assertIsNotNone(snapshot, self.camera.get_acquisition_health().last_error)
+        return snapshot
+
+    def test_hb_mono12_preserves_adc_values_without_color_warning(self):
+        snapshot = self.grab_one(0x81100005, b'\x00\x04\xff\x0f')
+        np.testing.assert_array_equal(snapshot.frame, [[1024, 4095]])
+        self.camera._cam.MV_CC_ConvertPixelTypeEx.assert_not_called()
+        self.assertFalse(frame_conversion_warning(snapshot.metadata))
+
+    def test_hb_bayer_preserves_color_warning(self):
+        def convert(params):
+            self.assertEqual(params.enSrcPixelType, 0x01080009)
+            params.pDstBuffer[:2] = b'\x01\xff'
+            params.nDstLen = 2
+            return 0
+
+        self.camera._cam.MV_CC_ConvertPixelTypeEx.side_effect = convert
+        snapshot = self.grab_one(0x81080009, b'\x01\xff')
+        np.testing.assert_array_equal(snapshot.frame, [[1, 255]])
+        self.assertTrue(frame_conversion_warning(snapshot.metadata))
+
+    def test_hb_rgba16_has_room_for_all_four_channels(self):
+        def convert(params):
+            self.assertEqual(params.nSrcDataLen, 16)
+            params.pDstBuffer[:2] = b'\x10\xfe'
+            params.nDstLen = 2
+            return 0
+
+        self.camera._cam.MV_CC_ConvertPixelTypeEx.side_effect = convert
+        snapshot = self.grab_one(0x82400064, bytes(16))
+        np.testing.assert_array_equal(snapshot.frame, [[16, 254]])
+        self.assertTrue(frame_conversion_warning(snapshot.metadata))
+
+    def test_truncated_hb_mono_output_is_not_published(self):
+        self.grab_one(0x81100005, bytes(3), expect_frame=False)
+        self.camera._cam.MV_CC_ConvertPixelTypeEx.assert_not_called()
+
+
+if __name__ == '__main__':
+    unittest.main()

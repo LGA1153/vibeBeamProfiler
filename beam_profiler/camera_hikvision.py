@@ -1006,14 +1006,21 @@ class HikvisionCamera(BaseCamera):
             return None
 
         if is_hb_format(en_src):
-            dbuf = (c_ubyte * (w * h * 3))()
+            # PFNC bits 16..23 describe the decoded storage bits per pixel.
+            # RGB16 and RGBA16 need more than the sample SDK's RGB8 buffer.
+            storage_bits = (en_src >> 16) & 0xFF
+            capacity = w * h * max(2, (storage_bits + 7) // 8)
+            decoded = (c_ubyte * capacity)()
             sd = MV_CC_HB_DECODE_PARAM()
             memset(byref(sd), 0, sizeof(sd))
             sd.pSrcBuf = src_data
             sd.nSrcLen = src_len
-            sd.pDstBuf = dbuf
-            sd.nDstBufSize = w * h * 3
-            if self._cam.MV_CC_HBDecode(sd) != 0:
+            sd.pDstBuf = decoded
+            sd.nDstBufSize = capacity
+            if (self._cam.MV_CC_HBDecode(sd) != 0
+                    or (sd.nWidth, sd.nHeight) != (w, h)
+                    or not 0 < sd.nDstBufLen <= capacity
+                    or not sd.enDstPixelType):
                 return None
             src_data = sd.pDstBuf
             src_len = sd.nDstBufLen
@@ -1038,7 +1045,7 @@ class HikvisionCamera(BaseCamera):
         sc.enDstPixelType = PixelType_Gvsp_Mono8
         sc.pDstBuffer = dbuf
         sc.nDstBufferSize = w * h
-        if self._cam.MV_CC_ConvertPixelTypeEx(sc) != 0:
+        if self._cam.MV_CC_ConvertPixelTypeEx(sc) != 0 or sc.nDstLen != w * h:
             return None
         arr = np.frombuffer(dbuf, dtype=np.uint8, count=w * h)
         return arr.reshape(h, w).astype(np.float32)

@@ -22,14 +22,15 @@ PIXEL_TYPE_MONO12_PACKED = 0x010C0006
 PIXEL_TYPE_MONO14 = 0x01100025
 PIXEL_TYPE_MONO16 = 0x01100007
 
-# High-bandwidth monochrome (used with HB decode)
-HB_MONO_PREFIX = 0x02000000
-HB_MONO8 = 0x02080001
-HB_MONO10 = 0x02100003
-HB_MONO10_PACKED = 0x020C0004
-HB_MONO12 = 0x02100005
-HB_MONO12_PACKED = 0x020C0006
-HB_MONO16 = 0x02100007
+# MVS 4.7 PixelType_header.py uses the PFNC custom bit for HB codes.
+# Frame structures can expose a signed int32 while PixelFormat is unsigned.
+HB_MONO_PREFIX = 0x81000000
+HB_MONO8 = 0x81080001
+HB_MONO10 = 0x81100003
+HB_MONO10_PACKED = 0x810C0004
+HB_MONO12 = 0x81100005
+HB_MONO12_PACKED = 0x810C0006
+HB_MONO16 = 0x81100007
 
 # Bayer patterns (for color cameras that may be used)
 BAYER_PATTERNS = {
@@ -68,26 +69,23 @@ HB_MONO_FORMATS = {
 }
 
 HB_FORMATS = {
-    0x02080001, 0x02080009, 0x0208000A, 0x0208000B, 0x0208000C,
-    0x02080021, 0x02080022, 0x02080023, 0x02080024,
-    0x02080029, 0x0208002A, 0x0208002B, 0x0208002C,
-    0x02100003, 0x0210000F, 0x02100010, 0x02100011, 0x02100012,
-    0x02100025, 0x02100026, 0x02100027, 0x02100028,
-    0x0210002D, 0x0210002E, 0x0210002F, 0x02100030,
-    0x020C0004, 0x020C000C, 0x020C000D, 0x020C000E, 0x020C000F,
-    0x02100005, 0x02100013, 0x02100014, 0x02100015, 0x02100016,
-    0x020C0006, 0x020C0010, 0x020C0011, 0x020C0012, 0x020C0013,
-    0x02100007, 0x02100017, 0x02100018, 0x02100019, 0x0210001A,
-    0x020C0008, 0x020C0014, 0x020C0015, 0x020C0016, 0x020C0017,
-    0x02100009, 0x0210001B, 0x0210001C, 0x0210001D, 0x0210001E,
-    0x0210002B, 0x0210002C, 0x020C0007,
-    0x02100021, 0x02100022, 0x02100023, 0x02100024,
+    *HB_MONO_FORMATS,
+    # Bayer 8/10/12 and packed 10/12.
+    0x81080008, 0x81080009, 0x8108000A, 0x8108000B, 0x81080046,
+    0x8110000C, 0x8110000D, 0x8110000E, 0x8110000F,
+    0x81100010, 0x81100011, 0x81100012, 0x81100013,
+    0x810C0026, 0x810C0027, 0x810C0028, 0x810C0029,
+    0x810C002A, 0x810C002B, 0x810C002C, 0x810C002D,
+    # YUV422, RGB/BGR and RGBA/BGRA.
+    0x8210001F, 0x82100032,
+    0x82180014, 0x82180015, 0x82200016, 0x82200017,
+    0x82300033, 0x8230004B, 0x82400064, 0x82400051,
 }
 
 
 def is_hb_format(en_pixel_type: int) -> bool:
     """Return True if pixel type requires high-bandwidth decode."""
-    return en_pixel_type in HB_FORMATS
+    return (int(en_pixel_type) & 0xFFFFFFFF) in HB_FORMATS
 
 
 def is_mono_format(en_pixel_type: int) -> bool:
@@ -97,7 +95,7 @@ def is_mono_format(en_pixel_type: int) -> bool:
 
 def is_hb_mono(en_pixel_type: int) -> bool:
     """Return True if pixel type is an HB-encoded monochrome format."""
-    return en_pixel_type in HB_MONO_FORMATS
+    return (int(en_pixel_type) & 0xFFFFFFFF) in HB_MONO_FORMATS
 
 
 def pixel_bytes_per_pixel(en_pixel_type: int) -> int:
@@ -116,10 +114,8 @@ def pixel_bytes_per_pixel(en_pixel_type: int) -> int:
 
 
 def max_for_pixel_format(en_pixel_type: int) -> int:
-    """Return the maximum possible pixel value for a given format.
-
-    Used by auto-exposure to determine the target peak value.
-    """
+    """Full scale after HB decode. Color formats are converted to Mono8."""
+    en_pixel_type = int(en_pixel_type) & 0xFFFFFFFF
     if en_pixel_type in (
         PIXEL_TYPE_MONO8,
         PIXEL_TYPE_MONO8_SIGNED,
