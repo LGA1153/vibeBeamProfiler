@@ -10,6 +10,7 @@ from beam_profiler.beam_analysis import (
     analyze_frame,
     d4sigma_width,
 )
+from beam_profiler.measurement_statistics import RollingBeamStatistics
 from live_profiler_web import (
     image_axis_angle_degrees,
     image_axis_angle_difference_degrees,
@@ -19,12 +20,15 @@ from live_profiler_web import (
 
 
 def synthetic_gaussian(sigma_major: float, sigma_minor: float,
-                       theta_degrees: float) -> np.ndarray:
+                       theta_degrees: float, *,
+                       shape: tuple[int, int] = (201, 201),
+                       center: tuple[float, float] | None = None) -> np.ndarray:
     """Return a well-contained Gaussian rotated in image coordinates."""
-    height = width = 201
+    height, width = shape
     y, x = np.indices((height, width), dtype=np.float64)
-    dx = x - width // 2
-    dy = y - height // 2
+    cx, cy = center or (width // 2, height // 2)
+    dx = x - cx
+    dy = y - cy
     theta = math.radians(theta_degrees)
     major_coordinate = math.cos(theta) * dx + math.sin(theta) * dy
     minor_coordinate = -math.sin(theta) * dx + math.cos(theta) * dy
@@ -79,6 +83,68 @@ class TestD4SigmaSemantics(unittest.TestCase):
             0.0,
             places=5,
         )
+
+
+class TestGaussianFit(unittest.TestCase):
+    def test_initial_ellipse_round_trips_image_axis_angle(self):
+        for degrees in (0, 35, -35, 90, 115):
+            with self.subTest(degrees=degrees):
+                theta = math.radians(degrees)
+                coefficients = _widths_theta_to_abc(12.0, 4.0, theta)
+                _, _, restored = _abc_to_widths_theta(*coefficients)
+                self.assertAlmostEqual(
+                    image_axis_angle_difference_degrees(restored, theta), 0.0)
+
+    def test_narrow_tilted_spot_with_four_pixel_fit_stride(self):
+        for degrees in (30, -30):
+            with self.subTest(degrees=degrees):
+                frame = synthetic_gaussian(
+                    12, 1, degrees, shape=(128, 1024), center=(512.75, 63.25))
+                result = analyze_frame(np.rint(210 * frame).astype(np.float32))
+                self.assertGreater(result.gauss_r2, 0.999)
+                self.assertAlmostEqual(result.gauss_cx, 512.75, delta=0.05)
+                self.assertAlmostEqual(result.gauss_cy, 63.25, delta=0.05)
+                self.assertAlmostEqual(2 * result.gauss_wx, 48, delta=0.1)
+                self.assertAlmostEqual(2 * result.gauss_wy, 4, delta=0.1)
+                self.assertAlmostEqual(
+                    image_axis_angle_degrees(result.gauss_theta), degrees % 180, delta=0.05)
+
+    def test_singular_or_indefinite_quadratic_is_not_an_ellipse(self):
+        for b in (1.0, 2.0):
+            with self.subTest(b=b), self.assertRaises(ValueError):
+                _abc_to_widths_theta(1.0, b, 1.0)
+
+    def test_invalid_fit_uses_moments_and_leaves_gaussian_average_intact(self):
+        # This stripe grows brighter toward both ends, so its least-squares
+        # quadratic has negative curvature along the vertical axis.
+        y, x = np.indices((64, 64))
+        stripe = (180 + (y - 32) ** 2 / 16) * np.exp(-0.5 * ((x - 32) / 4) ** 2)
+        invalid = analyze_frame(np.rint(stripe).astype(np.float32))
+        self.assertEqual(invalid.gauss_r2, 0)
+        self.assertAlmostEqual(2 * invalid.gauss_wx, invalid.d4sigma_wx)
+        self.assertAlmostEqual(2 * invalid.gauss_wy, invalid.d4sigma_wy)
+        valid = analyze_frame(210 * synthetic_gaussian(8, 3, 0, shape=(64, 64)))
+        statistics = RollingBeamStatistics(window_size=2)
+        statistics.add(1, invalid)
+        average = statistics.add(2, valid)
+        self.assertEqual(average.sample_count, 2)
+        self.assertEqual(average.gaussian_sample_count, 1)
+        self.assertAlmostEqual(2 * average.gauss_wx, 32)
+        self.assertAlmostEqual(2 * average.gauss_wy, 12)
+
+    def test_saturation_and_edge_warnings_allow_valid_fit(self):
+        image = synthetic_gaussian(12, 4, 35)[70:140, 96:160]
+        frame = np.minimum(255, np.rint(285 * image)).astype(np.float32)
+        result = analyze_frame(frame, raw_adc_max_value=255)
+        self.assertGreater(result.saturated_pixel_count, 0)
+        self.assertIn('left', result.clipped_edges)
+        self.assertGreater(result.gauss_r2, 0.99)
+
+    def test_weak_signal_still_skips_gaussian_fit(self):
+        for frame in (19 * synthetic_gaussian(8, 3, 0),
+                      20 + 30 * synthetic_gaussian(8, 3, 0)):
+            result = analyze_frame(frame)
+            self.assertEqual((result.gauss_wx, result.gauss_wy, result.gauss_r2), (0, 0, 0))
 
 
 class TestScalarSemantics(unittest.TestCase):

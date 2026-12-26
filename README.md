@@ -197,11 +197,13 @@ reported as X/Y slice width, not as ellipse major/minor width.
 I_fit = A exp(-(a dx² + 2b dx dy + c dy²)) + offset
 ```
 
-with a Levenberg-Marquardt fit initialized from centroid and second moments. If
+with a Levenberg-Marquardt fit initialized from the centroid and the clockwise
+major-axis direction and widths of the second-moment ellipse. If
 the long dimension exceeds 256 px, the fitter samples every
 `max_dimension // 256` pixels; dimensions from 257 through 511 therefore still
 use stride 1. It skips weak signals when peak `< 20` counts or peak `< 3 ×` the
-image median. Fit failure falls back to the moment estimate with `R² = 0`.
+image median. Fit failure, including a quadratic form that does not describe
+a closed ellipse, falls back to the moment estimate with `R² = 0`.
 Internally, Gaussian widths remain `2σ`, i.e. 1/e² radii/half-widths. The UI
 explicitly displays the corresponding full `1/e²` diameters (`4σ`).
 

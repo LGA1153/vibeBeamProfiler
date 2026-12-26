@@ -147,9 +147,9 @@ def _gaussian_2d(coords: np.ndarray, cx: float, cy: float,
 
     f(x,y) = A * exp(-(a*(x-cx)^2 + 2*b*(x-cx)*(y-cy) + c*(y-cy)^2)) + offset
 
-    where a,b,c encode the ellipse:
+    where the major axis points along (cosθ, sinθ) in image coordinates:
       a = cos²θ/(2σx²) + sin²θ/(2σy²)
-      b = -sin(2θ)/(4σx²) + sin(2θ)/(4σy²)
+      b = sin(2θ)/(4σx²) - sin(2θ)/(4σy²)
       c = sin²θ/(2σx²) + cos²θ/(2σy²)
     """
     x, y = coords
@@ -169,6 +169,9 @@ def _abc_to_widths_theta(a: float, b: float, c: float):
     """
     M = np.array([[a, b], [b, c]])
     eigvals, eigvecs = np.linalg.eigh(M)
+    # An unconstrained fit can have high R² on a stripe without a closed ellipse.
+    if not np.all(np.isfinite(eigvals)) or eigvals[0] <= 0.0:
+        raise ValueError('Gaussian quadratic form must be positive definite')
     sigma_major = 1.0 / np.sqrt(2.0 * max(eigvals[0], 1e-15))
     sigma_minor = 1.0 / np.sqrt(2.0 * max(eigvals[1], 1e-15))
     wx = 2.0 * sigma_major
@@ -182,7 +185,7 @@ def _widths_theta_to_abc(sigma_x: float, sigma_y: float, theta: float):
     ct = np.cos(theta)
     st = np.sin(theta)
     a = ct * ct / (2 * sigma_x * sigma_x) + st * st / (2 * sigma_y * sigma_y)
-    b = -st * ct / (2 * sigma_x * sigma_x) + st * ct / (2 * sigma_y * sigma_y)
+    b = st * ct / (2 * sigma_x * sigma_x) - st * ct / (2 * sigma_y * sigma_y)
     c = st * st / (2 * sigma_x * sigma_x) + ct * ct / (2 * sigma_y * sigma_y)
     return a, b, c
 
@@ -359,19 +362,18 @@ def fit_gaussian_2d(frame: np.ndarray,
                 _gaussian_2d, coords, z_data,
                 p0=p0_s, method='lm', maxfev=2000,
             )
-    except (RuntimeError, ValueError, TypeError):
+        cx_fit, cy_fit, a_fit, b_fit, c_fit, amp_fit, off_fit = popt
+
+        if scale != 1.0:
+            cx_fit *= scale
+            cy_fit *= scale
+            a_fit /= (scale * scale)
+            b_fit /= (scale * scale)
+            c_fit /= (scale * scale)
+
+        wx_fit, wy_fit, theta_fit = _abc_to_widths_theta(a_fit, b_fit, c_fit)
+    except (RuntimeError, ValueError, TypeError, np.linalg.LinAlgError):
         return (cx0, cy0, 2.0 * sigma_x0, 2.0 * sigma_y0, theta0, amplitude0, offset0), 0.0
-
-    cx_fit, cy_fit, a_fit, b_fit, c_fit, amp_fit, off_fit = popt
-
-    if scale != 1.0:
-        cx_fit *= scale
-        cy_fit *= scale
-        a_fit /= (scale * scale)
-        b_fit /= (scale * scale)
-        c_fit /= (scale * scale)
-
-    wx_fit, wy_fit, theta_fit = _abc_to_widths_theta(a_fit, b_fit, c_fit)
 
     # R² on full image
     y_idx, x_idx = np.indices((h, w))
