@@ -3016,8 +3016,7 @@ def _update_histogram(result, hist_plot):
             return
         data = result.frame.ravel()
         x_max = float(np.max(data))
-        if x_max <= 0:
-            return
+        # A black frame still contributes every pixel to the first bin at 0 ADC.
         x_lim = max(int(np.ceil(x_max / 10.0)) * 10, int(x_max) + 1)
 
         # Fast numpy binning on full-res data, then plot bars

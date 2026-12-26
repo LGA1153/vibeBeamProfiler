@@ -139,6 +139,7 @@ For each new camera frame, the live analysis worker performs these steps:
    the no-signal sentinel and angle definitions are unchanged.
 9. Display the raw frame, its histogram, and raw X/Y slices through the live
    centroid at every analysis resolution, even when rolling averaging is enabled.
+   An all-black frame places every pixel in the first bin and sets the histogram peak to zero.
 
 Dark capture requires 10 distinct new frames; timeout fails without averaging cached
 frames. Clear invalidates a pending capture immediately. Background subtraction is
