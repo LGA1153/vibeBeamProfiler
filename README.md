@@ -263,6 +263,8 @@ coordinates, normalized to `[0°, 180°)`.
   connection changes; a retained image is explicitly marked stale. Failed camera
   stop retains ownership and requires a confirmed stop before reconnect or SDK cleanup.
 - Same-camera recovery restores exposure, gain, readout mode, pixel format, ROI, background, and alignment reference when compatible. Unsafe background/reference state is cleared with a warning.
+- Clearing the background or reference during a pending connection takes effect
+  on the outgoing camera, including when you reconnect to that same camera.
 - Manual camera switching keeps a separate in-memory state for each camera with a unique serial-number/MAC identity. A camera opens with no reference or background the first time it is selected; returning to it restores only its own acquisition settings, alignment reference, and compatible background. Restored state shows a warning because the setup may have changed, and a restored background is labelled `Bg: ON (restored)` until it is captured again or cleared. State is not retained for cameras with missing or ambiguous identity.
 
 **Right panel sections:**

@@ -3,6 +3,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
+import numpy as np
 from nicegui import ui
 from nicegui.client import Client
 from nicegui.page import page
@@ -48,6 +49,18 @@ class SelectionCamera(BaseCamera):
 
     def reset_roi(self):
         return 0, 0, 64, 48
+
+    def set_roi(self, *roi):
+        return roi
+
+    def set_pixel_format(self, _format):
+        return True
+
+    def set_exposure(self, value):
+        return value
+
+    def set_gain(self, value):
+        return value
 
     def get_supported_pixel_formats(self):
         return [dict(symbolic='Mono8', value=0)]
@@ -135,6 +148,59 @@ class TestCameraSelection(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first.value, web._device_label(devices[1]))
         update_second()
         self.assertEqual(second.value, web._device_label(devices[0]))
+
+    async def _clear_during_open(self, buttons, target):
+        opened, release = threading.Event(), threading.Event()
+        original_open = SelectionCamera.open
+
+        def delayed_open(camera, *args, **kwargs):
+            original_open(camera, *args, **kwargs)
+            opened.set()
+            if not release.wait(4):
+                raise TimeoutError('Camera open was not released')
+
+        with patch.object(SelectionCamera, 'open', delayed_open), \
+                patch.object(web, 'RECONNECT_ATTEMPT_DELAYS', (0.0,)):
+            if target is None:
+                self.state['_check_camera_health']()
+                operation = self.state['_recovery_task']
+            else:
+                operation = asyncio.create_task(self.state['_reconnect'](target))
+            try:
+                self.assertTrue(await asyncio.to_thread(opened.wait, 3))
+                buttons['Clr']()
+                buttons['Clear']()
+            finally:
+                release.set()
+            await operation
+        self.assertEqual(self.state['connection_state'], 'connected')
+
+    async def test_clear_during_manual_or_automatic_same_camera_reconnect(self):
+        _, buttons, _ = self.build_page()
+        await self.state['_reconnect'](self.devices[0])
+        for target in (self.devices[0], None):
+            with self.subTest(automatic=target is None):
+                self.state['dark_frame'] = np.ones((48, 64))
+                self.state['_snap'] = {'_manual': False, 'centroid_x': 10, 'centroid_y': 20}
+                await self._clear_during_open(buttons, target)
+                self.assertIsNone(self.state['dark_frame'])
+                self.assertIsNone(self.state['_background_snapshot'])
+                self.assertIsNone(self.state['_snap'])
+
+    async def test_clear_during_switch_only_updates_outgoing_camera(self):
+        _, buttons, _ = self.build_page()
+        await self.state['_reconnect'](self.devices[1])
+        background = self.state['dark_frame'] = np.full((48, 64), 2)
+        reference = self.state['_snap'] = {'_manual': False, 'centroid_x': 2, 'centroid_y': 3}
+        await self.state['_reconnect'](self.devices[0])
+        self.state['dark_frame'] = np.ones((48, 64))
+        self.state['_snap'] = {'_manual': False, 'centroid_x': 10, 'centroid_y': 20}
+        await self._clear_during_open(buttons, self.devices[1])
+        self.assertIs(self.state['dark_frame'], background)
+        self.assertEqual(self.state['_snap'], reference)
+        await self.state['_reconnect'](self.devices[0])
+        self.assertIsNone(self.state['dark_frame'])
+        self.assertIsNone(self.state['_snap'])
 
     async def test_superseded_auto_open_closes_before_manual_open(self):
         self.build_page()

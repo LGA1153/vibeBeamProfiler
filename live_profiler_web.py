@@ -2250,6 +2250,9 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                     'Selected camera Ref/background cannot be remembered '
                     'because its identity is unavailable or ambiguous.'
                 )
+            if source_cache_id and camera_changed:
+                # Retain clears and reference edits made while the new camera opened.
+                snapshots_by_id[source_cache_id] = _make_reconnect_snapshot()
             _apply_connected_camera(
                 device, result, target_snapshot,
                 camera_changed=camera_changed,

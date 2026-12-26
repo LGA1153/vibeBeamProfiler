@@ -184,6 +184,16 @@ class CameraSessionController:
         with self.lock:
             state = self.state
             status = configuration['status']
+            if (snapshot and not camera_changed and not restored_from_cache
+                    and device.stable_id and device.stable_id == state.get('_current_device_id')
+                    and snapshot.get('stable_id') == device.stable_id):
+                # Clr and reference edits remain available while a same-device
+                # open is in flight. Apply them before the compatibility checks.
+                reference = state.get('_snap')
+                snapshot = dict(snapshot, snap=dict(reference) if reference else None)
+                if state.get('dark_frame') is None:
+                    snapshot.update(dark_frame=None, background_snapshot=None,
+                                    background_stale_reasons=[], background_restored_from_cache=False)
             state.update(mgr=configuration['manager'], camera_index=device.index,
                          backend=device.backend, _current_device_id=device.stable_id,
                          _current_device_info=device)
