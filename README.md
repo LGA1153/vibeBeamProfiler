@@ -289,6 +289,11 @@ width before the groups stack on very narrow panels.
 - **Display:** colormap, max px
 - **Analysis:** compute checkboxes (D4σ, FWHM, Gaussian fit), analysis resolution, pixel size, delta font, and rolling-average enable/window/reset controls
 
+All tabs share the active width metric, threshold and analysis settings.
+Refreshing preserves the selected metric, including **1/e²**. At least one
+width metric must stay enabled. If you disable the active one, Results uses
+the first enabled option in the order D4σ, FWHM, 1/e².
+
 **Gain Index** on PVCAM starts at 1. MVS **Gain** is in dB.
 
 ## Usage guide

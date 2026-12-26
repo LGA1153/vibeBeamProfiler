@@ -553,6 +553,18 @@ def make_svg_overlay(result, img_w: int, img_h: int,
 # NiceGUI app
 # ---------------------------------------------------------------------------
 
+def _enabled_width_metrics(state: dict) -> list[str]:
+    """Keep Results options and the fallback order identical on every page."""
+    options = []
+    if state['compute_d4sigma']:
+        options.append('D4σ')
+    if state['compute_fwhm']:
+        options.append('FWHM')
+    if state['do_gaussian']:
+        options.append('1/e²')
+    return options
+
+
 def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = None):
     """Build UI widgets. Camera must be already opened via on_startup."""
 
@@ -570,7 +582,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         # before it fires: show image 1:1 (no resize)
         default_state = {
                 'dark_frame': None,
-                'do_gaussian': False,   # Default: fast D4σ, toggle with 'g'
+                'do_gaussian': False,
                 'exposure_us': 10000.0,
                 'gain_db': 0.0,
                 'frame_rate': 0.0,
@@ -660,6 +672,14 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
     state.setdefault('_camera_snapshots_by_stable_id', {})
     state.setdefault('_background_restored_from_cache', False)
     state.setdefault('_background_stale_reasons', [])
+    state.setdefault('compute_d4sigma', True)
+    state.setdefault('compute_fwhm', True)
+    metric_options = _enabled_width_metrics(state)
+    if not metric_options:
+        state['compute_d4sigma'] = True
+        metric_options = ['D4σ']
+    if state.get('display_metric') not in metric_options:
+        state['display_metric'] = metric_options[0]
     state.setdefault('average_enabled', False)
     state.setdefault('average_window_size', DEFAULT_AVERAGE_WINDOW_SIZE)
     state.setdefault('_average_reset_generation', 0)
@@ -1055,21 +1075,9 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                     delta_font_input.on('blur', lambda: state.update({'delta_font': int(delta_font_input.value)}))
                     ui.label('Compute:')
                     with ui.row().classes('gap-1'):
-                        d4_check = ui.checkbox('D4σ', value=state.get('compute_d4sigma', True))
-                        fwhm_check = ui.checkbox('FWHM', value=state.get('compute_fwhm', True))
-                        gauss_check = ui.checkbox('Gauss', value=state.get('do_gaussian', False))
-                        def _on_gaussian_change():
-                            state['do_gaussian'] = gauss_check.value
-                            _reset_average_statistics()
-                            _update_metric()
-                        gauss_check.on(
-                            'update:model-value',
-                            lambda: _on_gaussian_change(),
-                        )
-                    d4_check.on('update:model-value',
-                                lambda: state.update({'compute_d4sigma': d4_check.value}) or _update_metric())
-                    fwhm_check.on('update:model-value',
-                                 lambda: state.update({'compute_fwhm': fwhm_check.value}) or _update_metric())
+                        d4_check = ui.checkbox('D4σ', value=state['compute_d4sigma'])
+                        fwhm_check = ui.checkbox('FWHM', value=state['compute_fwhm'])
+                        gauss_check = ui.checkbox('Gauss', value=state['do_gaussian'])
                 with ui.row().classes('items-center gap-3'):
                     ui.label('Statistics:')
                     average_check = ui.checkbox(
@@ -1321,26 +1329,18 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         state['_capture_background'] = capture_bg
         state['_clear_background'] = clear_bg
 
-        def toggle_method():
-            state['do_gaussian'] = not state['do_gaussian']
-            _reset_average_statistics()
-            _update_metric()
-
         # RIGHT: results, alignment, camera, tools, fps
         with splitter.after:
             with ui.column().classes('w-full gap-1 q-pa-sm'):
                 # ====================== Results (2-column) ===============
-                state.setdefault('display_metric', 'D4σ')
-                state.setdefault('compute_fwhm', True)
                 with ui.row().classes('items-center gap-2'):
                     ui.label('Results').classes('text-subtitle2 text-bold')
                     average_badge = ui.badge('').classes('text-caption')
                     average_badge.set_visibility(False)
                     metric_select = ui.select(
-                        options=['D4σ', 'FWHM'],
+                        options=metric_options,
                         value=state['display_metric'],
                     ).classes('w-20').props('dense')
-                    metric_select.on('update:model-value', lambda: _update_metric())
                     unit_select = ui.select(
                         options=['px', 'µm', 'mm'] if valid_pixel_pitch(state.get('pixel_size_um')) else ['px'],
                         value='µm' if state['display_unit'] == 'um' else state['display_unit'],
@@ -1453,17 +1453,6 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                         )
                 if not state.get('do_gaussian', False):
                     results_labels['r2'].set_text('')
-
-                def _update_metric():
-                    metric = metric_select.value
-                    state['display_metric'] = metric
-                    opts = []
-                    if state.get('compute_d4sigma', True): opts.append('D4σ')
-                    if state.get('compute_fwhm', True): opts.append('FWHM')
-                    if state.get('do_gaussian', False): opts.append('1/e²')
-                    metric_select.options = opts
-                    metric_select.value = metric if metric in opts else opts[0]
-                    metric_select.update()
 
                 ui.separator()
 
@@ -1679,9 +1668,46 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
     with ui.row().classes('w-full text-grey text-caption'):
         status_label = ui.label(state['status_text'])
 
-    # Keyboard shortcuts — use buttons in the UI instead
-
     # ====== Settings helper functions ======
+    def _sync_metric_controls():
+        d4_check.value = state['compute_d4sigma']
+        fwhm_check.value = state['compute_fwhm']
+        gauss_check.value = state['do_gaussian']
+        options = _enabled_width_metrics(state)
+        metric = state['display_metric']
+        if metric_select.options != options or metric_select.value != metric:
+            metric_select.set_options(options, value=metric)
+
+    def _on_compute_change(setting: str, enabled: bool):
+        # Synchronizing another page must not invalidate a published average.
+        if state[setting] == enabled:
+            return
+        with session.lock:
+            state[setting] = enabled
+            options = _enabled_width_metrics(state)
+            if not options:
+                state[setting] = True
+            else:
+                if state['display_metric'] not in options:
+                    state['display_metric'] = options[0]
+                if setting == 'do_gaussian':
+                    _reset_average_statistics()
+        _sync_metric_controls()
+        if not options:
+            ui.notify('Keep at least one width metric enabled.', type='warning')
+
+    def _on_metric_change():
+        if metric_select.value in _enabled_width_metrics(state):
+            state['display_metric'] = metric_select.value
+        else:
+            # A different page may have disabled this choice since the last tick.
+            _sync_metric_controls()
+
+    d4_check.on_value_change(lambda event: _on_compute_change('compute_d4sigma', event.value))
+    fwhm_check.on_value_change(lambda event: _on_compute_change('compute_fwhm', event.value))
+    gauss_check.on_value_change(lambda event: _on_compute_change('do_gaussian', event.value))
+    metric_select.on_value_change(_on_metric_change)
+
     def _xform_ref(old_ox, old_oy, new_w, new_h):
         """Transform Ref coordinates from old ROI origin to new ROI origin."""
         snap = state.get('_snap')
@@ -2067,6 +2093,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
     def _sync_page_camera_controls():
         if getattr(page_client, '_deleted', False):
             return
+        _sync_metric_controls()
         state_name = state.get('connection_state', 'disconnected')
         if not state['demo']:
             # A scan preserves each page's pending selection by identity. A

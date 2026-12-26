@@ -54,6 +54,45 @@ class TestMetricControls(unittest.TestCase):
             if listener.type == 'blur':
                 listener.handler()
 
+    def test_refresh_preserves_gaussian_and_disabled_options(self):
+        first = self.build_page()
+        self.checkbox(first, 'Gauss').value = True
+        self.metric(first).value = '1/e²'
+        self.checkbox(first, 'FWHM').value = False
+        generation = self.session.measurement_generation
+        refreshed = self.build_page()
+        self.assertEqual(self.metric(refreshed).options, ['D4σ', '1/e²'])
+        self.assertEqual(self.metric(refreshed).value, '1/e²')
+        self.assertEqual(self.session.measurement_generation, generation)
+
+    def test_stale_page_cannot_select_disabled_metric(self):
+        first, second = self.build_page(), self.build_page()
+        self.checkbox(first, 'FWHM').value = False
+        # A selection arrives before the second page's next refresh.
+        self.metric(second).value = 'FWHM'
+        self.assertEqual(self.metric(second).options, ['D4σ'])
+        self.assertEqual(self.metric(second).value, 'D4σ')
+        self.assertFalse(self.checkbox(second, 'FWHM').value)
+        self.assertEqual(self.state['display_metric'], 'D4σ')
+
+    def test_last_metric_stays_checked_without_invalidating_results(self):
+        client = self.build_page()
+        for name, label in [('D4σ', 'D4σ'), ('FWHM', 'FWHM'), ('Gauss', '1/e²')]:
+            with self.subTest(last=name):
+                self.checkbox(client, name).value = True
+                for other in ('D4σ', 'FWHM', 'Gauss'):
+                    if other != name:
+                        self.checkbox(client, other).value = False
+                generation = self.session.measurement_generation
+                with patch.object(ui, 'notify') as notify:
+                    self.checkbox(client, name).value = False
+                    notify.assert_called_once()
+                self.assertTrue(self.checkbox(client, name).value)
+                self.assertEqual(self.metric(client).options, [label])
+                self.assertEqual(self.metric(client).value, label)
+                self.assertEqual(self.state['display_metric'], label)
+                self.assertEqual(self.session.measurement_generation, generation)
+
     def test_settings_button_only_toggles_its_own_page(self):
         first, second = self.build_page(), self.build_page()
         button = next(e for e in first.elements.values()
