@@ -29,7 +29,8 @@ from typing import Optional
 import numpy as np
 
 from ._camera_base import (BaseCamera, DeviceInfo, CameraStatus,
-                           CameraError, CameraNotAvailable, register_backend)
+                           CameraError, CameraNotAvailable, CameraProbeCloseError,
+                           register_backend)
 from .utils import max_value_for_bit_depth, bit_depth_to_pixel_name
 
 # ---------------------------------------------------------------------------
@@ -139,107 +140,123 @@ class PhotometricsCamera(BaseCamera):
     # Device enumeration
     # ==================================================================
 
-    @staticmethod
-    def enumerate_devices() -> list[DeviceInfo]:
-        """Enumerate all connected PVCAM cameras.
-
-        Briefly opens each camera to read the real product name,
-        serial, and firmware, then closes immediately.
-        """
-        if not _PVCAM_AVAILABLE:
-            return []
-
-        PhotometricsCamera.init_sdk()
-        names = _PyVCAMCamera.get_available_camera_names()
-        devices = []
-        for i, name in enumerate(names):
-            cached = PhotometricsCamera._identity_cache.get(name)
-            model, serial, fw, transport_name = cached or (
-                name, "", "", "Unknown")
-            manufacturer = "Teledyne Photometrics"
-            # Briefly open to read real identity
+    @classmethod
+    def _device_info(cls, index: int, name: str, camera=None) -> DeviceInfo:
+        """Cached names are selection hints only. Never use one to verify a handle."""
+        model, serial, firmware, transport = cls._identity_cache.get(
+            name, (name, "", "", "Unknown"))
+        if camera is not None:
             try:
-                tmp = _PyVCAMCamera.select_camera(name)
-                tmp.open()
-                try:
-                    model = tmp.get_param(_const.PARAM_PRODUCT_NAME)
-                except Exception:
-                    pass
-                try:
-                    serial = tmp.serial_no
-                except Exception:
-                    pass
-                try:
-                    fw = tmp.cam_fw
-                except Exception:
-                    pass
-                try:
-                    if tmp.check_param(_const.PARAM_CAM_INTERFACE_TYPE):
-                        enums = tmp.read_enum(_const.PARAM_CAM_INTERFACE_TYPE)
-                        itype = tmp.get_param(_const.PARAM_CAM_INTERFACE_TYPE)
-                        # read_enum returns {name: value}; reverse to look up
-                        rev = {v: k for k, v in enums.items()}
-                        transport_name = rev.get(itype, f"Unknown({itype})")
-                except Exception:
-                    pass
-                tmp.close()
-                PhotometricsCamera._identity_cache[name] = (
-                    str(model), str(serial), str(fw), str(transport_name))
+                model = str(camera.get_param(_const.PARAM_PRODUCT_NAME))
             except Exception:
                 pass
+            try:
+                serial = str(camera.serial_no or "")
+            except Exception:
+                serial = ""
+            try:
+                firmware = str(camera.cam_fw)
+            except Exception:
+                pass
+            try:
+                if camera.check_param(_const.PARAM_CAM_INTERFACE_TYPE):
+                    enums = camera.read_enum(_const.PARAM_CAM_INTERFACE_TYPE)
+                    value = camera.get_param(_const.PARAM_CAM_INTERFACE_TYPE)
+                    transport = {v: k for k, v in enums.items()}.get(value, f"Unknown({value})")
+            except Exception:
+                pass
+        return DeviceInfo(
+            index=index, backend="photometrics", camera_name=name,
+            transport=0, transport_name=transport, model=model, serial=serial,
+            user_id="", ip="N/A", subnet_mask="N/A", gateway="N/A", mac="N/A",
+            firmware_version=firmware, device_version="",
+            manufacturer="Teledyne Photometrics",
+        )
 
-            d = DeviceInfo(
-                index=i,
-                transport=0,
-                transport_name=transport_name,
-                model=model,
-                serial=serial,
-                user_id="",
-                ip="N/A",
-                subnet_mask="N/A",
-                gateway="N/A",
-                mac="N/A",
-                firmware_version=fw,
-                device_version="",
-                manufacturer=manufacturer,
-                backend="photometrics",
-            )
-            devices.append(d)
+    @classmethod
+    def remember_device_info(cls, device: DeviceInfo):
+        """Cache only a completed probe or a connection adopted by the session."""
+        cls._identity_cache[device.camera_name] = (
+            device.model, device.serial, device.firmware_version, device.transport_name)
+
+    @classmethod
+    def enumerate_devices_without_opening(cls) -> list[DeviceInfo]:
+        """A Refresh while another camera is owned must never open a PVCAM handle."""
+        if not _PVCAM_AVAILABLE:
+            return []
+        names = _PyVCAMCamera.get_available_camera_names()
+        return [cls._device_info(index, name) for index, name in enumerate(names)]
+
+    @classmethod
+    def enumerate_devices(cls) -> list[DeviceInfo]:
+        """When no camera is owned, briefly open each name for serial readback."""
+        if not _PVCAM_AVAILABLE:
+            return []
+        cls.init_sdk()
+        devices = []
+        for index, name in enumerate(_PyVCAMCamera.get_available_camera_names()):
+            probe = cls()
+            probe._camera_name = name
+            probe._device_index = index
+            try:
+                probe._cam = _PyVCAMCamera.select_camera(name)
+                probe._cam.open()
+                probe._opened = True
+                device = cls._device_info(index, name, probe._cam)
+            except Exception:
+                device = cls._device_info(index, name)
+            finally:
+                # PyVCAM can raise during setup after acquiring a native handle.
+                if probe._cam is not None and (probe._opened or probe._cam.is_open):
+                    probe._opened = True
+                    try:
+                        probe.close()
+                    except CameraError as exc:
+                        raise CameraProbeCloseError(probe, exc) from exc
+            cls.remember_device_info(device)
+            devices.append(device)
         return devices
 
     # ==================================================================
     # Open / close
     # ==================================================================
 
+    def open_selected(self, device: DeviceInfo, *, exposure_us: float | None = None,
+                      gain: float | None = None):
+        self._open(device.index, exposure_us, gain, device)
+
     def open(self, device_index: int = 0,
              exposure_us: float | None = None, gain: float | None = None):
-        """Connect to a camera by enumeration index.
+        """Legacy index-only open. Use open_selected for an enumerated device."""
+        self._open(device_index, exposure_us, gain, None)
 
-        If *exposure_us* / *gain* are None (default), the camera's current
-        hardware values are read and kept.  Pass explicit values to override.
-        """
+    def _open(self, device_index: int, exposure_us: float | None,
+              gain: float | None, selected: DeviceInfo | None):
         if self._opened:
+            if selected is not None:
+                raise CameraError("Close the current camera before opening another.")
             return
 
         names = _PyVCAMCamera.get_available_camera_names()
-        if device_index >= len(names):
-            raise CameraError(
-                f"Device index {device_index} out of range "
-                f"(found {len(names)} cameras)"
-            )
-
+        if not 0 <= device_index < len(names):
+            raise CameraError(f"Camera index {device_index} unavailable. Refresh devices.")
+        if (selected is not None and selected.camera_name
+                and names[device_index] != selected.camera_name):
+            raise CameraError("Camera selection changed. Refresh devices.")
         self._camera_name = names[device_index]
         self._device_index = device_index
 
         try:
             self._cam = _PyVCAMCamera.select_camera(self._camera_name)
             self._cam.open()
-        except Exception as e:
-            raise CameraError(
-                f"Failed to open camera '{self._camera_name}': {e}"
-            ) from e
-
-        self._opened = True
+            self._opened = True
+            if selected is not None and selected.stable_id:
+                selected.verify_identity("photometrics", self._cam.serial_no)
+        except Exception as exc:
+            if self._cam is not None and (self._opened or self._cam.is_open):
+                self._opened = True
+                self.close()
+            raise CameraError(f"Failed to open camera '{names[device_index]}': {exc}") from exc
 
         # Read current hardware values for parameters not explicitly provided
         if exposure_us is None:
@@ -759,11 +776,9 @@ class PhotometricsCamera(BaseCamera):
 
     def get_device_info(self) -> Optional[DeviceInfo]:
         """Return DeviceInfo for the currently connected camera."""
-        devices = self.enumerate_devices()
-        for d in devices:
-            if d.index == self._device_index:
-                return d
-        return None
+        if not self._opened or self._cam is None:
+            return None
+        return self._device_info(self._device_index, self._camera_name, self._cam)
 
     # ==================================================================
     # Frame rate

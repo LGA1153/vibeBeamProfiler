@@ -18,17 +18,15 @@ import sys
 import threading
 import time
 from ctypes import (
-    POINTER,
     byref,
     c_bool,
     c_int64,
     c_ubyte,
     c_uint,
-    cast,
     memset,
     sizeof,
 )
-from dataclasses import dataclass, field
+from ipaddress import IPv4Address
 
 import numpy as np
 
@@ -108,6 +106,59 @@ _TRANSPORT_NAMES = {
 }
 
 
+def _enumerate_mvs_descriptors() -> list:
+    """Own descriptor copies because MVS can recycle the list on the next scan."""
+    device_list = MV_CC_DEVICE_INFO_LIST()
+    layers = (MV_GIGE_DEVICE | MV_USB_DEVICE | MV_GENTL_CAMERALINK_DEVICE
+              | MV_GENTL_CXP_DEVICE | MV_GENTL_XOF_DEVICE)
+    ret = MvCamera.MV_CC_EnumDevices(layers, device_list)
+    if ret != 0:
+        raise CameraError(f"EnumDevices failed: 0x{ret:08X}")
+    return [MV_CC_DEVICE_INFO.from_buffer_copy(device_list.pDeviceInfo[i].contents)
+            for i in range(device_list.nDeviceNum)]
+
+
+def _mvs_device_info(index: int, info) -> DeviceInfo:
+    """Decode the exact descriptor used for handle creation."""
+    layer = info.nTLayerType
+    entry = DeviceInfo(
+        index=index, backend="hikvision", transport=layer,
+        transport_name=_TRANSPORT_NAMES.get(layer, f"Unknown(0x{layer:08X})"),
+        model="", serial="", user_id="", manufacturer="", firmware_version="",
+        device_version="", ip="N/A", subnet_mask="N/A", gateway="N/A", mac="N/A",
+    )
+    if layer in (MV_GIGE_DEVICE, MV_GENTL_GIGE_DEVICE):
+        details = info.SpecialInfo.stGigEInfo
+        entry.ip = str(IPv4Address(details.nCurrentIp))
+        entry.subnet_mask = str(IPv4Address(details.nCurrentSubNetMask))
+        # MVS 4.7 spells this nDefultGateWay and stores MAC on the parent.
+        gateway = (details.nDefultGateWay if hasattr(details, "nDefultGateWay")
+                   else details.nDefaultGateWay)
+        entry.gateway = str(IPv4Address(gateway))
+        mac = (((info.nMacAddrHigh & 0xFFFF) << 32) | info.nMacAddrLow
+               if hasattr(info, "nMacAddrHigh") else details.nMACAddress)
+        entry.mac = mac.to_bytes(6, "big").hex(":").upper()
+    elif layer == MV_USB_DEVICE:
+        details = info.SpecialInfo.stUsb3VInfo
+    elif layer == MV_GENTL_CAMERALINK_DEVICE:
+        details = info.SpecialInfo.stCMLInfo
+    elif layer == MV_GENTL_CXP_DEVICE:
+        details = info.SpecialInfo.stCXPInfo
+    elif layer == MV_GENTL_XOF_DEVICE:
+        details = info.SpecialInfo.stXoFInfo
+    else:
+        return entry
+    entry.model = _decode_str(details.chModelName)
+    entry.serial = _decode_str(details.chSerialNumber)
+    entry.user_id = _decode_str(details.chUserDefinedName)
+    # Frame-grabber descriptors in MVS 4.7 use chVendorName.
+    entry.manufacturer = _decode_str(details.chManufacturerName
+                                     if hasattr(details, "chManufacturerName")
+                                     else details.chVendorName)
+    entry.firmware_version = entry.device_version = _decode_str(details.chDeviceVersion)
+    return entry
+
+
 # ---------------------------------------------------------------------------
 # HikvisionCamera
 # ---------------------------------------------------------------------------
@@ -164,122 +215,44 @@ class HikvisionCamera(BaseCamera):
         if not _MVS_AVAILABLE:
             return []
 
-        device_list = MV_CC_DEVICE_INFO_LIST()
-        tlayer = (
-            MV_GIGE_DEVICE | MV_USB_DEVICE
-            | MV_GENTL_CAMERALINK_DEVICE | MV_GENTL_CXP_DEVICE
-            | MV_GENTL_XOF_DEVICE
-        )
-        ret = MvCamera.MV_CC_EnumDevices(tlayer, device_list)
-        if ret != 0:
-            return []
-
-        devices = []
-        for i in range(device_list.nDeviceNum):
-            info = cast(device_list.pDeviceInfo[i], POINTER(MV_CC_DEVICE_INFO)).contents
-            entry = DeviceInfo(
-                index=i,
-                transport=info.nTLayerType,
-                transport_name=_TRANSPORT_NAMES.get(info.nTLayerType, f"Unknown(0x{info.nTLayerType:08X})"),
-                model="",
-                serial="",
-                user_id="",
-                ip="N/A",
-                subnet_mask="N/A",
-                gateway="N/A",
-                mac="N/A",
-                firmware_version="",
-                device_version="",
-                manufacturer="",
-            )
-
-            if info.nTLayerType in (MV_GIGE_DEVICE, MV_GENTL_GIGE_DEVICE):
-                g = info.SpecialInfo.stGigEInfo
-                entry.model = _decode_str(g.chModelName)
-                entry.serial = _decode_str(g.chSerialNumber)
-                entry.user_id = _decode_str(g.chUserDefinedName)
-                entry.manufacturer = _decode_str(g.chManufacturerName)
-                entry.firmware_version = _decode_str(g.chDeviceVersion)
-                entry.device_version = _decode_str(g.chDeviceVersion)
-                nip = g.nCurrentIp
-                entry.ip = f"{(nip>>24)&0xFF}.{(nip>>16)&0xFF}.{(nip>>8)&0xFF}.{nip&0xFF}"
-                nsip = g.nCurrentSubNetMask
-                entry.subnet_mask = f"{(nsip>>24)&0xFF}.{(nsip>>16)&0xFF}.{(nsip>>8)&0xFF}.{nsip&0xFF}"
-                ngw = g.nDefaultGateWay
-                entry.gateway = f"{(ngw>>24)&0xFF}.{(ngw>>16)&0xFF}.{(ngw>>8)&0xFF}.{ngw&0xFF}"
-                mac = g.nMACAddress
-                entry.mac = f"{(mac>>40)&0xFF:02X}:{(mac>>32)&0xFF:02X}:{(mac>>24)&0xFF:02X}:{(mac>>16)&0xFF:02X}:{(mac>>8)&0xFF:02X}:{mac&0xFF:02X}"
-
-            elif info.nTLayerType == MV_USB_DEVICE:
-                u = info.SpecialInfo.stUsb3VInfo
-                entry.model = _decode_str(u.chModelName)
-                entry.serial = _decode_str(u.chSerialNumber)
-                entry.user_id = _decode_str(u.chUserDefinedName)
-                entry.manufacturer = _decode_str(u.chManufacturerName)
-                entry.firmware_version = _decode_str(u.chDeviceVersion)
-                entry.device_version = _decode_str(u.chDeviceVersion)
-
-            elif info.nTLayerType == MV_GENTL_CAMERALINK_DEVICE:
-                c = info.SpecialInfo.stCMLInfo
-                entry.model = _decode_str(c.chModelName)
-                entry.serial = _decode_str(c.chSerialNumber)
-                entry.user_id = _decode_str(c.chUserDefinedName)
-                entry.manufacturer = _decode_str(c.chManufacturerName)
-                entry.firmware_version = _decode_str(c.chDeviceVersion)
-                entry.device_version = _decode_str(c.chDeviceVersion)
-
-            elif info.nTLayerType == MV_GENTL_CXP_DEVICE:
-                c = info.SpecialInfo.stCXPInfo
-                entry.model = _decode_str(c.chModelName)
-                entry.serial = _decode_str(c.chSerialNumber)
-                entry.user_id = _decode_str(c.chUserDefinedName)
-                entry.manufacturer = _decode_str(c.chManufacturerName)
-                entry.firmware_version = _decode_str(c.chDeviceVersion)
-                entry.device_version = _decode_str(c.chDeviceVersion)
-
-            elif info.nTLayerType == MV_GENTL_XOF_DEVICE:
-                x = info.SpecialInfo.stXoFInfo
-                entry.model = _decode_str(x.chModelName)
-                entry.serial = _decode_str(x.chSerialNumber)
-                entry.user_id = _decode_str(x.chUserDefinedName)
-                entry.manufacturer = _decode_str(x.chManufacturerName)
-                entry.firmware_version = _decode_str(x.chDeviceVersion)
-                entry.device_version = _decode_str(x.chDeviceVersion)
-
-            devices.append(entry)
-        return devices
+        return [_mvs_device_info(index, info)
+                for index, info in enumerate(_enumerate_mvs_descriptors())]
 
     # ==================================================================
     # Open / close
     # ==================================================================
 
+    def open_selected(self, device: DeviceInfo, *, exposure_us: float | None = None,
+                      gain: float | None = None):
+        self._open(device.index, exposure_us, gain, device)
+
     def open(self, device_index: int = 0,
              exposure_us: float | None = None, gain: float | None = None):
-        """Connect to a camera by enumeration index.
+        """Legacy index-only open. Use open_selected for an enumerated device."""
+        self._open(device_index, exposure_us, gain, None)
 
-        If *exposure_us* / *gain* are None (default), the camera's current
-        hardware values are read and kept.  Pass explicit values to override.
-        """
+    def _open(self, device_index: int, exposure_us: float | None,
+              gain: float | None, selected: DeviceInfo | None):
         if self._opened:
+            if selected is not None:
+                raise CameraError("Close the current camera before opening another.")
             return
+        if self._cam is not None:
+            raise CameraError("Previous camera handle has not been released")
 
-        device_list = MV_CC_DEVICE_INFO_LIST()
-        tlayer = (
-            MV_GIGE_DEVICE | MV_USB_DEVICE
-            | MV_GENTL_CAMERALINK_DEVICE | MV_GENTL_CXP_DEVICE
-            | MV_GENTL_XOF_DEVICE
-        )
-        ret = MvCamera.MV_CC_EnumDevices(tlayer, device_list)
-        if ret != 0:
-            raise CameraError(f"EnumDevices failed: 0x{ret:08X}")
-        if device_index >= device_list.nDeviceNum:
-            raise CameraError(
-                f"Device index {device_index} out of range "
-                f"(found {device_list.nDeviceNum})"
-            )
-        self._device_info = cast(
-            device_list.pDeviceInfo[device_index], POINTER(MV_CC_DEVICE_INFO)
-        ).contents
+        descriptors = _enumerate_mvs_descriptors()
+        if not 0 <= device_index < len(descriptors):
+            raise CameraError(f"Camera index {device_index} unavailable. Refresh devices.")
+        if selected is not None:
+            devices = [_mvs_device_info(i, info) for i, info in enumerate(descriptors)]
+            candidate = devices[device_index]
+            selected.verify_identity("hikvision", candidate.serial, candidate.mac)
+            if selected.stable_id:
+                if sum(d.stable_id == selected.stable_id for d in devices) != 1:
+                    raise CameraError("Ambiguous camera identity. Refresh devices.")
+            elif candidate.model != selected.model or candidate.stable_id:
+                raise CameraError("Camera selection changed. Refresh devices.")
+        self._device_info = descriptors[device_index]
         self._device_index = device_index
 
         handle = MvCamera()
@@ -300,34 +273,35 @@ class HikvisionCamera(BaseCamera):
                 f"Device may be in use by another application."
             )
 
-        # GigE packet size
-        if self._device_info.nTLayerType in (MV_GIGE_DEVICE, MV_GENTL_GIGE_DEVICE):
-            pkt = self._cam.MV_CC_GetOptimalPacketSize()
-            if pkt > 0:
-                self._cam.MV_CC_SetIntValue("GevSCPSPacketSize", pkt)
-
-        self._cam.MV_CC_SetEnumValue("TriggerMode", MV_TRIGGER_MODE_OFF)
-
-        # Read current hardware values for parameters not explicitly provided
-        if exposure_us is None:
-            cur = self.get_float_param("ExposureTime")
-            self._exposure_us = cur if cur else 5000.0
-        else:
-            self._exposure_us = exposure_us
-        if gain is None:
-            cur = self.get_float_param("Gain")
-            self._gain_db = cur if cur else 0.0
-        else:
-            self._gain_db = gain
-
+        self._opened = True
         try:
+            # Confirm the actual handle before even writing trigger/packet settings.
+            if selected is not None and selected.stable_id:
+                serial = self.get_string_param("DeviceSerialNumber")
+                if serial and selected.stable_id.startswith("hikvision:serial:"):
+                    selected.verify_identity("hikvision", serial)
+                else:
+                    opened = MV_CC_DEVICE_INFO()
+                    ret = self._cam.MV_CC_GetDeviceInfo(opened)
+                    if ret != 0:
+                        raise CameraError(f"Cannot verify camera identity: 0x{ret:08X}")
+                    actual = _mvs_device_info(device_index, opened)
+                    selected.verify_identity("hikvision", actual.serial, actual.mac)
+
+            if self._device_info.nTLayerType in (MV_GIGE_DEVICE, MV_GENTL_GIGE_DEVICE):
+                pkt = self._cam.MV_CC_GetOptimalPacketSize()
+                if pkt > 0:
+                    self._cam.MV_CC_SetIntValue("GevSCPSPacketSize", pkt)
+            self._cam.MV_CC_SetEnumValue("TriggerMode", MV_TRIGGER_MODE_OFF)
+
+            self._exposure_us = (exposure_us if exposure_us is not None
+                                 else self.get_float_param("ExposureTime") or 5000.0)
+            self._gain_db = (gain if gain is not None
+                             else self.get_float_param("Gain") or 0.0)
             self._set_exposure_gain()
         except Exception:
-            self._cam.MV_CC_CloseDevice()
-            self._cam.MV_CC_DestroyHandle()
-            self._cam = None
+            self.close()
             raise
-        self._opened = True
 
     def close(self):
         if self._streaming or self._thread is not None:
@@ -522,11 +496,9 @@ class HikvisionCamera(BaseCamera):
 
     def get_device_info(self) -> DeviceInfo | None:
         """Return the DeviceInfo for the currently connected camera."""
-        devices = self.enumerate_devices()
-        for d in devices:
-            if d.index == self._device_index:
-                return d
-        return None
+        if not self._opened or self._device_info is None:
+            return None
+        return _mvs_device_info(self._device_index, self._device_info)
 
     # ==================================================================
     # Parameter API — typed getters/setters via GenICam string keys
@@ -845,13 +817,10 @@ class HikvisionCamera(BaseCamera):
             return {}
         if self._device_info.nTLayerType not in (MV_GIGE_DEVICE, MV_GENTL_GIGE_DEVICE):
             return {}
-        g = self._device_info.SpecialInfo.stGigEInfo
-        nip = g.nCurrentIp
+        device = _mvs_device_info(self._device_index, self._device_info)
         return {
-            "ip": f"{(nip>>24)&0xFF}.{(nip>>16)&0xFF}.{(nip>>8)&0xFF}.{nip&0xFF}",
-            "subnet": f"{(g.nCurrentSubNetMask>>24)&0xFF}.{(g.nCurrentSubNetMask>>16)&0xFF}.{(g.nCurrentSubNetMask>>8)&0xFF}.{g.nCurrentSubNetMask&0xFF}",
-            "gateway": f"{(g.nDefaultGateWay>>24)&0xFF}.{(g.nDefaultGateWay>>16)&0xFF}.{(g.nDefaultGateWay>>8)&0xFF}.{g.nDefaultGateWay&0xFF}",
-            "mac": f"{(g.nMACAddress>>40)&0xFF:02X}:{(g.nMACAddress>>32)&0xFF:02X}:{(g.nMACAddress>>24)&0xFF:02X}:{(g.nMACAddress>>16)&0xFF:02X}:{(g.nMACAddress>>8)&0xFF:02X}:{g.nMACAddress&0xFF:02X}",
+            "ip": device.ip, "subnet": device.subnet_mask,
+            "gateway": device.gateway, "mac": device.mac,
             "packet_size": self.get_int_param("GevSCPSPacketSize"),
             "packet_size_optimal": self._cam.MV_CC_GetOptimalPacketSize() if self._cam else 0,
         }

@@ -1,7 +1,7 @@
 import asyncio
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -277,6 +277,73 @@ class TestRecoveryPolicy(unittest.TestCase):
 
 
 class TestGuiReconnect(unittest.TestCase):
+    def test_reordered_open_cannot_restore_settings_to_another_camera(self):
+        devices = [make_device(i, serial) for i, serial in enumerate(('A', 'B'))]
+        calls = Mock()
+
+        class ReorderedBackend(BaseCamera):
+            @staticmethod
+            def is_sdk_available():
+                return True
+
+            @staticmethod
+            def enumerate_devices():
+                return devices
+
+            def open(self, device_index=0):
+                self.serial = ('B', 'A')[device_index]
+                self._opened = True
+                calls.open(self.serial)
+
+            def get_status(self):
+                return CameraStatus(backend='fake', device_serial=self.serial)
+
+            def stop_streaming(self):
+                self._streaming = False
+
+            def close(self):
+                self._opened = False
+                calls.close(self.serial)
+
+            set_exposure = calls.set_exposure
+            set_gain = calls.set_gain
+            set_roi = calls.set_roi
+            reset_roi = calls.reset_roi
+            start_streaming = calls.start_streaming
+
+        state = dict(mgr=None, demo=False, camera_index=0, _devices=devices,
+                     _current_device_id=devices[0].stable_id,
+                     _current_device_info=devices[0], _roi=(0, 0, 64, 48))
+        build_app(shared=state)
+        self.addCleanup(state['_camera_session'].analysis.stop)
+
+        async def exercise():
+            old = ReorderedBackend()
+            old.serial = 'A'
+            old._opened = True
+            state.update(mgr=old, connection_state='connected')
+            state['_check_camera_health']()
+            await state['_recovery_task']
+            self.assertEqual(state['connection_state'], 'disconnected')
+            self.assertIsNone(state['mgr'])
+            self.assertEqual(state['_current_device_id'], devices[0].stable_id)
+            calls.open.assert_called_once_with('B')
+            calls.close.assert_called_with('B')
+            await state['_reconnect'](devices[0])
+            self.assertEqual(state['connection_state'], 'disconnected')
+            self.assertIsNone(state['mgr'])
+            self.assertEqual(calls.open.call_count, 2)
+            calls.set_exposure.assert_not_called()
+            calls.set_gain.assert_not_called()
+            calls.set_roi.assert_not_called()
+            calls.reset_roi.assert_not_called()
+            calls.start_streaming.assert_not_called()
+
+        with patch.dict(_camera_base._BACKEND_REGISTRY, {'fake': ReorderedBackend}, clear=True), \
+                patch('live_profiler_web.RECONNECT_ATTEMPT_DELAYS', (0.0,)), \
+                patch('live_profiler_web._camera_log'):
+            asyncio.run(exercise())
+
     def test_auto_exposure_and_reconnect_operations_are_coordinated(self):
         device = make_device(backend='fake-ui')
 

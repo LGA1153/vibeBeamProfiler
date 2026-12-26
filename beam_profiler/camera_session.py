@@ -381,6 +381,28 @@ class CameraSessionController:
         self.state['status_text'] = 'Camera stop failed; retry Reconnect. See terminal.'
         self.invalidate()
 
+    async def open_for_reconnect(self, generation: int, open_camera, device, snapshot):
+        """Own the transition until the new handle is ready or confirmed closed.
+
+        Manual selection and shutdown may supersede a blocked SDK call. Neither
+        may acquire the camera lock before the discarded handle has been closed.
+        The caller must adopt a returned configuration before its next await.
+        """
+        async with self.operation_lock:
+            if generation != self.state['_recovery_generation']:
+                return None
+            manager = self.state.get('mgr')
+            if manager is not None or self.retained_manager is not None:
+                self.state['mgr'] = None
+                await self.run_io(self.close_camera, manager)
+                if generation != self.state['_recovery_generation']:
+                    return None
+            result = await self.run_io(open_camera, device, snapshot)
+            if generation != self.state['_recovery_generation']:
+                await self.run_io(self.close_camera, result['manager'])
+                return None
+            return result
+
     def close_camera(self, manager):
         """Blocking; failed close keeps a strong reference and blocks new opens."""
         manager = self.retained_manager or manager

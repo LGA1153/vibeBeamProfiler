@@ -30,6 +30,19 @@ from .auto_exposure import (
 # ============================================================================
 
 
+def _stable_camera_id(backend: str, serial: str, mac: str) -> str | None:
+    serial = serial.strip()
+    if serial and serial.upper() not in {"N/A", "UNKNOWN", "NONE"}:
+        return f"{backend}:serial:{serial}"
+
+    mac = mac.strip().lower().replace("-", ":")
+    if mac and mac.upper() not in {"N/A", "UNKNOWN", "NONE"}:
+        compact = mac.replace(":", "")
+        if compact and set(compact) != {"0"}:
+            return f"{backend}:mac:{mac}"
+    return None
+
+
 @dataclass
 class DeviceInfo:
     """Full information about one discovered camera.
@@ -52,6 +65,7 @@ class DeviceInfo:
     device_version: str
     manufacturer: str
     backend: str = ""
+    camera_name: str = ""  # PVCAM selection key, not a physical identity
 
     @property
     def stable_id(self) -> Optional[str]:
@@ -61,16 +75,16 @@ class DeviceInfo:
         after a USB/GigE device is unplugged and reconnected.  Serial numbers
         are preferred; a non-placeholder MAC address is used as a fallback.
         """
-        serial = self.serial.strip()
-        if serial and serial.upper() not in {"N/A", "UNKNOWN", "NONE"}:
-            return f"{self.backend}:serial:{serial}"
+        return _stable_camera_id(self.backend, self.serial, self.mac)
 
-        mac = self.mac.strip().lower().replace("-", ":")
-        if mac and mac.upper() not in {"N/A", "UNKNOWN", "NONE"}:
-            compact = mac.replace(":", "")
-            if compact and set(compact) != {"0"}:
-                return f"{self.backend}:mac:{mac}"
-        return None
+    def verify_identity(self, backend: str, serial: str, mac: str = ""):
+        """A missing readback cannot confirm a previously known identity."""
+        expected = self.stable_id
+        observed = _stable_camera_id(backend, serial or "", mac or "")
+        if expected and observed != expected:
+            print(f"[camera] identity mismatch: expected={expected}, observed={observed}",
+                  flush=True)
+            raise CameraError("Camera identity changed or unavailable. Refresh devices.")
 
     def summary(self) -> str:
         lines = [
@@ -213,6 +227,14 @@ class CameraStopError(CameraError):
     """Acquisition termination was not confirmed; keep hardware ownership."""
 
 
+class CameraProbeCloseError(CameraStopError):
+    """Enumeration left a handle open. The session must take ownership."""
+
+    def __init__(self, manager: "BaseCamera", cause: Exception):
+        super().__init__(f"Camera scan could not release the device: {cause}")
+        self.manager = manager
+
+
 # ============================================================================
 # BaseCamera
 # ============================================================================
@@ -283,6 +305,11 @@ class BaseCamera:
         """Return a list of all connected devices for this backend."""
         raise NotImplementedError
 
+    @classmethod
+    def enumerate_devices_without_opening(cls) -> list[DeviceInfo]:
+        """Backends that probe by opening cameras must override this method."""
+        return cls.enumerate_devices()
+
     # ---- open / close -----------------------------------------------
 
     def open(self, device_index: int = 0,
@@ -293,6 +320,24 @@ class BaseCamera:
         hardware values. Pass explicit values to override.
         """
         raise NotImplementedError
+
+    def open_selected(self, device: DeviceInfo, *, exposure_us: float | None = None,
+                      gain: float | None = None):
+        """Verify the opened handle before applying settings to a selected camera.
+
+        Backends that write during open must override this and check earlier.
+        The caller owns cleanup on failure, including a failed identity check.
+        """
+        if self.is_open:
+            raise CameraError("Close the current camera before opening another.")
+        self.open(device_index=device.index)
+        if device.stable_id:
+            status = self.get_status()
+            device.verify_identity(status.backend or device.backend, status.device_serial)
+        if exposure_us is not None:
+            self.set_exposure(exposure_us)
+        if gain is not None:
+            self.set_gain(gain)
 
     def close(self):
         """Disconnect from the camera and release SDK resources."""
@@ -752,7 +797,9 @@ def available_backends() -> list[str]:
     return result
 
 
-def enumerate_all_devices_with_errors() -> "tuple[list[DeviceInfo], dict[str, str]]":
+def enumerate_all_devices_with_errors(
+    *, allow_camera_open: bool = True,
+) -> tuple[list[DeviceInfo], dict[str, str]]:
     """Enumerate installed backends and retain per-backend failures."""
     all_devices: list[DeviceInfo] = []
     errors: dict[str, str] = {}
@@ -764,9 +811,14 @@ def enumerate_all_devices_with_errors() -> "tuple[list[DeviceInfo], dict[str, st
             errors[backend_name] = str(exc) or exc.__class__.__name__
             continue
         try:
-            for device in cls.enumerate_devices():
+            devices = (cls.enumerate_devices() if allow_camera_open
+                       else cls.enumerate_devices_without_opening())
+            for device in devices:
                 device.backend = backend_name
                 all_devices.append(device)
+        except CameraProbeCloseError:
+            # A remaining handle prohibits opening even a different backend.
+            raise
         except Exception as exc:
             errors[backend_name] = str(exc) or exc.__class__.__name__
     return all_devices, errors

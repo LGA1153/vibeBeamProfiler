@@ -12,6 +12,7 @@ Usage:
 """
 
 import sys, os, time, math, asyncio, atexit, argparse, socket
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -35,9 +36,9 @@ from beam_profiler.measurement_statistics import (
 )
 from beam_profiler.utils import max_value_for_bit_depth
 from beam_profiler.analysis_service import frame_conversion_warning
-from beam_profiler._camera_base import CameraStopError
+from beam_profiler._camera_base import CameraProbeCloseError, CameraStopError
 from beam_profiler.camera_session import (
-    get_camera_session, read_camera_configuration, valid_pixel_pitch,
+    CameraSessionController, get_camera_session, read_camera_configuration, valid_pixel_pitch,
 )
 
 # ---------------------------------------------------------------------------
@@ -349,6 +350,17 @@ def _camera_log(message: str):
     """Write a timestamped camera recovery message to the shell."""
     timestamp = time.strftime('%Y-%m-%d %H:%M:%S')
     print(f'{timestamp} [camera] {message}', flush=True)
+
+
+def _scan_camera_devices(session: CameraSessionController):
+    """Blocking. The caller owns camera operations during startup or a rescan."""
+    try:
+        return enumerate_all_devices_with_errors(
+            allow_camera_open=(session.state.get('mgr') is None and session.retained_manager is None))
+    except CameraProbeCloseError as exc:
+        session.retain_failed_stop(exc.manager, exc)
+        _camera_log(str(exc))
+        return [], {'photometrics': 'Camera release failed. Refresh and reconnect.'}
 
 
 def camera_stale_timeout(exposure_us: float) -> float:
@@ -1889,8 +1901,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         _camera_log('device scan started')
         try:
             async with operation_lock:
-                devices, errors = await session.run_io(
-                    enumerate_all_devices_with_errors)
+                devices, errors = await session.run_io(_scan_camera_devices, session)
             state['_devices'] = devices
             state['_device_errors'] = errors
             error_text = ('; '.join(f'{name}: {error}'
@@ -1946,16 +1957,26 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
     def _safe_close(manager):
         session.close_camera(manager)
 
-    def _open_camera(device, snapshot=None):
-        """Blocking SDK work; called through ``run.io_bound``."""
+    def _open_camera(device, snapshot=None, *, listed_ids=(), saved_snapshots=None):
+        """Blocking SDK work. Publish newly learned identities only upon adoption."""
         if session.retained_manager is not None:
             raise CameraStopError("Previous camera has not stopped")
         manager = get_camera_class(device.backend)()
         warnings = []
+        discovered = None
         reference_restore_ok = True
         background_restore_ok = True
         try:
-            manager.open(device_index=device.index)
+            manager.open_selected(device)
+            if saved_snapshots is not None:
+                # A passive PVCAM scan can only supply the camera name for a new
+                # device. Resolve its serial from this exact handle before restore.
+                actual = manager.get_device_info()
+                if actual is not None and actual.stable_id:
+                    if actual.stable_id in listed_ids:
+                        raise RuntimeError('Ambiguous camera identity. Refresh devices.')
+                    discovered = actual
+                    snapshot = saved_snapshots.get(actual.stable_id)
             if snapshot:
                 readout = snapshot.get('readout_config') or {}
                 if readout:
@@ -2000,17 +2021,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 manager.reset_roi()
 
             manager.start_streaming()
-            camera_status = manager.get_status()
-            roi_data = manager.get_roi()
-            formats = manager.get_supported_pixel_formats()
-            readout_configs = manager.get_supported_readout_configs()
-            current_readout = manager.get_readout_config()
-            exposure_limits = manager.get_exposure_limits()
-            try:
-                gain_info = manager.get_gain_info()
-            except Exception:
-                gain_info = {'value': 0, 'min': 0, 'max': 30,
-                             'step': 0.1, 'label': 'Gain', 'unit': ''}
+            configuration = read_camera_configuration(manager)
+            camera_status = configuration['status']
             reference_compatible = (
                 reference_restore_ok and
                 (not snapshot or camera_reference_snapshot_compatible(
@@ -2022,14 +2034,9 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                     snapshot, camera_status))
             )
             return {
-                'manager': manager,
-                'status': camera_status,
-                'roi': roi_data,
-                'formats': formats,
-                'readout_configs': readout_configs,
-                'current_readout': current_readout,
-                'exposure_limits': exposure_limits,
-                'gain_info': gain_info,
+                **configuration,
+                'discovered_device': discovered,
+                'restored_snapshot': snapshot if discovered is not None else None,
                 'reference_compatible': reference_compatible,
                 'background_compatible': background_compatible,
                 'warnings': warnings,
@@ -2166,6 +2173,7 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             _notify('Select a camera first', type='warning')
             return
         state['_recovery_generation'] += 1
+        generation = state['_recovery_generation']
         source_device = state.get('_current_device_info')
         source_snapshot = _make_reconnect_snapshot()
         devices = state.get('_devices', [])
@@ -2196,11 +2204,6 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                     'Current camera Ref/background cannot be remembered '
                     'because its identity is unavailable or ambiguous.'
                 )
-        if target_cache_id is None:
-            identity_warnings.append(
-                'Selected camera Ref/background cannot be remembered '
-                'because its identity is unavailable or ambiguous.'
-            )
         _camera_log(
             f'manual reconnect requested: backend={device.backend}, '
             f'index={device.index}, '
@@ -2213,16 +2216,39 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         reconnect_button.disable()
         result = None
         try:
-            async with operation_lock:
-                old_manager = state.get('mgr')
-                state['mgr'] = None
-                await session.run_io(_safe_close, old_manager)
-                result = await session.run_io(
-                    _open_camera, device, target_snapshot)
+            opener = _open_camera
+            if device.backend == 'photometrics' and device.stable_id is None:
+                opener = partial(_open_camera, listed_ids=tuple(d.stable_id for d in devices),
+                                 saved_snapshots=snapshots_by_id.copy())
+            result = await session.open_for_reconnect(
+                generation, opener, device, target_snapshot)
+            if result is None:
+                return
+            discovered = result['discovered_device']
+            if discovered is not None:
+                devices = [
+                    discovered if d.backend == device.backend and d.camera_name == device.camera_name
+                    else d for d in state['_devices']
+                ]
+                target_cache_id = unique_device_stable_id(devices, discovered)
+                if target_cache_id is None:
+                    raise RuntimeError('Camera selection changed. Refresh devices.')
+                device = discovered
+                target_snapshot = result.pop('restored_snapshot')
+                restored_from_cache = bool(target_snapshot)
+            if target_cache_id is None:
+                identity_warnings.append(
+                    'Selected camera Ref/background cannot be remembered '
+                    'because its identity is unavailable or ambiguous.'
+                )
             _apply_connected_camera(
                 device, result, target_snapshot,
                 camera_changed=camera_changed,
                 restored_from_cache=restored_from_cache)
+            if discovered is not None:
+                result['manager'].remember_device_info(discovered)
+                state['_devices'] = devices
+                _update_device_options(devices, target_cache_id)
             if target_cache_id:
                 snapshots_by_id[target_cache_id] = _make_reconnect_snapshot()
             _camera_log(
@@ -2233,11 +2259,13 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
             _notify(f'Connected: [{device.backend}] {result["status"].device_model}',
                     type='positive')
         except Exception as exc:
-            failed_manager = result.get('manager') if result else state.get('mgr')
-            if failed_manager is not None:
-                state['mgr'] = None
-                await session.run_io(_safe_close, failed_manager)
+            if result is not None:
+                async with operation_lock:
+                    state['mgr'] = None
+                    await session.run_io(_safe_close, result['manager'])
             _camera_log(f'manual reconnect failed: {exc}')
+            if generation != state['_recovery_generation']:
+                return
             _set_connection_state(
                 'disconnected', str(exc),
                 f'Connection failed: {exc}', 'negative')
@@ -2249,6 +2277,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
     state['_reconnect'] = reconnect
 
     async def _auto_recover(reason: str, generation: int):
+        if generation != state['_recovery_generation']:
+            return
         snapshot = _make_reconnect_snapshot()
         target_id = snapshot.get('stable_id')
         if not target_id:
@@ -2256,9 +2286,13 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 f'automatic reconnect unavailable: {reason}; '
                 'device has no stable serial number or MAC')
             async with operation_lock:
+                if generation != state['_recovery_generation']:
+                    return
                 old_manager = state.get('mgr')
                 state['mgr'] = None
                 await session.run_io(_safe_close, old_manager)
+            if generation != state['_recovery_generation']:
+                return
             _set_connection_state(
                 'disconnected', 'camera has no stable serial number or MAC',
                 'Camera disconnected; automatic reconnect is unavailable for this device',
@@ -2276,6 +2310,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
         try:
             _camera_log('closing stale camera handle')
             async with operation_lock:
+                if generation != state['_recovery_generation']:
+                    return
                 old_manager = state.get('mgr')
                 state['mgr'] = None
                 await session.run_io(_safe_close, old_manager)
@@ -2316,10 +2352,9 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                     _camera_log(
                         f'original camera found at [{device.backend}] index '
                         f'{device.index}; opening')
-                    async with operation_lock:
-                        result = await session.run_io(_open_camera, device, snapshot)
-                    if generation != state.get('_recovery_generation'):
-                        await session.run_io(_safe_close, result['manager'])
+                    result = await session.open_for_reconnect(
+                        generation, _open_camera, device, snapshot)
+                    if result is None:
                         return
                     _apply_connected_camera(device, result, snapshot)
                     _camera_log(
@@ -2328,11 +2363,12 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                     _notify('Camera reconnected automatically', type='positive')
                     return
                 except Exception as exc:
-                    failed_manager = (result.get('manager') if result else
-                                      state.get('mgr'))
-                    if failed_manager is not None:
-                        state['mgr'] = None
-                        await session.run_io(_safe_close, failed_manager)
+                    if result is not None:
+                        async with operation_lock:
+                            state['mgr'] = None
+                            await session.run_io(_safe_close, result['manager'])
+                    if generation != state['_recovery_generation']:
+                        return
                     last_error = str(exc)
                     _camera_log(
                         f'automatic reconnect attempt {attempt}/{total_attempts} '
@@ -2385,6 +2421,8 @@ def build_app(camera_index: int = -1, demo: bool = False, shared: dict | None = 
                 _camera_log(
                     f'automatic recovery task crashed: '
                     f'{exc.__class__.__name__}: {exc}')
+                if generation != state['_recovery_generation']:
+                    return
                 _set_connection_state(
                     'disconnected', f'recovery task failed: {exc}',
                     'Automatic reconnect stopped unexpectedly; click Refresh and Reconnect.',
@@ -3236,9 +3274,11 @@ def main():
                 get_camera_class(name).init_sdk()
             except Exception:
                 pass
-        all_devs, enum_errors = enumerate_all_devices_with_errors()
+        all_devs, enum_errors = _scan_camera_devices(application_session)
         shared['_devices'] = all_devs
         shared['_device_errors'] = enum_errors
+        if application_session.retained_manager is not None:
+            return
         idx = camera_index
         if idx < 0 or idx >= len(all_devs):
             print(f'Camera {idx} not found (have {len(all_devs)} device(s))')
@@ -3253,7 +3293,7 @@ def main():
         try:
             cls = get_camera_class(d.backend)
             mgr = cls()
-            mgr.open(device_index=d.index, exposure_us=10000, gain=0)
+            mgr.open_selected(d, exposure_us=10000, gain=0)
             mgr.reset_roi()  # ensure full sensor
             mgr.start_streaming()
             shared['mgr'] = mgr
@@ -3263,9 +3303,10 @@ def main():
             shared['_current_device_info'] = d
             shared['connection_state'] = 'connected'
             shared['connection_error'] = ''
-            st = mgr.get_status()
+            configuration = read_camera_configuration(mgr)
+            st = configuration['status']
             application_session.apply_connection(
-                d, read_camera_configuration(mgr), None, PIXEL_SIZE_UM)
+                d, configuration, None, PIXEL_SIZE_UM)
             shared['status_text'] = (
                 f"[{st.backend}] {st.device_model} | {st.width}x{st.height} | "
                 f"{st.pixel_format} | {st.transport}")
