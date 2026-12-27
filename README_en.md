@@ -150,12 +150,15 @@ computer on a trusted network, run `python live_profiler_web.py --allow-lan`.
 This listens on every IPv4 interface. The app has no login, so anyone who can
 reach the port can take control. The option cannot be combined with `--native`.
 
-On first use, select a device in **Available**, click **Connect**, then click
-**Start**. In subsequent sessions, **Settings → Camera → Restore last camera at
+On first use, select a device in **Available** and click **Connect** to start
+acquisition. If A is running, connecting B verifies B first, then stops A
+and keeps it connected. B starts only after A has stopped. To switch back,
+select A in **Connected** and click **Start**.
+**Settings → Camera → Restore last camera at
 startup** is on by default. The app records the last camera you successfully
 opened and its latest Active or Standby state in `runtime/user_settings.json`.
-If you open B while A is streaming, B is the startup target, even if B stays
-in standby. Normal **Quit** preserves this choice. Disconnecting that device
+If you connect B and then click **Stop**, the next launch restores B in
+standby. Normal **Quit** preserves this choice. Disconnecting that device
 or using **Disconnect All** clears it. If you disabled startup restore, a
 damaged device record will not turn it back on when you connect manually.
 The settings file accepts UTF-8 with or without a BOM. Duplicate fields
@@ -563,7 +566,7 @@ opens a camera or starts acquisition.
 | Action | Effect |
 | --- | --- |
 | **Refresh** (circular arrow) | Rescan initialized backends without opening handles. A scan error is reported separately from an empty list. The pending selection clears if its serial or MAC no longer matches exactly one device. PVCAM may supply only a name. Cached serials are hints until checked on the open handle. |
-| **Connect** | Open the selected available device, verify its identity and read its settings. It enters **Standby** and can still be unavailable to other applications. Repeat for additional devices. |
+| **Connect** | Open the selected device, verify its identity, read its settings and start streaming. The previous source stays connected in **Standby**. If a stop cannot be confirmed, the new camera will not start. If the new camera fails to start and can be stopped safely, it stays selected in standby so you can retry **Start**. |
 | **Start** | Stream the selected connected camera. The previous source must stop first and retains its handle. A failed start leaves other cameras in standby. |
 | **Stop** | Stop the selected camera and retain its connection. No automatic restart follows a manual stop. |
 | **Reconnect** (sync icon) | Release and retry the selected session. The original identity must be verified before restoring settings. **Stop** during reconnection leaves the camera in standby if it connects. **Disconnect** or **Disconnect All** cancels the remaining steps and releases the handle once any driver call in progress finishes. |
@@ -572,8 +575,8 @@ opens a camera or starts acquisition.
 
 Exposure, gain, ROI, pixel format, readout and configuration controls apply
 to the active camera. When none is streaming they apply to the selected
-standby device. **Auto Exp** and **Bg** need an active source. Connecting or
-releasing a standby device leaves live measurements and the average intact.
+standby device. **Auto Exp** and **Bg** need an active source. Releasing
+a standby device leaves live measurements and the average intact.
 Starting a new acquisition clears the previous image, plots and statistics.
 Readouts appear only after a new frame has been analyzed.
 
@@ -830,7 +833,7 @@ the same frame under the same base name.
 
 ### Daily beam profiling workflow
 
-1. Launch the profiler. If idle, select **Available → Connect**. Select the desired camera in **Connected** and click **Start** if it is in standby.
+1. Select a camera in **Available** and click **Connect** to start streaming. For an existing standby session, select the camera in **Connected** and click **Start**.
 2. Click **Auto Exp** — exposure targets 90% of ADC full scale and succeeds within 85–95%. A blocked/absent beam restores the previous exposure; an unreachable target or camera error is shown as a warning/error rather than success
 3. Block the laser, click **Bg** in Background to capture a background frame at the same exposure, then unblock. Background subtraction is now active
 4. If the window is unstable or D4σ is noisy, check background and exposure first. Adjust **Thr** in small steps and check how much the width changes. Excessive Thr can underestimate width. The threshold limit follows the bit depth (255 at 8-bit, 4095 at 12-bit, 65535 at 16-bit).

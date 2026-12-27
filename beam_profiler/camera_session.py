@@ -33,6 +33,15 @@ class _Request:
     lease: Lease | None
 
 
+class StartAfterConnectError(CameraError):
+    """The connection is usable and the operator can retry Start in place."""
+
+    def __init__(self, session: CameraSession):
+        self.session = session
+        super().__init__(f'Camera #{session.number} connected in standby. '
+                         f'Automatic start failed. {session.error}. Retry Start.')
+
+
 def same_device(a: DeviceInfo, b: DeviceInfo) -> bool:
     """Do not rely on the discovery index, even after a failed release."""
     if a.backend != b.backend:
@@ -333,20 +342,28 @@ class CameraSessionController:
                       restore_identity: str | None = None) -> CameraSession:
         async with self.operation('connect', None, lease):
             self._validate(device)
-            if start and self.sessions:
-                raise CameraError('Use Start to switch an existing source')
+            # A manual Connect must verify the new handle before interrupting
+            # the live source. Keep the new connection if switching fails.
+            switch = start and (lease is not None or bool(self.sessions))
             session = CameraSession(self._next_number, device)
             self._next_number += 1
             self.sessions[session.number] = session
             try:
-                await self._open(session, device, initialize=initialize, start=start,
+                await self._open(session, device, initialize=initialize, start=start and not switch,
                                  restore_identity=restore_identity)
             except Exception:
                 if session.manager is None:
                     self.sessions.pop(session.number)
                 raise
             self.startup_error = ''
-            self._remember(self.preferences.opened(session.device, start))
+            self._remember(self.preferences.opened(session.device, session.desired_active))
+            if switch and not self.superseded(session):
+                try:
+                    await self._switch(session)
+                except Exception as exc:
+                    if session.phase == 'Standby' and session.error:
+                        raise StartAfterConnectError(session) from exc
+                    raise
             return session
 
     async def _identify_camera(self, session: CameraSession, device: DeviceInfo, *,
@@ -480,25 +497,23 @@ class CameraSessionController:
                 return
             if session.phase != 'Standby' or session.manager is None:
                 raise CameraError('Connect the target camera before starting')
-            choice = self.preferences
-            try:
-                for other in self.sessions.values():
-                    if other is session or not (other.recovery or other.desired_active):
-                        continue
-                    other.cancel()
-                    choice = choice.update_target(other.device, False)
-                    if other.manager is not None:
-                        await self._stop_driver(other)
-                    else:
-                        other.phase, other.error = 'Disconnected', 'Recovery cancelled by switch'
-                if self.releasing(session) or self._queued('stop', session):
-                    return
-                await self._start(session)
-                choice = choice.update_target(session.device, True)
-            finally:
-                # Filesystem delays must not sit between stopping one camera and
-                # starting the next. Persist the outgoing state even on failure.
-                self._remember(choice)
+            await self._switch(session)
+
+    async def _switch(self, session: CameraSession) -> None:
+        """Connect and Start share one serialized stop-before-start transition."""
+        for other in self.sessions.values():
+            if other is session or not (other.recovery or other.desired_active):
+                continue
+            other.cancel()
+            self._remember(self.preferences.update_target(other.device, False))
+            if other.manager is not None:
+                await self._stop_driver(other)
+            else:
+                other.phase, other.error = 'Disconnected', 'Recovery cancelled by switch'
+        if self.releasing(session) or self._queued('stop', session):
+            return
+        await self._start(session)
+        self._remember(self.preferences.update_target(session.device, True))
 
     async def stop(self, session: CameraSession, *, lease: Lease | None = None) -> None:
         async with self.operation('stop', session, lease):

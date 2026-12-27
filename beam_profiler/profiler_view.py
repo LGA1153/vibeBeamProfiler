@@ -13,6 +13,7 @@ from nicegui import app, context, ui
 from .application import ProfilerApplication
 from .application_state import CameraSession, ImageState, Reference, valid_pixel_pitch
 from .camera_operations import camera_log
+from .camera_session import StartAfterConnectError
 from .control import ControlLost, Lease
 from .image_rendering import DisplayImage, Viewport, encode_display_image, overlay_font_size, render_overlay
 from .plots import render_plots
@@ -188,6 +189,10 @@ class MainView:
                 self.cameras.notify(f'Config {verb} runtime/{result.name}', 'positive')
         except ControlLost:
             return
+        except StartAfterConnectError as exc:
+            if self.authorized:
+                self._sync_devices(prefer=exc.session.number)
+            self.cameras.notify(str(exc), 'negative')
         except Exception as exc:
             camera_log(f'{action} failed: {exc}')
             self.cameras.notify(f'{action.replace("_", " ").capitalize()} failed. {exc}', 'negative')
@@ -216,7 +221,7 @@ class MainView:
         if action == 'connect':
             listed = self.state.seen['devices']
             if bar.available.value is not None and listed is cameras.devices:
-                return cameras.connect(listed[bar.available.value], lease=lease)
+                return cameras.connect(listed[bar.available.value], start=True, lease=lease)
             raise ValueError('Select a camera from the refreshed list')
         if action == 'disconnect_all':
             return cameras.disconnect_all(lease=lease)
@@ -401,8 +406,9 @@ class MainView:
         bar.connected.set_enabled(bool(connected))
         pending = cameras.devices[bar.available.value] if bar.available.value is not None else None
         selected = self.selected
-        bar.connect.set_enabled(pending is not None and cameras.conflicting_session(pending) is None)
         failed_stop = any(s.phase == 'Stop failed' for s in cameras.sessions.values())
+        bar.connect.set_enabled(not failed_stop and pending is not None
+                                and cameras.conflicting_session(pending) is None)
         bar.start.set_enabled(bool(selected and selected.ready and selected is not cameras.active
                                    and not failed_stop))
         bar.stop.set_enabled(bool(selected and (selected.desired_active or selected.stop_required)))

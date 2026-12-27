@@ -91,6 +91,7 @@ class Toolbar:
                     self.refresh = ui.button(icon='refresh', color=None, on_click=on('refresh')).props('flat dense')
                     self.refresh.tooltip('Refresh')
                     self.connect = ui.button('Connect', icon='link', color=None, on_click=on('connect')).props('outline')
+                    self.connect.tooltip('Connect and start this camera. The previous source goes to standby.')
                 self.connected = ui.select({}, label='Connected (0)').props(selects)
                 with ui.row().classes('beam-actions items-center'):
                     self.start = ui.button('Start', icon='play_arrow', on_click=on('start'),
