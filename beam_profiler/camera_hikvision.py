@@ -273,7 +273,7 @@ class HikvisionCamera(BaseCamera):
         handle = MvCamera()
         ret = handle.MV_CC_CreateHandle(self._device_info)
         if ret != 0:
-            raise CameraError(f"CreateHandle failed: 0x{ret:08X}")
+            raise CameraNotAvailable(f"CreateHandle failed: 0x{ret:08X}")
         self._cam = handle
         try:
             # Own cleanup from CreateHandle onward, even if OpenDevice raises.
@@ -282,7 +282,7 @@ class HikvisionCamera(BaseCamera):
                 if ret == 0:
                     break
             else:
-                raise CameraError(
+                raise CameraNotAvailable(
                     f"OpenDevice failed: 0x{ret:08X}. "
                     f"Device may be in use by another application."
                 )

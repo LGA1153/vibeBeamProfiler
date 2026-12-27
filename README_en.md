@@ -16,7 +16,7 @@ browser.
 > not been calibrated for metrology.
 
 Supported cameras: Hikvision USB3/GigE (MVS SDK) · Teledyne Photometrics
-PCIe sCMOS (PVCAM/PyVCAM) · Windows USB video cameras (DirectShow)
+PCIe sCMOS (PVCAM/PyVCAM) · Windows USB video cameras (DirectShow) · optional GenTL cameras
 
 [中文说明](README.md)
 
@@ -116,12 +116,55 @@ ROI and pixel format, so the corresponding controls are disabled. A device
 path identifies a manual selection. Without a verified serial or MAC, you
 must select the camera again after a restart or unplugging it. If the old
 session is still listed, click **Disconnect**, then **Refresh**. For USB3
-Vision industrial cameras, use the vendor backend.
+Vision industrial cameras, use the vendor backend or GenTL.
 
 Video frames are converted to 8-bit gray. The camera may already have applied
 auto exposure, resizing, compression or color processing. Readouts and exported
 arrays represent those gray levels. Use them for viewing and alignment. Keep
 units in px unless you have verified the output pixel spacing.
+
+#### GenICam (GenTL, optional, from source)
+
+Install the camera vendor's 64-bit GenTL producer. Run these commands in
+PowerShell at the project root. Normal startup needs no `.cti` argument.
+
+```powershell
+uv sync --locked --extra gentl
+.\.venv\Scripts\python.exe live_profiler_web.py
+```
+
+At startup and on **Refresh**, the app enumerates vendor SDKs first, then
+searches the directories in `GENICAM_GENTL64_PATH` in order for `.cti` files.
+Separate absolute directories with semicolons on Windows. Use only trusted
+vendor directories because discovery executes native code. Unused producers
+are probed in separate processes so a failing probe does not hide other
+devices. Refresh does not open cameras or interrupt an active stream.
+
+- When both routes uniquely identify the same camera, **Available** shows
+  the vendor entry once. Cameras missing from the vendor SDKs still appear
+  under `gentl`, even when other cameras use native drivers.
+- On **Connect** or `--camera N`, if the native SDK cannot create or open a
+  handle, the app can try GenTL for that camera after confirming release.
+  Identity mismatches, failed cleanup and acquisition errors never trigger
+  a backend switch. Startup restore and automatic recovery still require
+  the original backend and a unique matching identity.
+- To select a single producer, pass `--gentl-cti "C:\Vendor\GenTL\Producer.cti"`
+  or set `VIBEBEAM_GENTL_CTI` to the full file path. The command line takes
+  precedence. This disables automatic producer discovery and keeps separate
+  `gentl` entries available for diagnostics. Disconnect a camera before
+  switching it to a different backend.
+
+Keep `--extra gentl` on subsequent syncs to retain `harvesters` and its
+`genicam` dependency. The default installation and portable build omit this
+extra. Ordinary USB video cameras work without it.
+
+The backend supports one image stream with a verifiable frame size and format.
+Supported formats are Mono8/10/12/14/16, Mono10Packed, Mono12Packed, Mono10p,
+Mono12p and RGB8/BGR8 (converted to grayscale). It requests continuous
+acquisition and turns off triggering and camera-side auto exposure and auto
+gain where available. Controls depend on writable GenApi nodes. Mono8,
+Mono10, Mono12 and both Packed formats were tested on the MV-CS200-10UM
+with `MvProducerU3V.cti` from MVS 4.7.1.4.
 
 ## Quick start
 
@@ -192,7 +235,7 @@ real-camera preferences untouched.
 
 Automatic startup restore remembers the device and its Active or Standby
 state. Exposure, gain and ROI come from the camera when it opens. An explicit
-`--camera N` requests a 10 ms exposure, 0 dB gain on MVS or gain index 1
+`--camera N` requests a 10 ms exposure, gain 0 on MVS or GenTL or gain index 1
 on PVCAM, and a full-frame ROI where supported. Generic USB video uses the
 driver defaults. Neither startup path loads
 an SDK snapshot, background or reference from disk.
@@ -919,6 +962,10 @@ beam_profiler/               # Core library
 ├── camera.py                # Import facade + backward-compat re-exports
 ├── camera_hikvision.py      # Hikvision MVS backend
 ├── camera_photometrics.py   # Teledyne PVCAM backend
+├── camera_gentl.py          # Optional GenTL backend and camera controls
+├── _gentl_discovery.py      # Automatic discovery and producer selection
+├── _gentl_producer.py       # GenTL interfaces and isolated enumeration
+├── _gentl_transport.py      # Image streaming and pixel decoding
 ├── camera_usb.py            # USB video cameras and _directshow.py
 ├── quick_save.py            # Snapshot options and same-frame file output
 ├── capture_rendering.py     # PNG image, readouts and diagnostic plots

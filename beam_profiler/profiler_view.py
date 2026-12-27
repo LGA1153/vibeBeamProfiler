@@ -76,7 +76,7 @@ def device_name(device) -> str:
     identity = device.stable_id
     if identity:
         return identity.split(':', 2)[2]
-    if device.backend == 'usb':
+    if device.backend in ('usb', 'gentl'):
         return f'#{device.index}'
     return device.camera_name or f'#{device.index}'
 

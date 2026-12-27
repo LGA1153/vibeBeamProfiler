@@ -1,4 +1,4 @@
-"""Temporary, readback-verified MVS settings owned by one native acquisition."""
+"""Temporary, readback-verified settings shared by MVS and GenTL grabs."""
 
 from __future__ import annotations
 
@@ -7,18 +7,24 @@ from typing import TYPE_CHECKING
 from ._camera_base import CameraError
 
 if TYPE_CHECKING:
+    from .camera_gentl import GenTLCamera
     from .camera_hikvision import HikvisionCamera
+
+    _Camera = HikvisionCamera | GenTLCamera
+
+# MVS uses numeric constants, GenApi uses the symbolic enumeration values.
+_EnumValue = int | str
 
 
 class _FrameOverlays:
     """Keep the camera's volatile MVS watermark switches for one grab."""
 
-    def __init__(self, selector: int):
+    def __init__(self, selector: _EnumValue):
         self.selector = selector
-        self._current: int | None = selector
-        self.enabled: list[int] = []
+        self._current: _EnumValue | None = selector
+        self.enabled: list[_EnumValue] = []
 
-    def _select(self, camera: HikvisionCamera, selector: int) -> None:
+    def _select(self, camera: _Camera, selector: _EnumValue) -> None:
         if selector == self._current:
             return
         self._current = None
@@ -28,12 +34,12 @@ class _FrameOverlays:
             raise CameraError(f'Cannot select FrameSpecInfo field {selector}')
 
     @staticmethod
-    def _write(camera: HikvisionCamera, selector: int, enabled: bool) -> None:
+    def _write(camera: _Camera, selector: _EnumValue, enabled: bool) -> None:
         if (not camera.set_bool_param('FrameSpecInfo', enabled)
                 or camera.get_bool_param('FrameSpecInfo') != enabled):
             raise CameraError(f'Cannot set FrameSpecInfo field {selector} to {enabled}')
 
-    def suspend(self, camera: HikvisionCamera, supported) -> None:
+    def suspend(self, camera: _Camera, supported) -> None:
         # On MV-CS200-10UM these fields overwrite the first sensor bytes,
         # even in packed formats. Their raw values can dominate the peak.
         for key in dict.fromkeys((self.selector, *supported)):
@@ -46,7 +52,7 @@ class _FrameOverlays:
                 self._write(camera, key, False)
         self._select(camera, self.selector)
 
-    def restore(self, camera: HikvisionCamera) -> None:
+    def restore(self, camera: _Camera) -> None:
         # A driver may reset the selector during a grab. Never direct the
         # first restore write using the selector cached before acquisition.
         self._current = (camera.get_enum_param('FrameSpecInfoSelector') or {}).get('value')
@@ -68,17 +74,17 @@ class GrabSettings:
     """Restore only the features changed for the grab, including after a failed start."""
 
     def __init__(self):
-        self._mode: int | None = None
+        self._mode: _EnumValue | None = None
         self._overlays: _FrameOverlays | None = None
 
     @staticmethod
-    def _set_mode(camera: HikvisionCamera, value: int) -> None:
+    def _set_mode(camera: _Camera, value: _EnumValue) -> None:
         camera.set_enum_param('AcquisitionMode', value)
         actual = (camera.get_enum_param('AcquisitionMode') or {}).get('value')
         if actual != value:
             raise CameraError(f'Cannot set AcquisitionMode to {value}, read back {actual}')
 
-    def prepare(self, camera: HikvisionCamera, continuous_mode: int | None) -> None:
+    def prepare(self, camera: _Camera, continuous_mode: _EnumValue | None) -> None:
         # A free-running camera can still stop after a single frame or burst.
         # A one-shot trial does not require continuous acquisition.
         if continuous_mode is not None:
@@ -94,7 +100,7 @@ class GrabSettings:
             # Keep the selector even with no enabled fields. Some devices
             # reset it during acquisition and it must be restored on Stop.
 
-    def restore(self, camera: HikvisionCamera) -> None:
+    def restore(self, camera: _Camera) -> None:
         errors = []
         if self._overlays is not None:
             try:

@@ -11,12 +11,13 @@ Usage:
         enumerate_all_devices, enumerate_all_devices_with_errors)
 """
 
+from collections import Counter
+from dataclasses import dataclass, field, replace
 import logging
 import math
 import re
 import threading
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
@@ -63,9 +64,8 @@ def _stable_camera_id(backend: str, serial: str, mac: str) -> str | None:
 class DeviceInfo:
     """Full information about one discovered camera.
 
-    The ``backend`` field identifies which SDK discovered this device
-    (``"hikvision"`` / ``"photometrics"``) so the factory can construct
-    the correct Camera class.
+    The ``backend`` field identifies which SDK discovered this device.
+    An alternative route is valid only for this enumeration, never persisted.
     """
     index: int
     transport: int
@@ -83,6 +83,7 @@ class DeviceInfo:
     backend: str = ""
     camera_name: str = ""  # Backend selection key, not a physical identity
     identity_hint: bool = False  # A cached name-to-serial mapping cannot authorize recovery.
+    fallback: Optional["DeviceInfo"] = field(default=None, repr=False)
 
     @property
     def stable_id(self) -> Optional[str]:
@@ -200,6 +201,8 @@ class CameraStatus:
         ]
         if self.backend == "photometrics" and self.gain_index:
             lines.append(f"  Gain index: {self.gain_index}")
+        elif self.backend == "gentl" and self.gain_known and self.is_connected:
+            lines.append(f"  Gain:       {self.gain_db:g}")
         elif self.gain_db or (self.backend == "hikvision" and self.is_connected):
             lines.append(f"  Gain:       {self.gain_db:.2f} dB")
         if self.gain_name:
@@ -964,7 +967,35 @@ def available_backends() -> list[str]:
                 result.append(name)
         except Exception:
             pass
-    return result
+    return sorted(result, key=lambda name: name == 'gentl')
+
+
+def _prefer_native(devices: list[DeviceInfo]) -> list[DeviceInfo]:
+    """Fold only one-to-one, verified GenTL aliases into their native entry."""
+    def key(device):
+        if device.backend == 'usb' or device.identity_hint or not device.stable_id:
+            return None
+        return device.stable_id.split(':', 1)[1]
+
+    native = [d for d in devices if d.backend != 'gentl']
+    generic = [d for d in devices if d.backend == 'gentl']
+    native_count = Counter(map(key, native))
+    generic_count = Counter(map(key, generic))
+    candidates = {key(d): d for d in generic if key(d) and generic_count[key(d)] == 1}
+    for index, device in enumerate(native):
+        identity = key(device)
+        alternate = candidates.get(identity)
+        if not alternate or native_count[identity] != 1:
+            continue
+        if (device.model and alternate.model
+                and device.model.strip().casefold() != alternate.model.strip().casefold()):
+            continue
+        if device.mac_id and alternate.mac_id and not replace(
+                alternate, backend=device.backend).matches_identity(device.mac_id):
+            continue
+        native[index] = replace(device, fallback=alternate)
+        generic.remove(alternate)
+    return native + generic
 
 
 def enumerate_all_devices_with_errors(
@@ -974,7 +1005,8 @@ def enumerate_all_devices_with_errors(
     all_devices: list[DeviceInfo] = []
     errors: dict[str, str] = {}
     registry = _BACKEND_REGISTRY if drivers is None else drivers
-    for backend_name, cls in registry.items():
+    for backend_name in sorted(registry, key=lambda name: name == 'gentl'):
+        cls = registry[backend_name]
         try:
             if not cls.is_sdk_available():
                 continue
@@ -987,11 +1019,16 @@ def enumerate_all_devices_with_errors(
             for device in devices:
                 device.backend = backend_name
                 all_devices.append(device)
+            warning = getattr(cls, 'scan_warning', '')
+            if warning:
+                errors[backend_name] = warning
         except CameraProbeCloseError:
             # A remaining handle prohibits opening even a different backend.
             raise
         except Exception as exc:
             errors[backend_name] = str(exc) or exc.__class__.__name__
+    if 'gentl' in registry and not getattr(registry['gentl'], 'explicit_producer', False):
+        all_devices = _prefer_native(all_devices)
     return all_devices, errors
 
 

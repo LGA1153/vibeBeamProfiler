@@ -82,8 +82,9 @@ def sample(application: ProfilerApplication, previous: Status | None = None) -> 
 
     backends = ('SDKs skipped' if cameras.demo else
                 f'MVS {backend("hikvision")}    PVCAM {backend("photometrics")}')
-    if 'usb' in application.drivers or 'usb' in cameras.scan_errors:
-        backends += f'    USB {backend("usb")}'
+    for key, label in (('gentl', 'GenTL'), ('usb', 'USB')):
+        if key in application.drivers or key in cameras.scan_errors:
+            backends += f'    {label} {backend(key)}'
     sessions = sorted(cameras.sessions.values(), key=lambda s: (s is not active, not s.error))
     rows = tuple((f'#{s.number}  {s.device.model or s.device.camera_name}', s.phase)
                  for s in sessions)

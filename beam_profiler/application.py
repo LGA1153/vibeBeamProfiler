@@ -18,8 +18,9 @@ RUNTIME_DIR = Path(__file__).resolve().parents[1] / 'runtime'
 
 class ProfilerApplication:
     def __init__(self, *, camera: int | None = None, demo: bool = False,
-                 runtime_dir: Path | None = None):
+                 runtime_dir: Path | None = None, gentl_cti: Path | None = None):
         self.requested_camera = camera
+        self.gentl_cti = gentl_cti
         self.cameras = CameraSessionController(runtime_dir or RUNTIME_DIR, demo=demo)
         self.quick_save = QuickSave(self.cameras.runtime_dir)
         self.drivers: dict[str, type] = {}
@@ -41,10 +42,16 @@ class ProfilerApplication:
                 self.cameras.notify(f'Cannot read Quick Save settings. {exc}', 'warning')
             self.cameras.drivers = self.drivers
             if not self.cameras.demo:
-                for backend in available_backends():
+                backends = available_backends()
+                if self.gentl_cti and 'gentl' not in backends:
+                    backends.append('gentl')
+                for backend in backends:
                     driver = get_camera_class(backend)
                     try:
-                        await run_io(driver.init_sdk)
+                        if backend == 'gentl':
+                            await run_io(driver.init_sdk, self.gentl_cti)
+                        else:
+                            await run_io(driver.init_sdk)
                         self.drivers[backend] = driver
                     except Exception as exc:
                         detail = str(exc) or type(exc).__name__
@@ -102,7 +109,7 @@ class ProfilerApplication:
                 await self._monitor
             await cameras.recovery.finish()
             await run_io(cameras.measurements.analysis.stop, timeout=None)
-            for backend, driver in self.drivers.items():
+            for backend, driver in reversed(self.drivers.items()):
                 try:
                     await run_io(driver.finalize_sdk)
                 except Exception as exc:

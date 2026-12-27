@@ -20,6 +20,7 @@ except ImportError:
     pass
 
 from . import camera_usb  # Windows DirectShow
+from . import camera_gentl  # Optional bindings remain lazy.
 
 # Re-export shared types and factory
 from ._camera_base import (  # noqa: E402, F401

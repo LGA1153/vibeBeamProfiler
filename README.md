@@ -11,7 +11,7 @@
 > 本工具用于光路对准和相对比较，未经计量校准。
 
 支持相机：海康威视 USB3/GigE (MVS SDK) · Teledyne Photometrics PCIe sCMOS
-(PVCAM/PyVCAM) · Windows 通用 USB 视频相机 (DirectShow)
+(PVCAM/PyVCAM) · Windows 通用 USB 视频相机 (DirectShow) · 可选 GenTL 相机
 
 [English](README_en.md)
 
@@ -90,10 +90,43 @@ Windows 下可直接从 **Available** 选择带 `usb` 标记的 USB 视频设备
 要求驱动能提供或转换到 RGB24。曝光、增益、硬件 ROI 和像素格式由设备或驱动管理，
 相应控件会禁用。程序按设备路径定位本次选择，无法通过序列号或 MAC 核实身份，
 因此重启或拔插后请手动选择。若旧会话仍在列表中，先点击 **Disconnect**，再 **Refresh**。
-USB3 Vision 工业相机请用原厂后端。
+USB3 Vision 工业相机请用原厂后端或 GenTL。
 
 视频帧转为 8 位灰度，可能已经过相机端自动曝光、缩放、压缩或调色。
 读数和导出的数组反映转换后的灰度，适合观察和对准。请保持 px 单位，除非已核实输出像素间距。
+
+#### GenICam（GenTL，源码可选）
+
+安装相机厂商的 64 位 GenTL Producer 后，在项目根目录用 PowerShell 执行以下命令。
+日常启动无需指定 `.cti`。
+
+```powershell
+uv sync --locked --extra gentl
+.\.venv\Scripts\python.exe live_profiler_web.py
+```
+
+启动和 **Refresh** 时，程序先枚举原厂 SDK，再按 `GENICAM_GENTL64_PATH`
+中的目录顺序搜索 `.cti`。多个绝对目录用分号分隔。请只使用可信的厂商目录，
+因为探测会运行其中的驱动代码。未选用的 Producer 在独立进程里被动枚举，
+单个驱动探测失败不影响其他驱动。刷新不会打开相机或中断当前采集。
+
+- 原厂 SDK 和 GenTL 唯一匹配到同一台相机时，**Available** 只显示原厂条目。
+  原厂 SDK 不可用或没有列出的设备仍可通过 `gentl` 选择。不同品牌可以同时列出。
+- 手动 **Connect** 或 `--camera N` 时，若原厂无法创建或打开句柄，确认已释放后，
+  程序可改用同一台相机的 GenTL 后端。身份不符、释放失败或采集出错时不会切换。
+  启动恢复和自动重连仍按原后端和唯一身份核实，不跨后端重试。
+- 如需指定驱动，使用 `--gentl-cti "C:\Vendor\GenTL\Producer.cti"` 或设置
+  `VIBEBEAM_GENTL_CTI` 为文件绝对路径。命令行优先。手动指定时仅使用该 Producer，
+  保留独立的 `gentl` 条目供排查。切换同一相机的后端前请先断开原连接。
+
+后续同步环境时保留 `--extra gentl`，以安装 `harvesters` 及其 `genicam` 依赖。
+默认安装和便携包不包含该可选功能，普通 USB 视频相机无需安装此项。
+
+支持单路图像流、Mono8/10/12/14/16、Mono10Packed、Mono12Packed、Mono10p、
+Mono12p 和 RGB8/BGR8（转为灰度）。驱动需提供可核实的帧尺寸和格式。
+相机会按连续采集方式工作，程序会尝试关闭触发和相机端自动曝光、自动增益。
+可用控件取决于实际可写的 GenApi 节点。已用 MV-CS200-10UM 和 MVS 4.7.1.4
+的 `MvProducerU3V.cti` 实测 Mono8、10、12 和两种 Packed 格式。
 
 ## 快速开始
 
@@ -154,8 +187,8 @@ pywebview，默认使用浏览器。
 身份不确定时保持空闲。显式 `--camera N` 优先启动指定设备，失败时提示原因，
 不会改选第 0 台。`--demo` 优先级最高，跳过硬件枚举，保留上次真机记录。
 自动启动恢复只记录设备身份及采集或待机状态，曝光、增益、ROI 等参数来自打开时的相机回读。
-显式指定 `--camera N` 时，程序在硬件支持的范围内请求 10 毫秒曝光、MVS
-增益 0 dB 或 PVCAM 增益索引 1，并重置为全幅 ROI。通用 USB 使用驱动默认模式。
+显式指定 `--camera N` 时，程序在硬件支持的范围内请求 10 毫秒曝光、MVS 或 GenTL
+增益 0 或 PVCAM 增益索引 1，并重置为全幅 ROI。通用 USB 使用驱动默认模式。
 两种启动方式都不会从磁盘加载 SDK 快照、本底或对准参考。
 
 按 MAC 恢复时，即使某台相机现在也能读出序列号，仍会核对它的 MAC。
@@ -692,6 +725,10 @@ beam_profiler/               # 核心库
 ├── camera.py                # 导入门面 + 向后兼容重导出
 ├── camera_hikvision.py      # 海康威视 MVS 后端
 ├── camera_photometrics.py   # Teledyne PVCAM 后端
+├── camera_gentl.py          # 可选 GenTL 后端、相机控制
+├── _gentl_discovery.py      # 自动发现与驱动选择
+├── _gentl_producer.py       # GenTL 接口与独立枚举进程
+├── _gentl_transport.py      # 图像流与像素解码
 ├── camera_usb.py            # 通用 USB 视频，Windows 接口见 _directshow.py
 ├── quick_save.py            # 快速保存选项和同帧数据写入
 ├── capture_rendering.py     # PNG 主图、参数和诊断图

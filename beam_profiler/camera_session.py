@@ -11,7 +11,8 @@ from pathlib import Path
 from typing import Literal
 
 from .camera import DeviceInfo, enumerate_all_devices_with_errors, get_camera_class
-from ._camera_base import CameraError, CameraIdentityError, CameraStopError
+from ._camera_base import CameraError, CameraIdentityError, CameraNotAvailable, CameraStopError
+from ._gentl_discovery import producer_key
 from .application_state import (
     CameraConfiguration, CameraSession, DisplayOptions, ImageState, PendingConnection, SavedCamera,
 )
@@ -44,8 +45,16 @@ class StartAfterConnectError(CameraError):
 
 def same_device(a: DeviceInfo, b: DeviceInfo) -> bool:
     """Do not rely on the discovery index, even after a failed release."""
-    if a.backend != b.backend:
-        return False
+    different_producers = a.backend == b.backend == 'gentl' and producer_key(a) != producer_key(b)
+    if a.backend != b.backend or different_producers:
+        if 'gentl' not in (a.backend, b.backend) or 'usb' in (a.backend, b.backend):
+            return False
+        # A selection key is local to its producer. Different routes can
+        # only distinguish physical devices with comparable, verified IDs.
+        b = replace(b, backend=a.backend)
+        if (a.identity_hint or b.identity_hint or not (a.stable_id and b.stable_id)
+                or (a.stable_id == a.mac_id) != (b.stable_id == b.mac_id)):
+            return True
     if a.camera_name and a.camera_name == b.camera_name:
         return True
     if a.stable_id and a.stable_id == b.stable_id:
@@ -92,6 +101,11 @@ class CameraSessionController:
     @property
     def held_count(self) -> int:
         return sum(s.manager is not None for s in self.sessions.values())
+
+    @property
+    def discovery_targets(self) -> list[DeviceInfo]:
+        """Retain the original backend for recovery without adding duplicate UI rows."""
+        return self.devices + [d.fallback for d in self.devices if d.fallback is not None]
 
     @property
     def preferences_path(self) -> Path:
@@ -307,7 +321,8 @@ class CameraSessionController:
             self.notify(f'Cannot read startup preferences. {exc}', 'warning')
         try:
             await self.refresh()
-            device, active = startup_target(self.preferences, self.devices, requested)
+            choices = self.devices if requested is not None else self.discovery_targets
+            device, active = startup_target(self.preferences, choices, requested)
             if device is not None:
                 saved = self.preferences.last_camera if requested is None else None
                 await self.connect(device, start=active, initialize=requested is not None,
@@ -320,16 +335,19 @@ class CameraSessionController:
                             current: CameraSession | None = None) -> CameraSession | None:
         """A failed identity check can leave a handle for a different physical device."""
         for owner in self.sessions.values():
-            if owner is current or owner.device.backend != device.backend:
+            if owner is current:
                 continue
-            if owner.unverified_handle or same_device(owner.device, device):
+            pair = {owner.device.backend, device.backend}
+            uncertain = owner.unverified_handle and (len(pair) == 1 or 'gentl' in pair and 'usb' not in pair)
+            if uncertain or same_device(owner.device, device):
                 return owner
         return None
 
     def _validate(self, device: DeviceInfo, current: CameraSession | None = None) -> None:
-        if self.demo or device not in self.devices:
+        targets = self.discovery_targets
+        if self.demo or device not in targets:
             raise CameraError('Camera selection changed. Refresh devices.')
-        if device.stable_id and sum(d.matches_identity(device.stable_id) for d in self.devices) > 1:
+        if device.stable_id and sum(d.matches_identity(device.stable_id) for d in targets) > 1:
             raise CameraIdentityError('Ambiguous camera identity. Refresh devices.')
         owner = self.conflicting_session(device, current)
         if owner is not None:
@@ -341,6 +359,8 @@ class CameraSessionController:
                       initialize: bool = False, lease: Lease | None = None,
                       restore_identity: str | None = None) -> CameraSession:
         async with self.operation('connect', None, lease):
+            if not restore_identity and device not in self.devices:
+                raise CameraError('Camera selection changed. Refresh devices.')
             self._validate(device)
             # A manual Connect must verify the new handle before interrupting
             # the live source. Keep the new connection if switching fails.
@@ -350,7 +370,7 @@ class CameraSessionController:
             self.sessions[session.number] = session
             try:
                 await self._open(session, device, initialize=initialize, start=start and not switch,
-                                 restore_identity=restore_identity)
+                                 restore_identity=restore_identity, lease=lease)
             except Exception:
                 if session.manager is None:
                     self.sessions.pop(session.number)
@@ -376,7 +396,7 @@ class CameraSessionController:
         if mac and mac != device.stable_id:
             use_mac_cache = (not original and not initialize and mac in self._cache
                              and device.stable_id not in self._cache
-                             and matching_devices(self.devices, mac) == [device])
+                             and matching_devices(self.discovery_targets, mac) == [device])
             if original == mac or use_mac_cache:
                 selection = replace(device, serial='')
 
@@ -388,7 +408,7 @@ class CameraSessionController:
         if original and not actual.matches_identity(original):
             raise CameraIdentityError('Camera identity changed or unavailable. Refresh devices.')
         identity = actual.stable_id
-        if identity and any(d != device and d.matches_identity(identity) for d in self.devices):
+        if identity and any(d != device and d.matches_identity(identity) for d in self.discovery_targets):
             raise CameraIdentityError('Ambiguous camera identity. Refresh devices.')
         if self.conflicting_session(actual, session):
             raise CameraError('Camera is already owned')
@@ -397,6 +417,7 @@ class CameraSessionController:
     async def _open(self, session: CameraSession, device: DeviceInfo, *,
                     initialize: bool = False, start: bool = False,
                     restore_identity: str | None = None,
+                    lease: Lease | None = None,
                     retry: Literal['automatic', 'manual'] | None = None) -> bool:
         """Retain handles until confirmed closed. Return whether all settings matched."""
         if session.manager is not None:
@@ -462,9 +483,21 @@ class CameraSessionController:
             camera_log(f'Connected #{session.number} {actual.model} ({session.phase}) '
                        f'{identity or "unidentified"}')
             return restored
-        except Exception:
+        except Exception as exc:
+            # Limit fallback to the initial handle acquisition. A failure
+            # after verification belongs to the selected SDK and its settings.
+            unavailable = (isinstance(exc, CameraNotAvailable)
+                           and (session.manager is None or session.unverified_handle))
             if session.phase != 'Stop failed':
                 await self._release(session)
+            if (unavailable and device.fallback and not retry and not restore_identity
+                    and session.manager is None and not self.releasing(session)):
+                self._check(lease)
+                self.notify(f'{device.backend} unavailable. Trying GenTL for {device.model}. {exc}',
+                            'warning')
+                session.device = device.fallback
+                return await self._open(session, device.fallback, initialize=initialize, start=start,
+                                        lease=lease)
             raise
 
     def _finish_connection(self, session: CameraSession, config: CameraConfiguration) -> bool:
@@ -537,9 +570,9 @@ class CameraSessionController:
 
     def _reconnect_target(self, session: CameraSession) -> DeviceInfo:
         """Only manual retries may locate a candidate by its PVCAM name."""
-        matches = matching_devices(self.devices, session.identity)
+        matches = matching_devices(self.discovery_targets, session.identity)
         if session.device.camera_name and not matches:
-            matches = [d for d in self.devices
+            matches = [d for d in self.discovery_targets
                        if d.backend == session.device.backend
                        and (not d.stable_id or d.stable_id == session.identity)
                        and d.camera_name == session.device.camera_name]
@@ -656,7 +689,7 @@ class CameraSessionController:
         session.cancel()
         await self._release(session)
         if session.identity and session.config:
-            if sum(d.matches_identity(session.identity) for d in self.devices) <= 1:
+            if sum(d.matches_identity(session.identity) for d in self.discovery_targets) <= 1:
                 self._cache[session.identity] = SavedCamera(session.config, replace(session.image))
             else:
                 self._cache.pop(session.identity, None)

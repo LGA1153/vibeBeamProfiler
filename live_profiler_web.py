@@ -96,6 +96,8 @@ def _build_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description='VibeBeamProfiler - Laser Beam Profiler')
     parser.add_argument('--version', action='version', version=f'VibeBeamProfiler {VERSION}')
     parser.add_argument('--demo', action='store_true', help='Synthetic data (no camera)')
+    parser.add_argument('--gentl-cti', type=Path,
+                        help='Use only this trusted GenTL producer (.cti) instead of auto-discovery')
     parser.add_argument('--camera', type=int, default=None,
                         help='Start this camera index (default: restore last camera or stay idle)')
     interface = parser.add_mutually_exclusive_group()
@@ -114,6 +116,8 @@ def _build_argument_parser() -> argparse.ArgumentParser:
 def main(argv=None, *, runtime_dir: Path | None = None):
     parser = _build_argument_parser()
     args = parser.parse_args(argv)
+    if args.gentl_cti is not None:
+        args.gentl_cti = args.gentl_cti.resolve()
 
     try:
         server_port = _select_server_port(args.port, args.native, allow_lan=args.allow_lan)
@@ -151,7 +155,8 @@ def _run(args, server_port, runtime, journal):
     from beam_profiler.server_shutdown import configure_websocket_shutdown
     from beam_profiler.web_ui import ProfilerSite
 
-    profiler = ProfilerApplication(camera=args.camera, demo=args.demo, runtime_dir=runtime)
+    profiler = ProfilerApplication(camera=args.camera, demo=args.demo, runtime_dir=runtime,
+                                   gentl_cti=args.gentl_cti)
     site = ProfilerSite(profiler)
     console = None
     started = False

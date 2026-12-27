@@ -112,7 +112,7 @@ class CameraRecovery:
                     await cameras.scan()
                     if cancelled.is_set() or cameras.superseded(source):
                         continue
-                    matches = matching_devices(cameras.devices, identity)
+                    matches = matching_devices(cameras.discovery_targets, identity)
                     if len(matches) > 1:
                         raise RuntimeError('Ambiguous camera identity')
                     if not matches:
