@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from .camera_session import CameraSessionController
 
 
-_WriteKind = Literal['setting', 'roi', 'auto_exposure', 'save', 'load']
+_WriteKind = Literal['exposure', 'gain', 'format', 'readout', 'roi', 'auto_exposure', 'save', 'load']
 
 
 def _auto_expose(manager: BaseCamera, *, cancel: threading.Event):
@@ -31,7 +31,7 @@ class CameraControls:
         self.cameras = cameras
 
     async def _write(self, session: CameraSession, operation: Callable, *args,
-                     kind: _WriteKind = 'setting', readout: dict | None = None,
+                     kind: _WriteKind, readout: dict | None = None,
                      lease: Lease | None = None) -> tuple[object, CameraConfiguration]:
         """Keep pause, validation and readback policy independent of callable identity."""
         cameras = self.cameras
@@ -41,6 +41,8 @@ class CameraControls:
                 raise CameraError('Camera changed before the requested operation')
             if kind in ('save', 'load') and not session.manager.supports_config_files:
                 raise CameraError('This camera does not support SDK configuration files')
+            if kind not in ('save', 'load') and kind not in session.manager.controls:
+                raise CameraError(f'This camera does not support changing {kind}')
             if kind == 'load':
                 check_config_file(self.config_path)
             if kind == 'auto_exposure' and cameras.active is not session:
@@ -69,13 +71,13 @@ class CameraControls:
     async def set_exposure(self, session, value, *, lease=None):
         if value is None or not math.isfinite(value) or value <= 0:
             raise ValueError('Exposure must be positive and finite')
-        _, config = await self._write(session, lambda cam: cam.set_exposure(float(value)), lease=lease)
+        _, config = await self._write(session, lambda cam: cam.set_exposure(float(value)), kind='exposure', lease=lease)
         return config.status.exposure_us
 
     async def set_gain(self, session, value, *, lease=None):
         if value is None or not math.isfinite(value):
             raise ValueError('Invalid gain')
-        _, config = await self._write(session, lambda cam: cam.set_gain(value), lease=lease)
+        _, config = await self._write(session, lambda cam: cam.set_gain(value), kind='gain', lease=lease)
         return config.status.gain_value
 
     async def auto_expose(self, session, *, lease=None):
@@ -112,12 +114,12 @@ class CameraControls:
     async def set_pixel_format(self, session, value, *, lease=None):
         if session.device.backend == 'photometrics':
             raise CameraError('Use readout settings to change pixel format')
-        _, config = await self._write(session, lambda cam: cam.set_pixel_format(value), lease=lease)
+        _, config = await self._write(session, lambda cam: cam.set_pixel_format(value), kind='format', lease=lease)
         if config.status.pixel_format != value:
             raise CameraError(f'Actual pixel format is {config.status.pixel_format}')
 
     async def set_readout(self, session, config, *, lease=None):
-        _, actual = await self._write(session, set_readout, config, readout=config, lease=lease)
+        _, actual = await self._write(session, set_readout, config, kind='readout', readout=config, lease=lease)
         for key in READOUT_INDICES:
             if config.get(key) is not None and actual.readout.get(key) != config[key]:
                 raise CameraError(f'Readout mismatch for {key}')

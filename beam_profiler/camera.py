@@ -19,6 +19,8 @@ try:
 except ImportError:
     pass
 
+from . import camera_usb  # Windows DirectShow
+
 # Re-export shared types and factory
 from ._camera_base import (  # noqa: E402, F401
     BaseCamera,

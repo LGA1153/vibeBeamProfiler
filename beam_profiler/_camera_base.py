@@ -81,7 +81,7 @@ class DeviceInfo:
     device_version: str
     manufacturer: str
     backend: str = ""
-    camera_name: str = ""  # PVCAM selection key, not a physical identity
+    camera_name: str = ""  # Backend selection key, not a physical identity
     identity_hint: bool = False  # A cached name-to-serial mapping cannot authorize recovery.
 
     @property
@@ -167,7 +167,7 @@ class CameraStatus:
     speed_name: str = ""           # "100MHz" / "" (MVS)
     bit_depth: int = 0             # native sensor bit depth (12, 16 …)
     pixel_time_ns: float = 0.0     # pixel readout time in nanoseconds
-    backend: str = ""              # "hikvision" / "photometrics"
+    backend: str = ""              # Registered camera backend
     # Connection state
     is_connected: bool = False
     is_streaming: bool = False
@@ -196,7 +196,7 @@ class CameraStatus:
             f"  ROI:        {self.width} x {self.height} "
             f"@ ({self.offset_x}, {self.offset_y})",
             f"  Pixel fmt:  {self.pixel_format}",
-            f"  Exposure:   {self.exposure_us:.1f} us",
+            f"  Exposure:   {self.exposure_us:.1f} us" if self.exposure_known else "  Exposure:   N/A",
         ]
         if self.backend == "photometrics" and self.gain_index:
             lines.append(f"  Gain index: {self.gain_index}")
@@ -296,6 +296,7 @@ class BaseCamera:
     """
 
     supports_config_files = False
+    controls = frozenset({'exposure', 'gain', 'roi', 'format', 'auto_exposure', 'readout'})
 
     # ---- shared frame-buffer infrastructure -------------------------
 

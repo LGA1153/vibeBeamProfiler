@@ -16,7 +16,7 @@ browser.
 > not been calibrated for metrology.
 
 Supported cameras: Hikvision USB3/GigE (MVS SDK) · Teledyne Photometrics
-PCIe sCMOS (PVCAM/PyVCAM)
+PCIe sCMOS (PVCAM/PyVCAM) · Windows USB video cameras (DirectShow)
 
 [中文说明](README.md)
 
@@ -106,6 +106,23 @@ the data. The app leaves compression settings unchanged. Older drivers without
 host format nodes keep their existing read path. Header-only and invalid ROIs
 are excluded from measurements and automatic exposure.
 
+#### Generic USB video cameras
+
+On Windows, select a USB video device such as a UVC webcam under `usb` in
+**Available**. **Refresh** only lists devices. **Connect** opens the selected
+device in its default DirectShow mode. The driver must deliver video that
+DirectShow can convert to RGB24. The driver controls exposure, gain, hardware
+ROI and pixel format, so the corresponding controls are disabled. A device
+path identifies a manual selection. Without a verified serial or MAC, you
+must select the camera again after a restart or unplugging it. If the old
+session is still listed, click **Disconnect**, then **Refresh**. For USB3
+Vision industrial cameras, use the vendor backend.
+
+Video frames are converted to 8-bit gray. The camera may already have applied
+auto exposure, resizing, compression or color processing. Readouts and exported
+arrays represent those gray levels. Use them for viewing and alignment. Keep
+units in px unless you have verified the output pixel spacing.
+
 ## Quick start
 
 The examples assume an activated project environment. Replace `python live_profiler_web.py`
@@ -176,7 +193,8 @@ real-camera preferences untouched.
 Automatic startup restore remembers the device and its Active or Standby
 state. Exposure, gain and ROI come from the camera when it opens. An explicit
 `--camera N` requests a 10 ms exposure, 0 dB gain on MVS or gain index 1
-on PVCAM, and resets the ROI to the full sensor. Neither startup path loads
+on PVCAM, and a full-frame ROI where supported. Generic USB video uses the
+driver defaults. Neither startup path loads
 an SDK snapshot, background or reference from disk.
 
 When restoring by MAC, the app checks each address even if a serial number
@@ -282,7 +300,7 @@ axes. Check the following conditions when taking measurements.
 
 ### Data, coordinates, and units
 
-- A camera frame is a 2D array of ADC counts. Supported MVS monochrome formats
+- A camera frame is a 2D grayscale array. Supported MVS monochrome formats
   preserve their native count values and enter the application as `float32`.
   This includes legacy `Mono10Packed` (0–1023) and `Mono12Packed` (0–4095).
   Both store two pixels per three bytes, with a layout different from
@@ -304,8 +322,9 @@ axes. Check the following conditions when taking measurements.
 - Hovering over the image shows the ROI-local pixel in the **Cursor** section.
   Position follows the Results unit and also includes integer px coordinates
   when µm or mm is selected. `Gray Value` is the full-resolution
-  acquisition-frame ADC count before colormapping, JPEG encoding, background
-  subtraction, thresholding, or rolling averaging. After a window or pane resize,
+  acquisition-frame value before colormapping, JPEG encoding, background
+  subtraction, thresholding, or rolling averaging. Converted color frames show
+  gray levels in place of sensor counts. After a window or pane resize,
   the crosshair and readout follow the pixel under the stationary pointer.
   The readout clears when the pointer leaves the image.
 - Core positions and widths use acquisition-frame pixels. **Native pixel size (µm)**
@@ -712,7 +731,7 @@ to keep the camera status row in view.
 | Section | Controls |
 |---------|----------|
 | **Results** | Select a metric (D4σ / FWHM / 1/e²) and unit. Shows [window status](#window-status-and-troubleshooting), centroid, widths, rotation θ, ellipticity, peak, power and R² (Gaussian fit only). `AVG n/N` appears when averaging is enabled. |
-| **Cursor** | While the pointer is over the image, displays its ROI-local position in the Results unit (plus px for µm/mm) and the full-resolution raw ADC count. Clears on pointer leave or when no valid frame is available. |
+| **Cursor** | While the pointer is over the image, displays its ROI-local position in the Results unit (plus px for µm/mm) and the full-resolution pixel value. Clears on pointer leave or when no valid frame is available. |
 | **Alignment** | Set Ref records current beam centroid + widths + peak. Delta (Δ) shows real-time displacement from reference — position, size, and angle — useful for two-beam alignment and focus finding. The overlay dropdown switches the large image text between ΔXY, ΔSize, and Δθ. Target X/Y places a manual crosshair. |
 | **Camera** | Exp (us) + Auto Exp — targets 90% of ADC full scale and accepts 85–95%; acquisition pauses during adjustment. No signal, exposure limits, capture failures, and iteration limits are reported separately instead of as success. |
 | **Background** | Bg Capture / Clear for dark-frame subtraction. Exposure, gain, readout, or pixel-format changes retain the dark frame but label it `Bg: ON (stale)` until recaptured or cleared. Thr (threshold) zeroes pixels below the given value *after* dark-frame subtraction. |
@@ -741,7 +760,7 @@ and fractional inputs retain the same bin boundaries. Raw frames and measurement
   the sampling window and system scheduling.
 
 **Settings panel** (toggle via header ⚙ button, 5 tabs):
-- **Camera** includes startup restore, pixel format, gain and exposure limits. PVCAM **Readout** lists the port, speed, gain and bit depth. **Save** and **Load** use the MVS settings file `runtime/camera_config.cfg` and are disabled for PVCAM. Acquisition pauses for SDK file operations. Hardware settings are read back even after a partial failure.
+- **Camera** includes startup restore, pixel format, gain and exposure limits. PVCAM **Readout** lists the port, speed, gain and bit depth. **Save** and **Load** are specific to the MVS settings file `runtime/camera_config.cfg`. Acquisition pauses for SDK file operations. Hardware settings are read back even after a partial failure.
   The readout menu shows numeric indices when labels are unavailable. It skips modes
   without valid port, speed and gain indices.
   With the standard launcher, the installation path may include non-ASCII characters.
@@ -869,7 +888,7 @@ With a connected camera, `camera.save_image("runtime/spot.png")` saves the lates
 frame as an 8-bit grayscale preview. The destination directory must exist.
 Unicode paths are supported. The extension selects the encoder. Peaks above
 255 are scaled to 255. Negative and nonfinite values appear black. Use
-`camera.get_latest_frame()` for raw ADC counts. With no frame, no file is
+`camera.get_latest_frame()` for the acquired grayscale array. With no frame, no file is
 written. Encoding or writing failures raise an exception and preserve the
 previous file. **Save** in the browser saves camera settings.
 
@@ -900,6 +919,7 @@ beam_profiler/               # Core library
 ├── camera.py                # Import facade + backward-compat re-exports
 ├── camera_hikvision.py      # Hikvision MVS backend
 ├── camera_photometrics.py   # Teledyne PVCAM backend
+├── camera_usb.py            # USB video cameras and _directshow.py
 ├── quick_save.py            # Snapshot options and same-frame file output
 ├── capture_rendering.py     # PNG image, readouts and diagnostic plots
 ├── beam_analysis.py         # Centroid, Gaussian fit, D4σ, FWHM

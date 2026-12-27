@@ -76,6 +76,8 @@ def device_name(device) -> str:
     identity = device.stable_id
     if identity:
         return identity.split(':', 2)[2]
+    if device.backend == 'usb':
+        return f'#{device.index}'
     return device.camera_name or f'#{device.index}'
 
 
@@ -430,13 +432,17 @@ class MainView:
         seen = self.state.seen
         config = target.config if target else None
         ready = bool(target and target.ready and config)
-        for control in [*panel.hardware, live.exposure]:
-            control.set_enabled(ready)
+        controls = target.manager.controls if ready else ()
+        for control in [*panel.roi, panel.set_roi, panel.reset_roi]:
+            control.set_enabled('roi' in controls)
+        panel.readout.set_enabled('readout' in controls)
+        live.exposure.set_enabled('exposure' in controls)
+        panel.gain.set_enabled('gain' in controls)
         files = ready and target.manager.supports_config_files
         panel.save.set_enabled(files)
         panel.load.set_enabled(files)
-        panel.format.set_enabled(ready and target.device.backend != 'photometrics')
-        live.auto.set_enabled(ready and self.stream.active is target)
+        panel.format.set_enabled('format' in controls and target.device.backend != 'photometrics')
+        live.auto.set_enabled('auto_exposure' in controls and self.stream.active is target)
         live.capture.set_enabled(ready and self.stream.active is target)
         live.clear_bg.set_enabled(bool(target and (target.background_cancel or self.image.background)))
         live.background.set_text(background_status(target))
@@ -462,10 +468,10 @@ class MainView:
         low, high = config.exposure_limits
         low, high = min(low, st.exposure_us), max(high, st.exposure_us)
         live.exposure.min, live.exposure.max = low, high
-        live.exposure.value = st.exposure_us
+        live.exposure.value = st.exposure_us if st.exposure_known else None
         live.exposure.update()
-        live.limits.set_text(f'{low:.0f}–{high:.0f}')
-        panel.exposure_range.set_text(f'{low:.0f} – {high:.0f} us')
+        live.limits.set_text(f'{low:.0f}–{high:.0f}' if st.exposure_known else 'Exposure unavailable')
+        panel.exposure_range.set_text(f'{low:.0f} – {high:.0f} us' if st.exposure_known else 'Exposure unavailable')
         gain, info = panel.gain, config.gain_info
         gain.min = min(info.get('min', 0), st.gain_value)
         gain.max = max(info.get('max', 30), st.gain_value)
@@ -473,12 +479,13 @@ class MainView:
         gain.set_label('Gain Index' if st.backend == 'photometrics' else 'Gain')
         gain.format, gain.precision = ('%d', 0) if step >= 1 else ('%.2f', 2)
         gain.props['step'] = step
-        gain.value = st.gain_value
+        gain.value = st.gain_value if st.gain_known else None
         gain.update()
         x, y, w, h = config.roi
         for field, value in zip(panel.roi, (x + w // 2, y + h // 2, w, h)):
             field.value = value
-        panel.sensor.set_text('Sensor: %sx%s' % config.sensor_size)
+        panel.sensor.set_text(('Video frame: %sx%s' if st.backend == 'usb' else 'Sensor: %sx%s')
+                              % config.sensor_size)
         formats = [item['symbolic'] for item in config.formats]
         if st.pixel_format not in formats:
             formats.append(st.pixel_format)

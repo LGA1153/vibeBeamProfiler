@@ -70,7 +70,8 @@ def read_camera_configuration(manager: BaseCamera, *,
             or not _integer(status.pixel_format_value)
             or status.pixel_format in ('', None, 'Unknown')):
         raise CameraError('Camera configuration readback is incomplete')
-    if status.exposure_us is None or not math.isfinite(status.exposure_us) or status.exposure_us <= 0:
+    if (status.exposure_us is None or not math.isfinite(status.exposure_us)
+            or (status.exposure_us <= 0 if status.exposure_known else status.exposure_us != 0)):
         raise CameraError('Invalid exposure readback')
     if status.gain_value is None or not math.isfinite(status.gain_value):
         raise CameraError('Invalid gain readback')
@@ -147,11 +148,14 @@ def restore_configuration(manager: BaseCamera, saved: CameraConfiguration) -> di
 
     if readout:
         attempt('readout', set_readout, manager, readout)
-    if status.backend != 'photometrics':
+    if status.backend != 'photometrics' and 'format' in manager.controls:
         attempt('pixel format', manager.set_pixel_format, status.pixel_format)
-    attempt('ROI', manager.set_roi, *saved.roi)
-    attempt('exposure (us)', manager.set_exposure, status.exposure_us)
-    if status.backend != 'photometrics' or readout.get('gain_index') is None:
+    if 'roi' in manager.controls:
+        attempt('ROI', manager.set_roi, *saved.roi)
+    if status.exposure_known and 'exposure' in manager.controls:
+        attempt('exposure (us)', manager.set_exposure, status.exposure_us)
+    if (status.gain_known and 'gain' in manager.controls
+            and (status.backend != 'photometrics' or readout.get('gain_index') is None)):
         attempt('gain', manager.set_gain, status.gain_value)
     return failures
 
@@ -178,6 +182,8 @@ def check_restoration(saved: CameraConfiguration, actual: CameraConfiguration,
           (actual.status.sensor_width, actual.status.sensor_height))
     check('pixel format', saved.status.pixel_format, actual.status.pixel_format)
     check('bit depth', saved.bit_depth, actual.bit_depth)
+    check('exposure available', saved.status.exposure_known, actual.status.exposure_known)
+    check('gain available', saved.status.gain_known, actual.status.gain_known)
     # PVCAM exposure times are exact whole microseconds, even on long exposures.
     check('exposure (us)', saved.status.exposure_us, actual.status.exposure_us,
           numeric=actual.status.backend != 'photometrics')
@@ -225,7 +231,9 @@ def apply_connection(session: CameraSession, config: CameraConfiguration,
         details = '. '.join(f'{name}: {message}' for name, message in issues.items())
         warnings.append(f'Camera #{session.number} settings not fully restored. {details}')
     if saved is None:
-        session.image = ImageState.for_model(config.status.device_model)
+        # A USB video driver's default mode can resize the sensor image.
+        session.image = (ImageState() if config.status.backend == 'usb'
+                         else ImageState.for_model(config.status.device_model))
     else:
         image = session.image = replace(saved.image) if from_cache else saved.image
         restored, cleared = [], []

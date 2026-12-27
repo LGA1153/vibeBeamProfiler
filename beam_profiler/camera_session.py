@@ -437,7 +437,7 @@ class CameraSessionController:
             issues = {}
             if saved:
                 issues = await run_io(restore_configuration, manager, saved.config)
-            elif initialize:
+            elif initialize and 'roi' in manager.controls:
                 await run_io(manager.reset_roi)
             check_intent()
             config = await run_io(read_camera_configuration, manager,
