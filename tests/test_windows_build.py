@@ -11,6 +11,9 @@ class TestPortableFiles(unittest.TestCase):
     def test_keep_camera_analysis_and_browser_files(self):
         for name in (
             'cv2/cv2.pyd', 'cv2/config-3.py', 'pyvcam/pvc.cp312-win_amd64.pyd',
+            'harvesters/core.py', 'harvesters/util/pfnc.py',
+            'genicam/_genapi.pyd', 'genicam/_gentl.pyd', 'genicam/GenApi_MD_VC142_v3_5.dll',
+            'genicam/licenses/GenICam_License.pdf',
             'numpy.libs/openblas.dll', 'scipy.libs/openblas.dll',
             'scipy/optimize/_highspy/_core.pyd', 'scipy/ndimage/_filters.py',
             'scipy/_lib/_testutils.py', 'numpy/testing/__init__.py',

@@ -93,7 +93,7 @@ def stage(work: Path, folder: Path) -> Path:
     settings = {**os.environ, 'UV_PROJECT_ENVIRONMENT': str(env)}
     settings.pop('VIRTUAL_ENV', None)
     subprocess.run(
-        ['uv', 'sync', '--locked', '--no-default-groups', '--no-install-project',
+        ['uv', 'sync', '--locked', '--extra', 'gentl', '--no-default-groups', '--no-install-project',
          '--python', str(BASE / 'python.exe'), '--link-mode', 'copy'],
         cwd=ROOT, check=True, env=settings)
     app = folder / 'app'
@@ -176,13 +176,18 @@ def build() -> Path:
         # Exercise lazy imports in the extracted runtime, without a camera or server.
         check = """
 import pyvcam
+from harvesters.core import RemoteDevice
 from beam_profiler._camera_base import FrameSnapshot
 from beam_profiler.analysis_service import DEMO_THRESHOLD, make_demo_frame, analyze_snapshot, AnalysisSettings
+from beam_profiler.camera_gentl import GenTLCamera
 from beam_profiler.image_rendering import encode_display_image
 from beam_profiler.plots import render_plots
 from beam_profiler.presentation import Units
 from beam_profiler.profiler_view import MainView
 from beam_profiler.web_ui import ProfilerSite
+
+GenTLCamera.init_sdk()
+GenTLCamera.finalize_sdk()
 
 frame = make_demo_frame()
 result = analyze_snapshot(FrameSnapshot(frame, {}, 0, 1, 0.0),
@@ -194,7 +199,8 @@ render_plots(result, Units())
         subprocess.run(
             [folder / 'app/python.exe', '-B', '-c', check],
             cwd=verified, check=True, timeout=90,
-            env={k: v for k, v in os.environ.items() if k != 'MVCAM_COMMON_RUNENV'})
+            env={k: v for k, v in os.environ.items()
+                 if k not in {'MVCAM_COMMON_RUNENV', 'GENICAM_GENTL64_PATH', 'VIBEBEAM_GENTL_CTI'}})
         archive.replace(output)
         print(f'{output} ({output.stat().st_size / 2**20:.2f} MiB)')
     return output

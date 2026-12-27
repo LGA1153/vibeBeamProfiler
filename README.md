@@ -11,7 +11,7 @@
 > 本工具用于光路对准和相对比较，未经计量校准。
 
 支持相机：海康威视 USB3/GigE (MVS SDK) · Teledyne Photometrics PCIe sCMOS
-(PVCAM/PyVCAM) · Windows 通用 USB 视频相机 (DirectShow) · 可选 GenTL 相机
+(PVCAM/PyVCAM) · Windows 通用 USB 视频相机 (DirectShow) · GenTL 相机
 
 [English](README_en.md)
 
@@ -99,10 +99,14 @@ USB3 Vision 工业相机请用原厂后端或 GenTL。
 视频帧转为 8 位灰度，可能已经过相机端自动曝光、缩放、压缩或调色。
 读数和导出的数组反映转换后的灰度，适合观察和对准。请保持 px 单位，除非已核实输出像素间距。
 
-#### GenICam（GenTL，源码可选）
+#### GenICam（GenTL）
 
-安装相机厂商的 64 位 GenTL Producer 后，在项目根目录用 PowerShell 执行以下命令。
-日常启动无需指定 `.cti`。
+**Windows 便携包已包含 `harvesters` 和 `genicam`**。安装相机厂商的 64 位
+GenTL Producer（`.cti`）后，双击 `VibeBeamProfiler.exe` 即可。通常无需手动指定 `.cti`。
+普通 USB 视频相机使用 DirectShow，无需安装 GenTL Producer。
+
+**从源码运行**时，另在项目根目录用 PowerShell 执行以下命令。
+后续同步环境时也要保留 `--extra gentl`。
 
 ```powershell
 uv sync --locked --extra gentl
@@ -122,9 +126,6 @@ uv sync --locked --extra gentl
 - 如需指定驱动，使用 `--gentl-cti "C:\Vendor\GenTL\Producer.cti"` 或设置
   `VIBEBEAM_GENTL_CTI` 为文件绝对路径。命令行优先。手动指定时仅使用该 Producer，
   保留独立的 `gentl` 条目供排查。切换同一相机的后端前请先断开原连接。
-
-后续同步环境时保留 `--extra gentl`，以安装 `harvesters` 及其 `genicam` 依赖。
-默认安装和便携包不包含该可选功能，普通 USB 视频相机无需安装此项。
 
 支持单路图像流、Mono8/10/12/14/16、Mono10Packed、Mono12Packed、Mono10p、
 Mono12p 和 RGB8/BGR8（转为灰度）。驱动需提供可核实的帧尺寸和格式。
@@ -242,10 +243,10 @@ uv run --no-project --managed-python --python 3.12 tools/build_windows.py
 
 只生成 `dist/VibeBeamProfiler-<版本>-windows-x64.7z`。
 
-构建脚本用 `uv sync --locked` 准备独立的临时环境，复用 uv 管理的 CPython
+构建脚本用 `uv sync --locked --extra gentl` 准备独立的临时环境，复用 uv 管理的 CPython
 及其 pip 随附的 Windows 启动器。打包时排除依赖库的测试数据、网页调试映射文件
 以及应用未使用的 OpenCV 视频插件等组件。脚本会把新包解压到临时目录，用解压出的
-程序验证启动器、分析、JPEG 编码和 SVG 图表，通过后才替换输出文件。
+程序验证启动器、GenTL 后端初始化、分析、JPEG 编码和 SVG 图表，通过后才替换输出文件。
 升级依赖或增加功能时，请复核 `tools/build_windows.py`
 中的文件筛选规则，并测试实际解压出的程序。
 项目的 `.venv/`、`runtime/`、厂商 SDK 和相机配置均不随包分发。
@@ -781,7 +782,7 @@ beam_profiler/               # 核心库
 ├── camera.py                # 导入门面 + 向后兼容重导出
 ├── camera_hikvision.py      # 海康威视 MVS 后端
 ├── camera_photometrics.py   # Teledyne PVCAM 后端
-├── camera_gentl.py          # 可选 GenTL 后端、相机控制
+├── camera_gentl.py          # GenTL 后端、相机控制
 ├── _gentl_discovery.py      # 自动发现与驱动选择
 ├── _gentl_producer.py       # GenTL 接口与独立枚举进程
 ├── _gentl_transport.py      # 图像流与像素解码

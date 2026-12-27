@@ -16,7 +16,7 @@ browser.
 > not been calibrated for metrology.
 
 Supported cameras: Hikvision USB3/GigE (MVS SDK) · Teledyne Photometrics
-PCIe sCMOS (PVCAM/PyVCAM) · Windows USB video cameras (DirectShow) · optional GenTL cameras
+PCIe sCMOS (PVCAM/PyVCAM) · Windows USB video cameras (DirectShow) · GenTL cameras
 
 [中文说明](README.md)
 
@@ -129,10 +129,15 @@ auto exposure, resizing, compression or color processing. Readouts and exported
 arrays represent those gray levels. Use them for viewing and alignment. Keep
 units in px unless you have verified the output pixel spacing.
 
-#### GenICam (GenTL, optional, from source)
+#### GenICam (GenTL)
 
-Install the camera vendor's 64-bit GenTL producer. Run these commands in
-PowerShell at the project root. Normal startup needs no `.cti` argument.
+**The Windows portable build includes `harvesters` and `genicam`.** Install
+the camera vendor's 64-bit GenTL producer (`.cti`), then double-click
+`VibeBeamProfiler.exe`. The app normally finds the `.cti` automatically.
+Ordinary USB video cameras use DirectShow and need no GenTL producer.
+
+**For source checkouts**, also run these commands in PowerShell at the
+project root. Keep `--extra gentl` on subsequent syncs.
 
 ```powershell
 uv sync --locked --extra gentl
@@ -159,10 +164,6 @@ devices. Refresh does not open cameras or interrupt an active stream.
   precedence. This disables automatic producer discovery and keeps separate
   `gentl` entries available for diagnostics. Disconnect a camera before
   switching it to a different backend.
-
-Keep `--extra gentl` on subsequent syncs to retain `harvesters` and its
-`genicam` dependency. The default installation and portable build omit this
-extra. Ordinary USB video cameras work without it.
 
 The backend supports one image stream with a verifiable frame size and format.
 Supported formats are Mono8/10/12/14/16, Mono10Packed, Mono12Packed, Mono10p,
@@ -308,11 +309,12 @@ uv run --no-project --managed-python --python 3.12 tools/build_windows.py
 
 The only output is `dist/VibeBeamProfiler-<version>-windows-x64.7z`.
 
-The script prepares an isolated environment with `uv sync --locked` and uses
+The script prepares an isolated environment with `uv sync --locked --extra gentl` and uses
 uv-managed CPython and the Windows launcher bundled with pip. It omits dependency
 test data, JavaScript source maps and unused components such as OpenCV video I/O
 plugins. Before replacing the output file, it extracts the new archive and
-checks the launcher, analysis, JPEG encoding and SVG plots in that copy.
+checks the launcher, GenTL backend initialization, analysis, JPEG encoding
+and SVG plots in that copy.
 When changing dependencies or adding features, review the file
 filters in `tools/build_windows.py` and test the extracted build.
 It excludes the project's `.venv/`, `runtime/`, camera settings and vendor SDKs.
@@ -1041,7 +1043,7 @@ beam_profiler/               # Core library
 ├── camera.py                # Import facade + backward-compat re-exports
 ├── camera_hikvision.py      # Hikvision MVS backend
 ├── camera_photometrics.py   # Teledyne PVCAM backend
-├── camera_gentl.py          # Optional GenTL backend and camera controls
+├── camera_gentl.py          # GenTL backend and camera controls
 ├── _gentl_discovery.py      # Automatic discovery and producer selection
 ├── _gentl_producer.py       # GenTL interfaces and isolated enumeration
 ├── _gentl_transport.py      # Image streaming and pixel decoding
