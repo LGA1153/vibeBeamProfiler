@@ -18,7 +18,8 @@ from .application_state import (
 )
 from .camera_operations import (
     OpenSuperseded, apply_connection, apply_readback, camera_log, check_restoration,
-    complete_operation, open_verified, read_camera_configuration, restore_configuration, run_io,
+    complete_operation, detect_pixel_pitch, open_verified, read_camera_configuration,
+    restore_configuration, run_io,
 )
 from .camera_recovery import CameraRecovery
 from .control import Control, Lease
@@ -303,14 +304,30 @@ class CameraSessionController:
                 try:
                     await run_io(choice.write, self.preferences_path)
                 except OSError as exc:
-                    camera_log(f'Cannot save startup preferences: {exc}')
-                    self.notify('Could not save startup preferences. See terminal.', 'warning')
+                    camera_log(f'Cannot save camera preferences: {exc}')
+                    self.notify('Could not save camera preferences. See terminal.', 'warning')
                     return
                 self._unsaved = self.preferences != choice
 
     async def set_restore(self, enabled: bool, *, lease: Lease | None = None) -> None:
         async with self.operation('preference', None, lease):
             self._remember(replace(self.preferences, restore_last_camera=enabled))
+
+    async def set_pixel_pitch(self, session: CameraSession | None, value: float | None, *,
+                              lease: Lease | None = None) -> None:
+        """Apply a display edit immediately, without locking or writing to the camera."""
+        self._check(lease)
+        if self.demo:
+            self.demo_image.set_pitch(value)
+            return
+        if (session is None or self.sessions.get(session.number) is not session
+                or session.config is None or session.unverified_handle):
+            raise CameraError('Camera session has changed')
+        session.image.set_pitch(value)
+        identity = session.identity
+        if identity and session.device.backend != 'usb' and not session.device.identity_hint:
+            self._remember(self.preferences.with_pitch(identity, session.image.manual_pitch_um))
+            await self.flush_preferences()
 
     async def startup(self, requested: int | None) -> None:
         if self.demo:
@@ -394,8 +411,10 @@ class CameraSessionController:
         mac = device.mac_id
         selection = device
         if mac and mac != device.stable_id:
-            use_mac_cache = (not original and not initialize and mac in self._cache
-                             and device.stable_id not in self._cache
+            pitches = self.preferences.manual_pitch_um
+            cached = not initialize and mac in self._cache and device.stable_id not in self._cache
+            manual = mac in pitches and device.stable_id not in pitches
+            use_mac_cache = (not original and (cached or manual)
                              and matching_devices(self.discovery_targets, mac) == [device])
             if original == mac or use_mac_cache:
                 selection = replace(device, serial='')
@@ -464,11 +483,13 @@ class CameraSessionController:
             config = await run_io(read_camera_configuration, manager,
                                   required_readout=saved.config.readout if saved else None)
             check_intent()
+            detected_pitch = await run_io(detect_pixel_pitch, manager, config.status, actual.model)
+            check_intent()
             # A failed restart must not replace the next retry's target or
             # discard a compatible background or alignment reference.
             session.pending_connection = PendingConnection(
                 selected=device, verified_mac=verified_mac, saved=saved, from_cache=from_cache,
-                failures=issues, confirmed_readout=config.readout.copy(),
+                failures=issues, confirmed_readout=config.readout.copy(), detected_pitch=detected_pitch,
                 previous_choice=self.preferences if retry != 'automatic' else None)
             # A pending Stop during manual reconnect keeps the handle in standby.
             acquiring = start and not (retry == 'manual' and self.superseded(session))
@@ -507,9 +528,20 @@ class CameraSessionController:
         saved, issues = pending.saved, pending.failures
         if saved:
             issues = check_restoration(saved.config, config, issues)
-        warnings = apply_connection(session, config, saved, issues, from_cache=pending.from_cache)
-        session.pending_connection = None
         actual, identity = session.device, session.identity
+        manual = None
+        if identity and actual.backend != 'usb' and not actual.identity_hint:
+            pitches = self.preferences.manual_pitch_um
+            manual = pitches.get(identity)
+            mac = pending.verified_mac
+            if mac and mac != identity and mac in pitches:
+                # Move a MAC-only override only after verifying both IDs on this handle.
+                if manual is None:
+                    manual = pitches[mac]
+                self._remember(self.preferences.with_pitch(mac, None).with_pitch(identity, manual))
+        warnings = apply_connection(session, config, saved, issues, from_cache=pending.from_cache,
+                                    detected_pitch=pending.detected_pitch, manual_pitch_um=manual)
+        session.pending_connection = None
         if actual.backend == 'photometrics' and identity:
             session.manager.remember_device_info(actual)
             self.devices = [actual if d == pending.selected else d for d in self.devices]

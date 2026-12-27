@@ -219,7 +219,8 @@ startup** is on by default. The app records the last camera you successfully
 opened and its latest Active or Standby state in `runtime/user_settings.json`.
 If you connect B and then click **Stop**, the next launch restores B in
 standby. Normal **Quit** preserves this choice. Disconnecting that device
-or using **Disconnect All** clears it. If you disabled startup restore, a
+or using **Disconnect All** clears the startup choice and keeps manual pixel
+pitches. If you disabled startup restore, a
 damaged device record will not turn it back on when you connect manually.
 The settings file accepts UTF-8 with or without a BOM. Duplicate fields
 invalidate a device record. An explicit opt-out survives conflicting camera
@@ -382,11 +383,25 @@ axes. Check the following conditions when taking measurements.
   In mm, positions, references and alignment differences use four decimal
   places and Results widths use five. This retains the same detail as the µm
   readout. Display precision does not imply measurement accuracy.
-- Known camera models use the `PIXEL_SIZE_UM` table. Unknown models initially
-  display px and have no assumed pitch. Physical units remain unavailable until
-  a verified finite positive pitch is entered. Manual values are cached per camera identity.
-  The field keeps the entered precision. A nonpositive value leaves the previous
-  pitch in place. Clearing the field switches the display back to px.
+- **Settings → Analysis → Native pixel size (µm)** shows the pitch and its source.
+  A verified **Manual** value takes priority. On each connection or reconnection,
+  the app reads pitch once through the current camera handle. It never opens a
+  second connection to look up pitch. Both Hikrobot MVS and generic GenTL read the
+  [GenICam](https://www.emva.org/wp-content/uploads/GenICam_SFNC_v2_8.pdf#page=51)
+  nodes `SensorPixelWidth` and `SensorPixelHeight` in µm. `PixelSize` reports bits per pixel.
+  **PVCAM** reports centre spacing through `PARAM_PIX_SER_DIST` and `PARAM_PIX_PAR_DIST`
+  in nm, which the app converts to µm. Two valid but unequal pitches display
+  **X ≠ Y** and keep automatic measurements in px.
+- If either reading is missing or invalid, the app looks up the exact model in
+  `PIXEL_SIZE_UM` (**Model**). Examples include 2.4 µm for the MV-CS200-10UM and
+  4.8 µm for the [MV-CU013-A0UM](https://www.hikrobotics.com/cn2/source/vision/video/2026/3/26/机器视觉标准产品手册-V.121.CN.26Q1.1（阅读版）.pdf#page=11).
+  **Unknown** keeps measurements in px. Generic USB video (DirectShow) skips
+  detection because the video driver can resize the image.
+- Manual input must be finite and positive. The field keeps the entered precision.
+  The app saves manual values in `runtime/user_settings.json` by backend and
+  verified serial number or MAC. Clear the field to remove the override and
+  restore the automatic result for this connection. Manual values in Demo, on
+  generic USB video, and on unidentified cameras apply only to the current session.
 
 ### Per-frame processing order
 
@@ -718,7 +733,7 @@ cause a readback error.
   checking the connection. If identity verification and release both fail,
   the app blocks further opens on that backend until the unverified handle
   is released. The runtime logs include driver and retry details.
-- Each verified camera has separate in-memory settings, pixel pitch, background
+- Each verified camera has separate in-memory settings, display unit, background
   and reference. Reopening it in the same process attempts to restore compatible
   state. When a serial becomes available later, settings saved under a MAC
   require a unique match and verification of that MAC on the open handle.
@@ -899,7 +914,7 @@ the same frame under the same base name.
 2. Click **Auto Exp** — exposure targets 90% of ADC full scale and succeeds within 85–95%. A blocked/absent beam restores the previous exposure; an unreachable target or camera error is shown as a warning/error rather than success
 3. Block the laser, click **Bg** in Background to capture a background frame at the same exposure, then unblock. Background subtraction is now active
 4. If the window is unstable or D4σ is noisy, check background and exposure first. Adjust **Thr** in small steps and check how much the width changes. Excessive Thr can underestimate width. The threshold limit follows the bit depth (255 at 8-bit, 4095 at 12-bit, 65535 at 16-bit).
-5. Known models default to µm when both axes have the same spacing. Unknown models remain in px until a verified native pitch is entered. Use the dropdown next to Results to select available units
+5. A known pitch defaults to µm when both output spacings match. Use the dropdown next to Results to select available units. An unknown pitch keeps measurements in px.
 6. Read beam widths from the Results panel. Switch the **metric dropdown** (D4σ / FWHM / 1/e²) to compare different width measures. Enable Gaussian fit in Settings → Analysis to see 1/e² and R²
 7. For a steadier readout, enable **Average** in Settings → Analysis, choose the frame window, and watch `AVG n/N` fill. Use **Reset** before starting a new comparison.
 
@@ -923,7 +938,7 @@ The **Alignment** section records a reference beam for alignment and focus:
 
 - The unit dropdown (px / µm / mm) converts all spatial results in real-time
 - Enter the native pitch in **Settings** → **Analysis** → **Native pixel size (µm)**. The app applies the binning and decimation factors automatically.
-- Known camera models (e.g. MV-CS200-10UM → 2.4 µm) are auto-detected; unknown models default to px units — set the pixel size manually in Settings
+- Check the source in the field. Manual values take priority, followed by GenICam or PVCAM readings and then the model table. If the source is **Unknown**, verify the native pitch before entering it.
 
 ### Saving a preview from Python
 
@@ -976,7 +991,7 @@ beam_profiler/               # Core library
 ├── status_console.py        # Read-only status, Windows terminal and shortcuts
 ├── runtime_log.py           # Asynchronous rotating logs and recent events
 ├── application_state.py     # Per-camera state, readbacks and image snapshots
-├── preferences.py           # Startup selection and persistent intent
+├── preferences.py           # Startup selection and manual pixel pitches
 ├── camera_session.py        # Connections, source switching and release
 ├── camera_recovery.py       # Health policy and identity-checked retries
 ├── camera_controls.py       # Hardware commands and temporary stream pauses

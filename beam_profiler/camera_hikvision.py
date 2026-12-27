@@ -488,6 +488,10 @@ class HikvisionCamera(BaseCamera):
     # Device status
     # ==================================================================
 
+    def get_pixel_pitch_um(self):
+        # SFNC PixelSize is bits per pixel. Only these two nodes report pitch.
+        return self.get_float_param("SensorPixelWidth"), self.get_float_param("SensorPixelHeight")
+
     def _sampling_factor(self, name: str) -> int:
         """MVS exposes binning and decimation as enum or integer nodes."""
         node = self.get_enum_param(name)

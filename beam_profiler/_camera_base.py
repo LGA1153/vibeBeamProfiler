@@ -704,6 +704,10 @@ class BaseCamera:
         """Return max sensor (width, height) in pixels."""
         raise NotImplementedError
 
+    def get_pixel_pitch_um(self) -> tuple[float | None, float | None] | None:
+        """Optional native X/Y centre spacing on the current handle, before sampling."""
+        return None
+
     def reset_roi(self):
         """Reset ROI to full sensor."""
         raise NotImplementedError

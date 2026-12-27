@@ -96,6 +96,21 @@ class TestNumericControls(WebTest):
                 self.assertEqual(self.live.unit.options, ['px', 'µm', 'mm'] if pitch else ['px'])
                 self.assertAlmostEqual(self.view.units.convert(50), 50 * (pitch or 1))
 
+    async def test_detected_pitch_label_and_automatic_value_return_after_manual_override(self):
+        self.b.model = 'MV-CU013-A0UM'
+        other = await self.cameras.connect(self.b, start=True)
+        self.view.sync()
+        field = self.settings.pitch
+        self.assertEqual((field.value, field.label, self.live.unit.value), (4.8, 'Model', 'µm'))
+        await self.blur(field, field.value)
+        self.assertFalse(self.cameras.preferences.manual_pitch_um)
+        await self.blur(field, 3.456)
+        self.assertEqual((field.label, self.view.units.convert(10)), ('Manual', 34.56))
+        self.assertEqual(self.cameras.preferences.manual_pitch_um, {other.identity: 3.456})
+        await self.blur(field, None)
+        self.assertEqual((field.label, field.value, self.view.units.convert(10)), ('Model', 4.8, 48.))
+        self.assertFalse(self.cameras.preferences.manual_pitch_um)
+
     async def test_unknown_native_pitch_stays_in_pixels_even_with_verified_binning(self):
         original = self.camera.get_status
         self.camera.get_status = lambda: replace(original(), binning=(2, 2))

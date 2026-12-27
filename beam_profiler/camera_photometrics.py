@@ -325,8 +325,8 @@ class PhotometricsCamera(BaseCamera):
             self._finish_sequence()
             raise
 
-    def _host_code(self, name: str) -> int | None:
-        """Old cameras may lack a host node. A failed read is not a default."""
+    def _optional_integer(self, name: str) -> int | None:
+        """Old cameras may lack a parameter. A failed read is not a default."""
         param = getattr(_const, name, None)
         if param is None:
             return None
@@ -344,10 +344,10 @@ class PhotometricsCamera(BaseCamera):
     def _check_host_encoding(self) -> None:
         # PVCAM can decompress a packed camera stream before delivery. PyVCAM
         # 2.3.2 views the host buffer as one integer per pixel based on depth.
-        compression = self._host_code("PARAM_IMAGE_COMPRESSION_HOST")
+        compression = self._optional_integer("PARAM_IMAGE_COMPRESSION_HOST")
         if compression is not None and compression != _const.PL_IMAGE_COMPRESSION_NONE:
             raise CameraError(f"Unsupported PVCAM host compression: {compression}")
-        layout = self._host_code("PARAM_IMAGE_FORMAT_HOST")
+        layout = self._optional_integer("PARAM_IMAGE_FORMAT_HOST")
         if layout is not None:
             depth = self.get_bit_depth()
             width = ((depth + 7) // 8) * 8
@@ -776,6 +776,14 @@ class PhotometricsCamera(BaseCamera):
         if actual != target:
             raise CameraError(f"PVCAM ROI readback mismatch: requested {target}, got {actual}")
         return actual
+
+    def get_pixel_pitch_um(self):
+        # DIST is centre-to-centre spacing in nm. SIZE measures the active area.
+        x = self._optional_integer("PARAM_PIX_SER_DIST")
+        y = self._optional_integer("PARAM_PIX_PAR_DIST")
+        if x is not None and y is not None:
+            return x / 1000, y / 1000
+        return None
 
     def get_sensor_size(self) -> "tuple[int, int]":
         """Return full sensor dimensions in output pixels."""

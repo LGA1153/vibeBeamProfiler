@@ -1,11 +1,21 @@
-"""Persist camera startup intent separately from capture options, never SDK data."""
+"""Persist camera startup intent and manual pixel pitches, never SDK data."""
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 import json
+import math
+from numbers import Real
 from pathlib import Path
 
 from ._camera_base import DeviceInfo, _stable_camera_id
 from ._file_output import staged_output
+
+
+def valid_pixel_pitch(value) -> bool:
+    try:
+        return (isinstance(value, Real) and not isinstance(value, bool)
+                and math.isfinite(value) and float(value) > 0)
+    except (TypeError, ValueError, OverflowError):
+        return False
 
 
 def _camera_record(pairs: list[tuple]) -> dict:
@@ -46,6 +56,7 @@ class LastCamera:
 class StartupPreferences:
     restore_last_camera: bool = True
     last_camera: LastCamera | None = None
+    manual_pitch_um: dict[str, float] = field(default_factory=dict)
 
     @classmethod
     def read(cls, path: Path) -> 'StartupPreferences':
@@ -59,12 +70,16 @@ class StartupPreferences:
             raise ValueError('Invalid startup preferences')
         last = data.get('last_camera')
         enabled = data['restore_last_camera']
+        # Only a verified handle's canonical backend + serial or MAC can look up a pitch.
+        overrides = data.get('manual_pitch_um')
+        pitches = {key: float(value) for key, value in overrides.items()
+                   if valid_pixel_pitch(value)} if isinstance(overrides, dict) else {}
         try:
-            return cls(enabled, LastCamera.parse(last) if last is not None else None)
+            return cls(enabled, LastCamera.parse(last) if last is not None else None, pitches)
         except ValueError:
             # A corrupt device record cannot opt the user back into automatic startup.
             if not enabled:
-                return cls(restore_last_camera=False)
+                return cls(restore_last_camera=False, manual_pitch_um=pitches)
             raise
 
     def write(self, path: Path) -> None:
@@ -77,6 +92,14 @@ class StartupPreferences:
     def opened(self, device: DeviceInfo, active: bool) -> 'StartupPreferences':
         last = LastCamera(device.backend, device.stable_id, active) if device.stable_id else None
         return replace(self, last_camera=last)
+
+    def with_pitch(self, identity: str, value: float | None) -> 'StartupPreferences':
+        pitches = self.manual_pitch_um.copy()
+        if value is None:
+            pitches.pop(identity, None)
+        else:
+            pitches[identity] = value
+        return replace(self, manual_pitch_um=pitches)
 
     def update_target(self, device: DeviceInfo, active: bool | None) -> 'StartupPreferences':
         if not self.last_camera or not device.matches_identity(self.last_camera.identity):

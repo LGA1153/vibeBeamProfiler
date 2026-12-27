@@ -218,6 +218,9 @@ class GenTLCamera(BaseCamera):
         return (self._read('WidthMax') or self._nodes.Width.max + self._read('OffsetX', 0),
                 self._read('HeightMax') or self._nodes.Height.max + self._read('OffsetY', 0))
 
+    def get_pixel_pitch_um(self):
+        return self._read('SensorPixelWidth'), self._read('SensorPixelHeight')
+
     def set_roi(self, x, y, width, height):
         def write(name, value):
             node = self._node(name)

@@ -9,9 +9,12 @@ import math
 from numbers import Integral
 from pathlib import Path
 
-from ._camera_base import BaseCamera, CameraError, CameraIdentityError, DeviceInfo
+from ._camera_base import BaseCamera, CameraError, CameraIdentityError, CameraStatus, DeviceInfo
 from ._file_output import staged_output
-from .application_state import READOUT_INDICES, CameraConfiguration, CameraSession, ImageState, SavedCamera
+from .application_state import (
+    READOUT_INDICES, CameraConfiguration, CameraSession, ImageState, PixelPitch, SavedCamera,
+    valid_pixel_pitch,
+)
 
 
 class OpenSuperseded(CameraError):
@@ -37,6 +40,25 @@ async def complete_operation(operation):
 
 def camera_log(message: str) -> None:
     logging.getLogger('beam_profiler.camera').info(message)
+
+
+def detect_pixel_pitch(manager: BaseCamera, status: CameraStatus, fallback_model: str = '') -> PixelPitch:
+    """Read optional metadata once per connection, never during a scan or a frame grab."""
+    if status.backend == 'usb':
+        # DirectShow may resize the image even if the device name matches a known model.
+        return PixelPitch()
+    try:
+        pair = manager.get_pixel_pitch_um()
+        if pair is not None:
+            x, y = pair
+            if valid_pixel_pitch(x) and valid_pixel_pitch(y):
+                # A known rectangular pixel cannot be represented by a scalar model default.
+                if x != y:
+                    return PixelPitch(None, 'X ≠ Y')
+                return PixelPitch(float(x), 'PVCAM' if status.backend == 'photometrics' else 'GenICam')
+    except Exception:
+        logging.getLogger(__name__).debug('Optional pixel pitch unavailable', exc_info=True)
+    return PixelPitch.for_model(status.device_model or fallback_model)
 
 
 def _integer(value) -> bool:
@@ -224,16 +246,18 @@ def apply_readback(session: CameraSession, config: CameraConfiguration, *,
 
 def apply_connection(session: CameraSession, config: CameraConfiguration,
                      saved: SavedCamera | None, issues: dict[str, str], *,
-                     from_cache: bool) -> list[str]:
+                     from_cache: bool, detected_pitch: PixelPitch,
+                     manual_pitch_um: float | None) -> list[str]:
     """Adopt only compatible image state. Use live edits made during recovery."""
     warnings = []
     if issues:
         details = '. '.join(f'{name}: {message}' for name, message in issues.items())
         warnings.append(f'Camera #{session.number} settings not fully restored. {details}')
     if saved is None:
-        # A USB video driver's default mode can resize the sensor image.
-        session.image = (ImageState() if config.status.backend == 'usb'
-                         else ImageState.for_model(config.status.device_model))
+        session.image = ImageState()
+        if manual_pitch_um is not None:
+            session.image.set_pitch(manual_pitch_um)
+            session.image.set_unit('um')
     else:
         image = session.image = replace(saved.image) if from_cache else saved.image
         restored, cleared = [], []
@@ -260,6 +284,7 @@ def apply_connection(session: CameraSession, config: CameraConfiguration,
                             '. Check that optics and acquisition conditions are unchanged.')
         if cleared:
             warnings.append('Cleared incompatible ' + ' and '.join(cleared) + '.')
+    session.image.apply_pitch(detected_pitch)
     warnings.extend(apply_readback(session, config))
     return warnings
 

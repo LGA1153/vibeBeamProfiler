@@ -237,6 +237,11 @@ class MainView:
             self.sync()
             return
         s, controls = self.bound, cameras.controls
+        if action == 'pitch':
+            value = self.settings.pitch.value
+            if self.state.seen.pop('pitch', None) != value:
+                return cameras.set_pixel_pitch(s, value, lease=lease)
+            return
         if action in ('exposure', 'gain', 'auto', 'set_roi', 'reset_roi', 'save', 'load',
                       'readout', 'pixel_format', 'capture', 'clear_bg'):
             if s is None:
@@ -325,15 +330,13 @@ class MainView:
             self.stream.configure(average=settings.average.value)
         elif action == 'reset_average':
             self.stream.invalidate()
-        elif action in ('analysis_width', 'window', 'font', 'threshold', 'pitch'):
+        elif action in ('analysis_width', 'window', 'font', 'threshold'):
             control = {'analysis_width': settings.analysis_width, 'window': settings.window,
-                       'font': settings.font, 'threshold': live.threshold, 'pitch': settings.pitch}[action]
+                       'font': settings.font, 'threshold': live.threshold}[action]
             value = control.value
             if self.state.seen.pop(action, None) == value:
                 return
-            if action == 'pitch':
-                self.image.set_pitch(value)
-            elif value is not None and math.isfinite(value):
+            if value is not None and math.isfinite(value):
                 if action == 'font':
                     display.delta_font = min(200, max(12, int(value)))
                 elif action == 'window':
@@ -515,6 +518,8 @@ class MainView:
             if self.state.image_key and self.state.image_key[0] != self.stream.token:
                 self._empty()
             seen, panel, live = self.state.seen, self.settings, self.live
+            if panel.pitch.label != self.image.pitch_source:
+                panel.pitch.set_label(self.image.pitch_source)
             options, display = self.stream.options, self.cameras.display
             panel.restore.value = self.cameras.preferences.restore_last_camera
             panel.integration.value = 'adaptive' if options.adaptive else 'full'

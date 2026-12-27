@@ -15,18 +15,29 @@ import numpy as np
 from ._camera_base import BaseCamera, DeviceInfo, CameraStatus
 from .beam_analysis import BeamResult
 from .measurement_statistics import DEFAULT_AVERAGE_WINDOW_SIZE
-from .preferences import StartupPreferences
+from .preferences import StartupPreferences, valid_pixel_pitch
 
-PIXEL_SIZE_UM = {'MV-CS200-10UM': 2.4, 'Prime 95B': 11.0, 'Prime BSI': 6.5}
+PIXEL_SIZE_UM = {
+    'MV-CS200-10UM': 2.4,
+    'MV-CU013-A0UM': 4.8,
+    'Prime 95B': 11.0,
+    'Prime BSI': 6.5,
+}
 ROI = tuple[int, int, int, int]
 READOUT_INDICES = ('port', 'speed_index', 'gain_index')
 
 
-def valid_pixel_pitch(value) -> bool:
-    try:
-        return value is not None and math.isfinite(float(value)) and float(value) > 0
-    except (TypeError, ValueError, OverflowError):
-        return False
+@dataclass(frozen=True)
+class PixelPitch:
+    """Automatic result for one open handle, independent of any manual override."""
+
+    um: float | None = None
+    source: str = 'Unknown'
+
+    @classmethod
+    def for_model(cls, model: str) -> PixelPitch:
+        value = PIXEL_SIZE_UM.get(model.strip()) if isinstance(model, str) else None
+        return cls(value, 'Model') if value else cls()
 
 
 @dataclass(frozen=True)
@@ -169,8 +180,9 @@ class BackgroundSnapshot:
 class ImageState:
     """Mutable only on the event loop. Background pixels are never edited in place."""
 
-    pixel_size_um: float | None = None
+    manual_pitch_um: float | None = None
     display_unit: str = 'px'
+    detected_pitch: PixelPitch = PixelPitch()
     reference: Reference | None = None
     background: BackgroundSnapshot | None = None
     background_version: int = 0
@@ -179,14 +191,32 @@ class ImageState:
 
     @classmethod
     def for_model(cls, model: str) -> ImageState:
-        pitch = PIXEL_SIZE_UM.get(model)
-        return cls(pitch, 'um' if pitch else 'px')
+        image = cls()
+        image.apply_pitch(PixelPitch.for_model(model))
+        return image
+
+    @property
+    def pixel_size_um(self) -> float | None:
+        return self.manual_pitch_um if self.manual_pitch_um is not None else self.detected_pitch.um
+
+    @property
+    def pitch_source(self) -> str:
+        return 'Manual' if self.manual_pitch_um is not None else self.detected_pitch.source
+
+    def apply_pitch(self, detected: PixelPitch) -> None:
+        """Refresh automatic data on reopen without replacing the operator's choice."""
+        was_unknown = self.pixel_size_um is None
+        self.detected_pitch = detected
+        if self.pixel_size_um is None:
+            self.display_unit = 'px'
+        elif was_unknown:
+            self.display_unit = 'um'
 
     def set_pitch(self, value) -> None:
         if value is not None and not valid_pixel_pitch(value):
             raise ValueError('Pixel size must be a finite positive value')
-        self.pixel_size_um = float(value) if value is not None else None
-        if value is None:
+        self.manual_pitch_um = float(value) if value is not None else None
+        if self.pixel_size_um is None:
             self.display_unit = 'px'
 
     def set_unit(self, unit: str) -> None:
@@ -228,6 +258,7 @@ class PendingConnection:
     from_cache: bool
     failures: dict[str, str]
     confirmed_readout: dict
+    detected_pitch: PixelPitch
     previous_choice: StartupPreferences | None
 
 

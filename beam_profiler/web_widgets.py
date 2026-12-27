@@ -171,8 +171,9 @@ class Settings:
                         self.analysis_width.on('blur', on('analysis_width'))
                         ui.label('Native pixel size (µm)')
                         # Preserve exact input. Validate before any UI rounding or clamping.
-                        self.pitch = ui.number().classes('w-24')
-                        self.pitch.tooltip('Enter the sensor pixel size before binning or decimation.')
+                        self.pitch = ui.number(label='Unknown').classes('w-24')
+                        self.pitch.tooltip('Native sensor pitch before binning or decimation. '
+                                           'Clear a manual value to restore automatic detection.')
                         self.pitch.on('blur', on('pitch'))
                         ui.label('Delta font:')
                         self.font = ui.number(value=display.delta_font, min=12, max=200,
