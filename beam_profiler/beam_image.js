@@ -13,7 +13,8 @@ export default {
   props: { frame: Object, limit: Number, placeholders: Object },
   emits: ["mouse"],
   template: `
-    <div :style="size" :data-reference="shown?.reference">
+    <div :style="size" :data-reference="shown?.reference" :data-capture="shown?.capture"
+         :data-x="x" :data-y="y" :data-zoom="zoom">
       <template v-if="targetsReady">
         <teleport v-for="(text, id) in shown?.readouts || placeholders" :key="id" :to="'#' + id">{{ text }}</teleport>
       </template>

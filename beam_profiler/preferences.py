@@ -1,4 +1,4 @@
-"""The only persisted application preference is startup intent, never SDK data."""
+"""Persist camera startup intent separately from capture options, never SDK data."""
 
 from dataclasses import asdict, dataclass, replace
 import json

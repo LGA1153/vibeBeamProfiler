@@ -71,6 +71,8 @@ class BrowserPage:
         self.show_main(lease)
 
     def show_prompt(self) -> None:
+        if self.view:
+            self.view.stop_rendering()
         self.lease = None
         self.view = None
         with self.client:

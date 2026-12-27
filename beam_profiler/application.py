@@ -10,6 +10,7 @@ from .camera import available_backends, get_camera_class
 from .camera_operations import camera_log, run_io
 from .control import Lease
 from .camera_session import CameraSessionController
+from .quick_save import QuickSave, SaveOptions
 
 
 RUNTIME_DIR = Path(__file__).resolve().parents[1] / 'runtime'
@@ -20,6 +21,7 @@ class ProfilerApplication:
                  runtime_dir: Path | None = None):
         self.requested_camera = camera
         self.cameras = CameraSessionController(runtime_dir or RUNTIME_DIR, demo=demo)
+        self.quick_save = QuickSave(self.cameras.runtime_dir)
         self.drivers: dict[str, type] = {}
         self._monitor: asyncio.Task | None = None
         self._stop = asyncio.Event()
@@ -33,6 +35,10 @@ class ProfilerApplication:
             if self._started or self.cameras.shutting_down:
                 return
             self._started = True
+            try:
+                self.quick_save.options = await run_io(SaveOptions.read, self.quick_save.path)
+            except (OSError, ValueError, RecursionError) as exc:
+                self.cameras.notify(f'Cannot read Quick Save settings. {exc}', 'warning')
             self.cameras.drivers = self.drivers
             if not self.cameras.demo:
                 for backend in available_backends():
@@ -90,6 +96,7 @@ class ProfilerApplication:
                         cameras.shutting_down = False
                     return False
             await cameras.flush_preferences()
+            await self.quick_save.finish()
             self._stop.set()
             if self._monitor:
                 await self._monitor

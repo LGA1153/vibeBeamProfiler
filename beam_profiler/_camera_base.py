@@ -175,6 +175,8 @@ class CameraStatus:
     binning: tuple[int, int] = (1, 1)
     decimation: tuple[int, int] = (1, 1)
     reverse: tuple[bool, bool] = (False, False)
+    exposure_known: bool = True
+    gain_known: bool = True
 
     @property
     def gain_value(self) -> int | float:

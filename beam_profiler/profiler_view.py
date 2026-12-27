@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import inspect
 import math
 import time
@@ -22,6 +22,7 @@ from .presentation import (
     measurement_warning_badge_content, readout_choices, readouts, recent_window_warnings,
 )
 from .analysis_service import frame_conversion_warning
+from .quick_save import Capture, SaveOptions
 from .utils import max_value_for_bit_depth
 from .web_widgets import LiveWidgets, Settings, Toolbar
 
@@ -44,6 +45,8 @@ class PageState:
     image_key: tuple | None = None
     plot_key: tuple | None = None
     references: dict[str, tuple[tuple, Reference]] = field(default_factory=dict)
+    captures: dict[str, Capture] = field(default_factory=dict)
+    capture_id: int = 0
     started: float = field(default_factory=time.monotonic)
     ticks: int = 0
     plots: int = 0
@@ -112,6 +115,7 @@ class MainView:
             self.timers = (self.image_timer, self.plot_timer, ui.timer(1.0, self.measure_page))
 
     def stop_rendering(self):
+        self.state.captures.clear()
         for timer in self.timers:
             timer.cancel()
 
@@ -165,7 +169,9 @@ class MainView:
                 return
             if action == 'connect' and self.authorized:
                 self._sync_devices(prefer=result.number)
-            if action == 'auto':
+            elif action == 'quick_save':
+                self.cameras.notify(f'Saved runtime/captures/{result.name}', 'positive')
+            elif action == 'auto':
                 self.cameras.notify(*auto_exposure_notification(result))
             elif action == 'capture':
                 if result:
@@ -200,6 +206,11 @@ class MainView:
             return
         if action == 'restore':
             return cameras.set_restore(self.settings.restore.value, lease=lease)
+        if action == 'save_options':
+            options = SaveOptions(**{k: box.value for k, box in self.settings.capture_options.items()})
+            return self._save(options=options)
+        if action == 'quick_save':
+            return self._save(key=args[0] if args else None)
         if action == 'refresh':
             return cameras.refresh(lease=lease)
         if action == 'connect':
@@ -257,6 +268,30 @@ class MainView:
                        'capture': controls.capture_background}[action]
             return command(s, lease=lease)
         self._display_action(action, *args)
+
+    async def _save(self, key=None, options=None):
+        self.cameras._check(self.lease)
+        saver = self.application.quick_save
+        if options is not None:
+            return await saver.configure(options)
+        view = key if isinstance(key, dict) else None
+        if view is not None:
+            key = view.get('capture')
+        capture = self.state.captures.get(key) if isinstance(key, str) else None
+        if (not capture or capture.publication.configuration_token != self.stream.token
+                or self.stream.latest_analysis() is None):
+            raise ValueError('Displayed frame expired. Wait for the next image and try again.')
+        if view is not None:
+            # Wheel and drag already changed the canvas while its next JPEG
+            # may still be in flight. Apply that exact crop to the decoded frame.
+            viewport = Viewport(*(float(view[k]) for k in ('x', 'y', 'zoom')))
+            capture = replace(capture, viewport=viewport)
+        self.bar.quick.disable()
+        try:
+            return await saver.save(capture)
+        finally:
+            if self.authorized:
+                self.bar.quick.set_enabled(bool(self.state.captures) and not saver.busy)
 
     def _display_action(self, action, *args):
         settings, live, display = self.settings, self.live, self.cameras.display
@@ -667,8 +702,37 @@ class MainView:
             svg = render_overlay(result, geometry, self.image.reference, fields.overlay, font,
                                  metric=display.metric)
         state = self.state
+        key = self._remember_capture(publication)
+        self.bar.quick.set_enabled(key is not None and not self.application.quick_save.busy)
         live.image.present(state.image, svg, state.scene, state.view_revision, state.viewport,
-                           labels, reference)
+                           labels, reference, key)
+
+    def _remember_capture(self, publication):
+        state = self.state
+        if publication is None:
+            state.captures.clear()
+            return None
+        camera, display = self.stream.active, self.cameras.display
+        units, reference, background = self.units, self.image.reference, background_status(camera)
+        # A cursor/status update during a long exposure must not cause a new
+        # JPEG decode or evict the image the user can still see.
+        view = (state.image_key, units, reference, display.metric, display.overlay_mode, background)
+        if state.captures and state.seen.get('capture') == view:
+            return str(state.capture_id)
+        job = self.stream.analysis_job()
+        if job is None or job[1] != publication.configuration_token:
+            return None
+        state.seen['capture'] = view
+        state.capture_id += 1
+        key = str(state.capture_id)
+        state.captures[key] = Capture(
+            publication, job[2], camera.config if camera else None, camera.identity if camera else None,
+            units, reference, state.viewport, display.cmap, display.metric, display.overlay_mode, background)
+        # Keep only a short decode backlog. Frames are shared, never copied.
+        limit = min(8, max(2, 128 * 1024**2 // publication.frame_snapshot.frame.nbytes))
+        while len(state.captures) > limit:
+            state.captures.pop(next(iter(state.captures)))
+        return key
 
     def _empty(self):
         state, live = self.state, self.live

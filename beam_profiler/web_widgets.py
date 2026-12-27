@@ -10,11 +10,12 @@ def workspace_styles():
     ui.add_css("""
         .beam-toolbar {gap: .45rem; flex-wrap: wrap; min-height: 42px}
         .beam-toolbar .q-btn {font-size: 13px; padding: 4px 9px; white-space: nowrap}
-        .beam-toolbar .q-field {min-width: 12rem; width: clamp(15rem,17vw,23rem)}
+        .beam-toolbar .q-field {min-width: 12rem; width: clamp(15rem,15vw,23rem)}
         .beam-toolbar .q-field__control, .beam-toolbar .q-field__label {color: white}
         .beam-toolbar .q-field__native {white-space: nowrap; overflow: hidden}
         .beam-toolbar .q-field__native > span {overflow: hidden; text-overflow: ellipsis}
-        .beam-toolbar .q-badge {padding: 6px 10px; white-space: nowrap; font-weight: 500}
+        .beam-toolbar .q-badge {padding: 6px 10px; white-space: nowrap; font-weight: 500;
+                               max-width: 13rem; overflow: hidden}
         .beam-toolbar .beam-actions {gap: .3rem; flex-wrap: nowrap}
         .beam-toolbar .beam-title {font-size: clamp(16px,1.06vw,22px); font-weight: 600;
                                    margin-right: auto; white-space: nowrap}
@@ -100,6 +101,13 @@ class Toolbar:
                     self.disconnect = ui.button('Disconnect', color=None, on_click=on('disconnect')).props('flat')
                     self.release = ui.button('Disconnect All', color=None, on_click=on('disconnect_all')).props('flat')
             self.status = ui.badge('Demo' if demo else 'Idle', color='blue-grey-8')
+            self.quick = ui.button('Quick Save', icon='photo_camera', color='white').props('text-color=primary')
+            self.quick.tooltip('Save the displayed beam and results to runtime/captures')
+            self.quick.on('click', lambda event: on('quick_save', event.args)(),
+                          js_handler="""() => {
+                              const {capture, x, y, zoom} = document.querySelector('.beam-view')?.dataset || {};
+                              emit({capture, x, y, zoom});
+                          }""")
             ui.button(icon='settings', color=None, on_click=on('settings')).props('flat dense').tooltip('Settings')
             ui.button('Quit', icon='power_settings_new', color='negative', on_click=on('quit'))
 
@@ -117,6 +125,7 @@ class Settings:
                 roi_tab = ui.tab('ROI')
                 display_tab = ui.tab('Display')
                 analysis_tab = ui.tab('Analysis')
+                quick_tab = ui.tab('Quick Save')
             with ui.tab_panels(tabs, value=camera_tab).classes('w-full'):
                 with ui.tab_panel(camera_tab), ui.row().classes('items-center gap-3'):
                     self.format = ui.select([], label='Pixel fmt').classes('w-36')
@@ -186,6 +195,24 @@ class Settings:
                                                 max=MAX_AVERAGE_WINDOW_SIZE, format='%d').classes('w-20')
                         self.window.on('blur', on('window'))
                         ui.button('Reset', icon='restart_alt', on_click=on('reset_average')).props('flat dense')
+                with ui.tab_panel(quick_tab), ui.column().classes('gap-1'):
+                    self.capture_options = {}
+                    for title, group in (
+                        ('PNG snapshot  ·  runtime/captures', [
+                            ('centroid', 'Centroid'), ('d4sigma', 'D4σ + angle'), ('fwhm', 'FWHM'),
+                            ('gaussian', 'Gaussian fit + R²'), ('intensity', 'Peak + Power'),
+                            ('alignment', 'Alignment'), ('plots', 'Profiles + Histogram')]),
+                        ('Additional files from the same frame', [
+                            ('raw', 'Raw data (.npy)'), ('metadata', 'Metadata (.json)')]),
+                    ):
+                        ui.label(title).classes('text-bold')
+                        with ui.row().classes('items-center gap-2'):
+                            for key, label in group:
+                                box = ui.checkbox(label, value=getattr(view.application.quick_save.options, key))
+                                box.on_value_change(on('save_options'))
+                                self.capture_options[key] = box
+                    ui.label('If live Gauss is off, Quick Save fits the single frame on demand. '
+                             'Raw data always includes the entire camera ROI.').classes('text-caption text-grey')
         self.hardware = [self.gain, *self.roi, self.set_roi, self.reset_roi, self.readout]
 
 
@@ -213,7 +240,7 @@ class BeamImage(ui.element, component='beam_image.js'):
         return self.props['frame']['svg'] if self.props.get('frame') else ''
 
     def present(self, image: DisplayImage | None, svg: str, scene: int, revision: int,
-                view: Viewport, readouts: dict[str, str], reference: str | None):
+                view: Viewport, readouts: dict[str, str], reference: str | None, capture: str | None):
         if image is None:
             if self.props.get('placeholders') != readouts:
                 self.props['placeholders'] = readouts
@@ -222,7 +249,7 @@ class BeamImage(ui.element, component='beam_image.js'):
             return
         frame = dict(source=image.source, geometry=image.geometry, bounds=image.bounds,
                      overview=image.overview, svg=svg, readouts=readouts, scene=scene, revision=revision,
-                     x=view.x, y=view.y, zoom=view.zoom, reference=reference)
+                     x=view.x, y=view.y, zoom=view.zoom, reference=reference, capture=capture)
         if self.props.get('frame') != frame:
             self.props['frame'] = frame
 

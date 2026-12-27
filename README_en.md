@@ -737,7 +737,7 @@ and fractional inputs retain the same bin boundaries. Raw frames and measurement
   readout and analysis time can limit the supply of new frames. Short-term readings vary with
   the sampling window and system scheduling.
 
-**Settings panel** (toggle via header ⚙ button, 4 tabs):
+**Settings panel** (toggle via header ⚙ button, 5 tabs):
 - **Camera** includes startup restore, pixel format, gain and exposure limits. PVCAM **Readout** lists the port, speed, gain and bit depth. **Save** and **Load** use the MVS settings file `runtime/camera_config.cfg` and are disabled for PVCAM. Acquisition pauses for SDK file operations. Hardware settings are read back even after a partial failure.
   The readout menu shows numeric indices when labels are unavailable. It skips modes
   without valid port, speed and gain indices.
@@ -763,6 +763,7 @@ and fractional inputs retain the same bin boundaries. Raw frames and measurement
   unchanged keeps automatic sizing. Reload the page to restore automatic sizing after
   a change. This setting leaves the camera ROI, measurements and histogram unchanged.
 - **Analysis** includes Adaptive and Full ROI modes, metric selection, pixel size, delta font and averaging controls. **Analysis px** is editable only in Full ROI. Cropping or resetting the camera ROI and switching cameras preserve this limit. Narrower frames use their native width.
+- **Quick Save** selects readouts and plots for the PNG, with independent options for raw data and metadata.
 
 The active metric, threshold and analysis settings persist across refreshes
 and takeovers, including **1/e²**. At least one
@@ -793,6 +794,39 @@ revert to their current values. An incomplete ROI is rejected before any camera
 write.
 
 ## Usage guide
+
+### One-click Quick Save
+
+Click **Quick Save** in the toolbar while a frame is visible. Acquisition
+continues while the app writes `runtime/captures/Beam_date_time_microseconds.png`
+on the computer running the profiler. A notification shows the filename.
+The 1920×1080 PNG reproduces the current zoom, colormap, units and readouts
+in a layout without browser controls. If the displayed frame has expired or
+the source changed, the app asks you to retry to avoid saving a different frame.
+
+**Settings → Quick Save** remembers your choices in `runtime/quick_save.json`.
+By default the PNG includes centroid, D4σ, angle, ellipticity, FWHM, peak,
+relative power, Gaussian 1/e² diameters, fit angle, R², fit center, amplitude,
+offset, alignment if set, profiles and histogram. When averaging is on,
+readouts follow the displayed average. The image, plots and fit parameters
+marked `single` use the current frame. If live Gaussian
+fitting is off, the app fits just the saved frame without changing live
+settings or the averaging window. Unavailable fits show `N/A`. Clear all PNG
+options to keep only the image, header and footer.
+
+Both companion files are off by default. Enable either or both to save
+the same frame under the same base name.
+
+- **Raw data (.npy)** saves the entire camera ROI as a 2D grayscale array
+  before background subtraction, thresholding, resizing or colormapping.
+  Read with `numpy.load(path, allow_pickle=False)` and index as `[y, x]`.
+  Color inputs are saved after grayscale conversion.
+- **Metadata (.json)** records the save time, frame ID, camera and analysis
+  settings, integration status, single-frame measurements, averages when
+  available and display units. Positions and widths use px, angles use radians,
+  and Gaussian `gauss_wx/wy` are radii. Check `accepted` and `gaussian_valid` before
+  use. The PNG settings control the visible readouts. JSON includes all
+  parameters computed for that frame.
 
 ### Daily beam profiling workflow
 
@@ -863,6 +897,8 @@ beam_profiler/               # Core library
 ├── camera.py                # Import facade + backward-compat re-exports
 ├── camera_hikvision.py      # Hikvision MVS backend
 ├── camera_photometrics.py   # Teledyne PVCAM backend
+├── quick_save.py            # Snapshot options and same-frame file output
+├── capture_rendering.py     # PNG image, readouts and diagnostic plots
 ├── beam_analysis.py         # Centroid, Gaussian fit, D4σ, FWHM
 ├── integration.py           # Native spot detection, moments and adaptive integration
 ├── analysis_service.py      # Shared analysis jobs and versioned publications
