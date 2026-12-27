@@ -78,6 +78,14 @@ class BeamResult:
 # ---------------------------------------------------------------------------
 
 
+def _clean_dark(dark: np.ndarray) -> np.ndarray:
+    """Keep valid background views shared. Never edit captured pixels in place."""
+    if dark.min() >= 0 and np.isfinite(dark.max()):
+        return dark
+    clean = np.nan_to_num(dark, nan=0.0, posinf=0.0, neginf=0.0)
+    return np.maximum(clean, 0, out=clean)
+
+
 def _prepare(img: np.ndarray, dark_frame: np.ndarray | None,
              threshold: float = 0.0) -> np.ndarray:
     """Sanitize, optionally subtract dark frame, apply noise threshold.
@@ -86,12 +94,11 @@ def _prepare(img: np.ndarray, dark_frame: np.ndarray | None,
     """
     img = img.astype(np.float64, copy=True)
     np.nan_to_num(img, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
-    img = np.maximum(img, 0.0)
+    np.maximum(img, 0.0, out=img)
 
     if dark_frame is not None:
-        dark = dark_frame.astype(np.float64)
-        img = img - dark
-        img = np.maximum(img, 0.0)
+        img -= _clean_dark(dark_frame)
+        np.maximum(img, 0.0, out=img)
 
     if threshold > 0:
         img[img < threshold] = 0.0
@@ -414,6 +421,9 @@ def analyze_frame(frame: np.ndarray,
     raw_frame = (frame if full_resolution_raw_frame is None
                  else full_resolution_raw_frame)
     peak = float(np.max(raw_frame))
+    if not np.isfinite(peak):
+        raw_frame = _prepare(raw_frame, None)
+        peak = float(raw_frame.max())
     pixel_area_ratio = raw_frame.size / frame.size
     power = float(np.sum(prethreshold_img) * pixel_area_ratio)
     result = _measure(img, moments(img), do_gaussian_fit, Integration(), peak, power)
@@ -453,7 +463,7 @@ def analyze_adaptive_frame(frame: np.ndarray, dark_frame: np.ndarray | None,
         _scratch.residual = None
         signed = raw
     else:
-        signed = _subtract_dark(raw, dark_frame)
+        signed = _subtract_dark(raw, _clean_dark(dark_frame))
     row_peaks = signed.max(axis=1)
     if not np.all(np.isfinite(row_peaks)):
         signed = np.nan_to_num(signed, nan=0, neginf=0, posinf=0)
@@ -471,7 +481,7 @@ def analyze_adaptive_frame(frame: np.ndarray, dark_frame: np.ndarray | None,
         img = np.broadcast_to(np.float32(0), shape)
     result = _measure(img, stats, do_gaussian_fit, info, peak, power)
     result.saturated_pixel_count = _count_saturated_pixels(
-        frame, raw_adc_max_value, raw_peak_value=peak)
+        raw, raw_adc_max_value, raw_peak_value=peak)
     result.clipped_edges = edges
     return result
 

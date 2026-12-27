@@ -26,6 +26,7 @@ class TestHighBandwidthFormats(unittest.TestCase):
         ))
         self.camera = mvs.HikvisionCamera()
         self.camera._cam = Mock()
+        self.camera._cam.MV_CC_FreeImageBuffer.return_value = 0
 
     def test_signed_frame_and_unsigned_property_codes_use_same_native_range(self):
         # Independent MVS PixelType_header.py values, including packed mono.
@@ -54,7 +55,7 @@ class TestHighBandwidthFormats(unittest.TestCase):
             self.assertFalse(is_hb_format(code))
             self.assertFalse(is_hb_mono(code))
 
-    def grab_one(self, code, decoded, *, expect_frame=True):
+    def grab_one(self, code, decoded, *, expect_frame=True, output_code=None):
         def receive(frame, timeout):
             self.camera._exit = True
             frame.pBufAddr = (ctypes.c_ubyte * 1)(0)
@@ -66,7 +67,7 @@ class TestHighBandwidthFormats(unittest.TestCase):
 
         def decode(params):
             params.nWidth, params.nHeight = 2, 1
-            params.enDstPixelType = code & 0x7FFFFFFF
+            params.enDstPixelType = output_code or (code & 0x7FFFFFFF)
             params.pDstBuf[:len(decoded)] = decoded
             params.nDstBufLen = len(decoded)
             return 0
@@ -89,6 +90,17 @@ class TestHighBandwidthFormats(unittest.TestCase):
         np.testing.assert_array_equal(snapshot.frame, [[1024, 4095]])
         self.camera._cam.MV_CC_ConvertPixelTypeEx.assert_not_called()
         self.assertFalse(frame_conversion_warning(snapshot.metadata))
+
+    def test_hb_mono_packed_keeps_native_low_bits_and_signed_frame_code(self):
+        self.camera.expect_frame_format(2, 1, 0x810C0006)
+        snapshot = self.grab_one(0x810C0006, bytes.fromhex('03 26 03'))
+        np.testing.assert_array_equal(snapshot.frame, [[54, 50]])
+        self.assertFalse(frame_conversion_warning(snapshot.metadata))
+        self.camera._cam.MV_CC_ConvertPixelTypeEx.assert_not_called()
+
+    def test_hb_decoder_must_preserve_the_advertised_adc_range(self):
+        self.grab_one(0x810C0004, bytes.fromhex('ff ff ff'), expect_frame=False, output_code=0x010C0006)
+        self.assertIn('HB decoder', self.camera.get_acquisition_health().last_error)
 
     def test_hb_bayer_preserves_color_warning(self):
         def convert(params):
@@ -117,6 +129,92 @@ class TestHighBandwidthFormats(unittest.TestCase):
     def test_truncated_hb_mono_output_is_not_published(self):
         self.grab_one(0x81100005, bytes(3), expect_frame=False)
         self.camera._cam.MV_CC_ConvertPixelTypeEx.assert_not_called()
+        self.assertEqual(self.camera.get_acquisition_health().consecutive_errors, 1)
+
+    def _receive_mono(self, frame, *, lost=0):
+        self.camera._exit = True
+        frame.pBufAddr = (ctypes.c_ubyte * 2)(21, 42)
+        frame.stFrameInfo = SimpleNamespace(
+            nWidth=2, nHeight=1, nFrameLen=2, enPixelType=0x01080001, nFrameNum=1,
+            nDevTimeStampHigh=0, nDevTimeStampLow=0, fExposureTime=100, fGain=0, nLostPacket=lost)
+        return 0
+
+    def test_old_packed_format_cannot_reach_stream_or_automatic_exposure(self):
+        def receive(frame, timeout):
+            self._receive_mono(frame)
+            frame.pBufAddr = (ctypes.c_ubyte * 3)(255, 255, 255)
+            frame.stFrameInfo.enPixelType = 0x010C0006
+            frame.stFrameInfo.nFrameLen = 3
+            return 0
+
+        sdk = self.camera._cam
+        sdk.MV_CC_GetImageBuffer.side_effect = receive
+        self.camera.expect_frame_format(2, 1, 0x010C0004)
+        self.camera._grab_loop()
+        self.assertIsNone(self.camera.get_frame_snapshot())
+        self.assertIn('pixel type', self.camera.get_acquisition_health().last_error)
+        self.camera._opened = True
+        self.addCleanup(self.camera.close)
+        sdk.MV_CC_StartGrabbing.return_value = sdk.MV_CC_StopGrabbing.return_value = 0
+        sdk.MV_CC_CloseDevice.return_value = sdk.MV_CC_DestroyHandle.return_value = 0
+        with self.assertRaisesRegex(mvs.CameraError, 'pixel type'):
+            self.camera._grab_single_frame(1000)
+        self.camera.expect_frame_format(2, 1, 0x010C0006)
+        np.testing.assert_array_equal(self.camera._grab_single_frame(1000), [[4095, 4095]])
+        self.assertEqual(sdk.MV_CC_FreeImageBuffer.call_count, 3)
+
+    def test_packet_loss_never_publishes_a_plausible_but_incomplete_frame(self):
+        sdk = self.camera._cam
+        sdk.MV_CC_GetImageBuffer.side_effect = lambda frame, timeout: self._receive_mono(frame, lost=2)
+        for _ in range(3):
+            self.camera._exit = False
+            self.camera._grab_loop()
+        self.assertEqual(sdk.MV_CC_FreeImageBuffer.call_count, 3)
+        self.assertIsNone(self.camera.get_frame_snapshot())
+        health = self.camera.get_acquisition_health()
+        self.assertEqual(health.consecutive_errors, 3)
+        self.assertIn('packet', health.last_error)
+        sdk.MV_CC_GetImageBuffer.side_effect = lambda frame, timeout: self._receive_mono(frame)
+        self.camera._exit = False
+        self.camera._grab_loop()
+        self.assertEqual(self.camera.get_acquisition_health().consecutive_errors, 0)
+        np.testing.assert_array_equal(self.camera.get_frame_snapshot().frame, [[21, 42]])
+
+    def test_auto_exposure_rejects_packet_loss_and_frees_the_buffer(self):
+        sdk = self.camera._cam
+        self.camera._opened = True
+        sdk.MV_CC_StartGrabbing.return_value = sdk.MV_CC_StopGrabbing.return_value = 0
+        sdk.MV_CC_CloseDevice.return_value = sdk.MV_CC_DestroyHandle.return_value = 0
+        self.addCleanup(self.camera.close)
+        sdk.MV_CC_GetImageBuffer.side_effect = lambda frame, timeout: self._receive_mono(frame, lost=1)
+        with self.assertRaisesRegex(mvs.CameraError, 'packet'):
+            self.camera._grab_single_frame(1000)
+        sdk.MV_CC_FreeImageBuffer.assert_called_once()
+        sdk.MV_CC_StopGrabbing.assert_called_once()
+
+    def test_buffer_release_failure_cannot_report_a_healthy_stream(self):
+        sdk = self.camera._cam
+
+        def receive(frame, timeout):
+            self._receive_mono(frame)
+            self.camera._exit = sdk.MV_CC_GetImageBuffer.call_count > 1
+            return 0
+
+        sdk.MV_CC_GetImageBuffer.side_effect = receive
+        sdk.MV_CC_FreeImageBuffer.return_value = 7
+        self.camera._grab_loop()
+        sdk.MV_CC_GetImageBuffer.assert_called_once()
+        self.assertIsNone(self.camera.get_frame_snapshot())
+        self.assertIn('FreeImageBuffer', self.camera.get_acquisition_health().last_error)
+
+    def test_waiting_for_long_exposure_does_not_count_as_repeated_driver_failure(self):
+        sdk = self.camera._cam
+        for code in (mvs.MV_E_NODATA, ctypes.c_int32(mvs.MV_E_NODATA).value):
+            sdk.MV_CC_GetImageBuffer.return_value = code
+            for _ in range(3):
+                self.camera._grab_stream_frame(_SdkRecord())
+        self.assertEqual(self.camera.get_acquisition_health().consecutive_errors, 0)
+        sdk.MV_CC_FreeImageBuffer.assert_not_called()
 
 
 if __name__ == '__main__':

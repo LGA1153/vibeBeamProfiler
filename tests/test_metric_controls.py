@@ -1,6 +1,6 @@
 """Analysis and display settings survive page changes, drafts do not."""
 
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import numpy as np
 from nicegui import ui
@@ -49,6 +49,40 @@ class TestMetricControls(WebTest):
         panel = second.view.settings
         self.assertEqual((panel.analysis_width.value, panel.font.value, panel.window.value),
                          (1024, 120, 25))
+
+    async def test_unchanged_width_keeps_automatic_sizing_and_resize_preserves_a_draft(self):
+        field, state = self.settings.width, self.view.state
+        await self.blur(field, state.width)
+        self.assertFalse(state.manual_size)
+        with patch.object(self.view.client, 'run_javascript', new_callable=AsyncMock,
+                          return_value=[1100, 700]) as measure:
+            await self.view.measure_page()
+            self.assertEqual((field.value, state.height), (1100, 700))
+            field.value = 850
+            measure.return_value = [1200, 750]
+            await self.view.measure_page()
+            self.assertEqual(field.value, 850)
+            self.assertEqual((state.width, state.height), (1200, 750))
+            await self.blur(field, 850)
+            self.assertEqual(state.width, 850)
+            self.assertTrue(state.manual_size)
+
+    async def test_cropped_roi_does_not_lower_analysis_limit_for_the_next_camera(self):
+        self.settings.integration.value = 'full'
+        await self.blur(self.settings.analysis_width, 1024)
+        other = await self.cameras.connect(self.b)
+        await self.controls.set_roi(self.session, 24, 20, 32, 24)
+        self.view.sync()
+        self.assertEqual(self.settings.analysis_width.value, 1024)
+        self.assertEqual(self.stream.analysis_job()[2].max_width, 1024)
+        self.session.manager.publish()
+        self.assertTrue(self.stream.analysis.process_next())
+        self.assertEqual(self.stream.latest_analysis().result.frame.shape, (24, 32))
+        await self.cameras.start(other)
+        self.assertEqual(self.stream.analysis_job()[2].max_width, 1024)
+        await self.cameras.start(self.session)
+        await self.controls.reset_roi(self.session)
+        self.assertEqual(self.stream.analysis_job()[2].max_width, 1024)
 
     async def test_max_display_width_and_settings_panel_remain_page_local(self):
         await self.click(self.first, 'settings')

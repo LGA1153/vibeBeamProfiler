@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field, fields, replace
 import math
+import threading
 from typing import Literal
 
 import numpy as np
@@ -95,8 +96,13 @@ class BackgroundSnapshot:
     def captured(cls, frame: np.ndarray, identity: str | None,
                  config: CameraConfiguration) -> BackgroundSnapshot:
         status = config.status
+        if frame.shape != (status.height, status.width):
+            raise ValueError('Background size does not match the current ROI')
+        mean = float(frame.mean(dtype=np.float64))
+        if not math.isfinite(mean):
+            raise ValueError('Background contains non-finite pixels')
         return cls(frame, identity, config.roi, status.pixel_format, status.exposure_us,
-                   status.gain_value, config.readout.copy(), float(frame.mean()))
+                   status.gain_value, config.readout.copy(), mean)
 
     def for_roi(self, camera_identity: str | None, roi: ROI) -> np.ndarray | None:
         if camera_identity != self.camera_identity:
@@ -180,6 +186,7 @@ class CameraSession:
     stop_required: bool = False
     unverified_handle: bool = False
     busy: bool = False
+    background_cancel: threading.Event | None = None
     revision: int = 0
     recovery: asyncio.Task | None = None
     cancel_recovery: asyncio.Event = field(default_factory=asyncio.Event)
@@ -201,6 +208,11 @@ class CameraSession:
     def cancel(self) -> None:
         self.desired_active = False
         self.cancel_recovery.set()
+
+    def cancel_background(self) -> None:
+        if self.background_cancel is not None:
+            self.manager.cancel_frame_wait(self.background_cancel)
+            self.background_cancel = None
 
 
 @dataclass(frozen=True)

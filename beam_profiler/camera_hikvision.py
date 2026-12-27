@@ -13,6 +13,7 @@ Provides:
 
 import ctypes
 import logging
+import math
 import os
 import platform
 import sys
@@ -28,6 +29,7 @@ from ctypes import (
     sizeof,
 )
 from ipaddress import IPv4Address
+from pathlib import Path
 
 import numpy as np
 
@@ -40,6 +42,7 @@ from .utils import (
     is_mono_format,
     is_hb_mono,
     max_for_pixel_format,
+    max_value_for_bit_depth,
 )
 
 # ---------------------------------------------------------------------------
@@ -58,7 +61,7 @@ else:
         sys.path.append(_mvs_path)
 
 try:
-    from MvCameraControl_class import MvCamera, MV_OK
+    from MvCameraControl_class import MvCamera
     from CameraParams_header import (
         MV_ACCESS_Exclusive,
         MV_ACCESS_Control,
@@ -110,6 +113,13 @@ _TRANSPORT_NAMES = {
     MV_GENTL_CXP_DEVICE: "CoaXPress",
     MV_GENTL_XOF_DEVICE: "XoF",
 }
+
+
+def _feature_path(path: str) -> str:
+    # MVS 4.7 encodes file names as ASCII. The web entry point already sets
+    # the working directory to runtime, even in a non-ASCII installation path.
+    file = Path(path)
+    return file.name if file.parent == Path.cwd() else str(file)
 
 
 def _enumerate_mvs_descriptors() -> list:
@@ -173,6 +183,8 @@ def _mvs_device_info(index: int, info) -> DeviceInfo:
 class HikvisionCamera(BaseCamera):
     """Manages a single Hikvision camera for beam profiling."""
 
+    supports_config_files = True
+
     def __init__(self):
         if not _MVS_AVAILABLE:
             raise CameraNotAvailable(
@@ -192,12 +204,16 @@ class HikvisionCamera(BaseCamera):
     @staticmethod
     def init_sdk():
         if _MVS_AVAILABLE:
-            MvCamera.MV_CC_Initialize()
+            ret = MvCamera.MV_CC_Initialize()
+            if ret != 0:
+                raise CameraError(f"MV_CC_Initialize failed: 0x{ret & 0xFFFFFFFF:08X}")
 
     @staticmethod
     def finalize_sdk():
         if _MVS_AVAILABLE:
-            MvCamera.MV_CC_Finalize()
+            ret = MvCamera.MV_CC_Finalize()
+            if ret != 0:
+                raise CameraError(f"MV_CC_Finalize failed: 0x{ret & 0xFFFFFFFF:08X}")
 
     @staticmethod
     def get_sdk_version() -> str:
@@ -254,7 +270,7 @@ class HikvisionCamera(BaseCamera):
             candidate = devices[device_index]
             selected.verify_identity("hikvision", candidate.serial, candidate.mac)
             if selected.stable_id:
-                if sum(d.stable_id == selected.stable_id for d in devices) != 1:
+                if sum(d.matches_identity(selected.stable_id) for d in devices) != 1:
                     raise CameraIdentityError("Ambiguous camera identity. Refresh devices.")
             elif candidate.model != selected.model or candidate.stable_id:
                 raise CameraError("Camera selection changed. Refresh devices.")
@@ -293,17 +309,33 @@ class HikvisionCamera(BaseCamera):
                         raise CameraIdentityError(f"Cannot verify camera identity: 0x{ret:08X}")
                     actual = _mvs_device_info(device_index, opened)
                     selected.verify_identity("hikvision", actual.serial, actual.mac)
+                    # Restoring a MAC may expose a serial in the fresh scan.
+                    # Verify it on the handle before the first feature write.
+                    if candidate.stable_id != selected.stable_id:
+                        candidate.verify_identity("hikvision", actual.serial, actual.mac)
+                    if serial and actual.stable_id != actual.mac_id:
+                        actual.verify_identity("hikvision", serial)
+                    self._device_info = opened
 
+            # Resolve both values before writing anything. A failed read must
+            # not turn a standby connection into a write of default settings.
+            self._exposure_us = (exposure_us if exposure_us is not None
+                                 else self._required_float("ExposureTime"))
+            self._gain_db = gain if gain is not None else self._required_float("Gain")
             if self._device_info.nTLayerType in (MV_GIGE_DEVICE, MV_GENTL_GIGE_DEVICE):
                 pkt = self._cam.MV_CC_GetOptimalPacketSize()
                 if pkt > 0:
                     self._cam.MV_CC_SetIntValue("GevSCPSPacketSize", pkt)
-            self._cam.MV_CC_SetEnumValue("TriggerMode", MV_TRIGGER_MODE_OFF)
+            ret = self._cam.MV_CC_SetEnumValue("TriggerMode", MV_TRIGGER_MODE_OFF)
+            if ret != 0:
+                # Some free-running devices have no writable trigger node.
+                mode = self.get_enum_param("TriggerMode")
+                if mode is None:
+                    logging.getLogger(__name__).warning(
+                        'Cannot verify TriggerMode after MVS error 0x%08X', ret & 0xFFFFFFFF)
+                elif mode["value"] != MV_TRIGGER_MODE_OFF:
+                    raise CameraError(f"Set TriggerMode=Off failed: 0x{ret & 0xFFFFFFFF:08X}")
 
-            self._exposure_us = (exposure_us if exposure_us is not None
-                                 else self.get_float_param("ExposureTime") or 5000.0)
-            self._gain_db = (gain if gain is not None
-                             else self.get_float_param("Gain") or 0.0)
             self._set_exposure_gain()
         except Exception:
             self.close()
@@ -358,12 +390,8 @@ class HikvisionCamera(BaseCamera):
         ret = self._cam.MV_CC_SetFloatValue("Gain", float(self._gain_db))
         if ret != 0:
             raise CameraError(f"Set Gain failed: 0x{ret:08X}")
-        actual_exposure = self.get_float_param("ExposureTime")
-        actual_gain = self.get_float_param("Gain")
-        if actual_exposure is None or actual_gain is None:
-            raise CameraError("failed to read back exposure or gain")
-        self._exposure_us = actual_exposure
-        self._gain_db = actual_gain
+        self._exposure_us = self._required_float("ExposureTime")
+        self._gain_db = self._required_float("Gain")
 
     # ==================================================================
     # Streaming
@@ -459,19 +487,19 @@ class HikvisionCamera(BaseCamera):
         s.sensor_height = self.get_int_param("SensorHeight") or 0
 
         # ROI
-        s.width = self.get_int_param("Width") or 0
-        s.height = self.get_int_param("Height") or 0
-        s.offset_x = self.get_int_param("OffsetX") or 0
-        s.offset_y = self.get_int_param("OffsetY") or 0
+        roi = self.get_roi()
+        s.width, s.height = roi["width"], roi["height"]
+        s.offset_x, s.offset_y = roi["offset_x"], roi["offset_y"]
 
         # Pixel format
         pf = self.get_enum_param("PixelFormat")
         s.pixel_format_value = pf["value"] if pf else 0
         s.pixel_format = pf["symbolic"] if pf else "Unknown"
+        s.bit_depth = max_for_pixel_format(s.pixel_format_value).bit_length() if pf else 0
 
         # Exposure / gain / frame rate
-        s.exposure_us = self.get_float_param("ExposureTime") or 0.0
-        s.gain_db = self.get_float_param("Gain") or 0.0
+        s.exposure_us = self._required_float("ExposureTime")
+        s.gain_db = self._required_float("Gain")
         s.frame_rate = self.get_float_param("ResultingFrameRate") or 0.0
 
         # Acquisition mode
@@ -504,7 +532,6 @@ class HikvisionCamera(BaseCamera):
         s.gain_index = 0
         s.readout_port = ""
         s.speed_name = ""
-        s.bit_depth = self.get_bit_depth()
         s.pixel_time_ns = 0.0
         s.backend = "hikvision"
 
@@ -520,14 +547,25 @@ class HikvisionCamera(BaseCamera):
     # Parameter API — typed getters/setters via GenICam string keys
     # ==================================================================
 
-    def get_float_param(self, name: str) -> float | None:
+    def get_float_param_range(self, name: str) -> dict | None:
+        """Read a floating-point node and its current GenICam limits together."""
         if not self._cam:
             return None
         st = MVCC_FLOATVALUE()
         memset(byref(st), 0, sizeof(st))
         if self._cam.MV_CC_GetFloatValue(name, st) == 0:
-            return float(st.fCurValue)
+            return {"value": float(st.fCurValue), "min": float(st.fMin), "max": float(st.fMax)}
         return None
+
+    def get_float_param(self, name: str) -> float | None:
+        node = self.get_float_param_range(name)
+        return node["value"] if node else None
+
+    def _required_float(self, name: str) -> float:
+        value = self.get_float_param(name)
+        if value is None or not math.isfinite(value) or (name == 'ExposureTime' and value <= 0):
+            raise CameraError(f"Cannot read back {name}")
+        return value
 
     def set_float_param(self, name: str, value: float) -> bool:
         if not self._cam:
@@ -653,11 +691,8 @@ class HikvisionCamera(BaseCamera):
         )
         if ret != 0:
             raise CameraError(f"Set ExposureTime failed: 0x{ret:08X}")
-        actual = self.get_float_param("ExposureTime")
-        if actual is None:
-            raise CameraError("failed to read back ExposureTime")
-        self._exposure_us = actual
-        return actual
+        self._exposure_us = self._required_float("ExposureTime")
+        return self._exposure_us
 
     def set_gain(self, gain_db: float) -> float:
         if not self._cam or not self._opened:
@@ -666,11 +701,8 @@ class HikvisionCamera(BaseCamera):
         ret = self._cam.MV_CC_SetFloatValue("Gain", float(gain_db))
         if ret != 0:
             raise CameraError(f"Set Gain failed: 0x{ret:08X}")
-        actual = self.get_float_param("Gain")
-        if actual is None:
-            raise CameraError("failed to read back Gain")
-        self._gain_db = actual
-        return actual
+        self._gain_db = self._required_float("Gain")
+        return self._gain_db
 
     def get_exposure(self) -> float | None:
         return self.get_float_param("ExposureTime")
@@ -713,16 +745,18 @@ class HikvisionCamera(BaseCamera):
         """Return current native bit depth derived from PixelFormat."""
         pf = self.get_pixel_format()
         if pf is None:
-            return 8
+            raise CameraError("Cannot read back PixelFormat")
         return max_for_pixel_format(pf["value"]).bit_length()
 
     def get_gain_info(self) -> dict:
         """Return gain metadata for GUI rendering (float dB for MVS)."""
-        cur = self.get_gain() or 0.0
-        return {
-            "value": cur, "min": 0.0, "max": 30.0,
-            "step": 0.1, "label": "Gain (dB)", "unit": "dB",
-        }
+        node = self.get_float_param_range("Gain")
+        if not (node and all(math.isfinite(v) for v in node.values())
+                and node["min"] <= node["value"] <= node["max"]):
+            # Preserve the previous defaults if the optional limits are unavailable.
+            node = {"value": self._gain_db, "min": min(0.0, self._gain_db),
+                    "max": max(30.0, self._gain_db)}
+        return {**node, "step": 0.1, "label": "Gain (dB)", "unit": "dB"}
 
     # ==================================================================
     # ROI
@@ -730,12 +764,14 @@ class HikvisionCamera(BaseCamera):
 
     def get_roi(self) -> dict:
         """Return current ROI {width, height, offset_x, offset_y}."""
-        return {
-            "width": self.get_int_param("Width") or 0,
-            "height": self.get_int_param("Height") or 0,
-            "offset_x": self.get_int_param("OffsetX") or 0,
-            "offset_y": self.get_int_param("OffsetY") or 0,
-        }
+        roi = {}
+        for field, name in (("width", "Width"), ("height", "Height"),
+                            ("offset_x", "OffsetX"), ("offset_y", "OffsetY")):
+            value = self.get_int_param(name)
+            if value is None:
+                raise CameraError(f"Cannot read back {name}")
+            roi[field] = value
+        return roi
 
     def set_roi(self, x: int, y: int, width: int, height: int) -> tuple[int, int, int, int]:
         """Apply a sensor-plane ROI; return only confirmed hardware readback."""
@@ -784,9 +820,12 @@ class HikvisionCamera(BaseCamera):
     def reset_roi(self):
         """Reset ROI to full sensor."""
         sw, sh = self.get_sensor_size()
-        if sw and sh:
-            self.set_roi(0, 0, sw, sh)
-        return 0, 0, sw, sh
+        if not sw or not sh:
+            raise CameraError("Cannot reset ROI without sensor dimensions")
+        actual = self.set_roi(0, 0, sw, sh)
+        if actual != (0, 0, sw, sh):
+            raise CameraError(f"Full sensor ROI readback mismatch: {actual}")
+        return actual
 
     # ==================================================================
     # Trigger
@@ -815,13 +854,13 @@ class HikvisionCamera(BaseCamera):
         """Save all camera parameters to a feature file."""
         if not self._cam:
             return False
-        return self._cam.MV_CC_FeatureSave(path) == 0
+        return self._cam.MV_CC_FeatureSave(_feature_path(path)) == 0
 
     def load_config(self, path: str) -> bool:
         """Load camera parameters from a feature file."""
         if not self._cam:
             return False
-        return self._cam.MV_CC_FeatureLoad(path) == 0
+        return self._cam.MV_CC_FeatureLoad(_feature_path(path)) == 0
 
     # ==================================================================
     # Network (GigE)
@@ -857,18 +896,12 @@ class HikvisionCamera(BaseCamera):
         import cv2
         cv2.imwrite(path, frame_u8)
 
-    def capture_dark_frame(self, n_frames: int = 10) -> np.ndarray | None:
-        return super().capture_dark_frame(n_frames)
-
     # ==================================================================
     # Auto-exposure
     # ==================================================================
 
     def _get_auto_exposure_max_value(self) -> float:
-        pixel_format = self.get_pixel_format()
-        if pixel_format is None:
-            return 255.0
-        return float(max_for_pixel_format(pixel_format["value"]))
+        return float(max_value_for_bit_depth(self.get_bit_depth()))
 
     def _grab_single_frame(
         self,
@@ -892,7 +925,7 @@ class HikvisionCamera(BaseCamera):
             st_frame = MV_FRAME_OUT()
             memset(byref(st_frame), 0, sizeof(st_frame))
             ret = self._cam.MV_CC_GetImageBuffer(st_frame, timeout_ms)
-            if ret != 0 or st_frame.pBufAddr is None:
+            if ret != 0 or not st_frame.pBufAddr:
                 if ret != 0:
                     raise CameraError(
                         f"GetImageBuffer failed after {timeout_ms} ms: "
@@ -936,18 +969,10 @@ class HikvisionCamera(BaseCamera):
 
     def get_exposure_limits(self) -> tuple[float, float]:
         """Return (min, max) exposure in microseconds."""
-        exp_min, exp_max = 44.0, 830000.0
-        if self._cam:
-            try:
-                from CameraParams_header import MVCC_FLOATVALUE
-                st = MVCC_FLOATVALUE()
-                memset(byref(st), 0, sizeof(st))
-                if self._cam.MV_CC_GetFloatValue("ExposureTime", st) == 0:
-                    exp_min = float(st.fMin)
-                    exp_max = float(st.fMax)
-            except Exception:
-                pass
-        return exp_min, exp_max
+        node = self.get_float_param_range("ExposureTime")
+        if node and 0 < node["min"] <= node["max"] < math.inf:
+            return node["min"], node["max"]
+        return 44.0, 830000.0
 
     # ==================================================================
     # Grab thread
@@ -956,42 +981,65 @@ class HikvisionCamera(BaseCamera):
     def _grab_loop(self):
         st_frame = MV_FRAME_OUT()
         memset(byref(st_frame), 0, sizeof(st_frame))
-        while not self._exit:
-            ret = self._cam.MV_CC_GetImageBuffer(st_frame, 500)
-            if ret != 0 or st_frame.pBufAddr is None:
-                if ret not in (MV_OK, MV_E_NODATA):
-                    self._record_acquisition_error(
-                        f"GetImageBuffer failed: 0x{ret:08X}")
-                continue
-            try:
-                fi = st_frame.stFrameInfo
-                np_frame = self._convert_frame_to_numpy(st_frame)
-                if np_frame is None:
-                    continue
-                self._publish_frame(np_frame, {
-                    "width": fi.nWidth,
-                    "height": fi.nHeight,
-                    "pixel_type": fi.enPixelType,
-                    "color_converted_to_mono": not (
-                        is_mono_format(fi.enPixelType) or is_hb_mono(fi.enPixelType)
-                    ),
-                    "frame_num": fi.nFrameNum,
-                    "timestamp": fi.nDevTimeStampHigh * (2 ** 32) + fi.nDevTimeStampLow,
-                    "exposure": fi.fExposureTime,
-                    "gain": fi.fGain,
-                    "lost_packets": fi.nLostPacket,
-                })
-            except Exception as exc:
-                self._record_acquisition_error(exc)
-            finally:
-                self._cam.MV_CC_FreeImageBuffer(st_frame)
+        try:
+            while not self._exit:
+                self._grab_stream_frame(st_frame)
+        except Exception as exc:
+            # A native call failed. Keep the handle for the normal stop path.
+            self._record_acquisition_error(exc)
+
+    def _grab_stream_frame(self, st_frame):
+        ret = self._cam.MV_CC_GetImageBuffer(st_frame, 500)
+        if ret != 0:
+            if (ret & 0xFFFFFFFF) != MV_E_NODATA:
+                self._record_acquisition_error(f"GetImageBuffer failed: 0x{ret & 0xFFFFFFFF:08X}")
+            return
+        if not st_frame.pBufAddr:
+            self._record_acquisition_error("GetImageBuffer returned a null buffer")
+            return
+        try:
+            fi = st_frame.stFrameInfo
+            np_frame = self._convert_frame_to_numpy(st_frame)
+            if np_frame is None:
+                raise CameraError("Pixel conversion returned no frame")
+            metadata = {
+                "width": fi.nWidth,
+                "height": fi.nHeight,
+                "pixel_type": fi.enPixelType,
+                "color_converted_to_mono": not (
+                    is_mono_format(fi.enPixelType) or is_hb_mono(fi.enPixelType)
+                ),
+                "frame_num": fi.nFrameNum,
+                "timestamp": fi.nDevTimeStampHigh * (2 ** 32) + fi.nDevTimeStampLow,
+                "exposure": fi.fExposureTime,
+                "gain": fi.fGain,
+                "lost_packets": fi.nLostPacket,
+            }
+        except Exception as exc:
+            self._record_acquisition_error(exc)
+            return
+        finally:
+            # The pixels and metadata are independent of the native buffer.
+            # A release failure must stop the worker before the next grab.
+            ret = self._cam.MV_CC_FreeImageBuffer(st_frame)
+            if ret != 0:
+                raise CameraError(f"FreeImageBuffer failed: 0x{ret & 0xFFFFFFFF:08X}")
+        self._publish_frame(np_frame, metadata)
 
     def _convert_frame_to_numpy(self, st_frame) -> np.ndarray | None:
         fi = st_frame.stFrameInfo
+        if getattr(fi, 'nLostPacket', 0):
+            raise CameraError(f"Discarded frame with {fi.nLostPacket} lost packet(s)")
         w, h = fi.nWidth, fi.nHeight
         if w == 0 or h == 0:
             return None
         en_src = fi.enPixelType
+        # A delayed frame from the previous format can have exactly the same
+        # size but a different ADC range. Check before decoding or metering.
+        expected = getattr(self, '_expected_pixel_type', 0)
+        if expected and (en_src & 0xFFFFFFFF) != expected:
+            raise CameraError(f"Discarded pixel type 0x{en_src & 0xFFFFFFFF:08X}, "
+                              f"expected 0x{expected:08X}")
         src_data = st_frame.pBufAddr
         src_len = fi.nFrameLen
         if not src_data or not src_len:
@@ -1017,6 +1065,10 @@ class HikvisionCamera(BaseCamera):
             src_data = sd.pDstBuf
             src_len = sd.nDstBufLen
             en_src = sd.enDstPixelType
+            if is_hb_mono(fi.enPixelType) and (
+                    not is_mono_format(en_src)
+                    or max_for_pixel_format(fi.enPixelType) != max_for_pixel_format(en_src)):
+                raise CameraError("HB decoder returned an unexpected monochrome format")
 
         if is_mono_format(en_src):
             # ctypes pointers do not carry a length. Reject truncated rows

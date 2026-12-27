@@ -306,6 +306,116 @@ class TestMultiCamera(SessionTest):
         self.assertEqual(target.identity, a.identity)
         self.assertFalse(target.active)
 
+    async def test_invalidated_switch_target_does_not_strand_a_paused_source(self):
+        a = await self.cameras.connect(self.a, start=True)
+        b = await self.cameras.connect(self.b)
+        self.bus.failures.add(('B', 'read'))
+        async with self.cameras.operation_lock:
+            change = asyncio.create_task(self.controls.set_exposure(a, 7000))
+            update = asyncio.create_task(self.controls.set_gain(b, 2))
+            switch = asyncio.create_task(self.cameras.start(b))
+            await asyncio.sleep(0)
+        with self.assertRaisesRegex(CameraError, 'readback'):
+            await update
+        with self.assertRaisesRegex(CameraError, 'Connect the target'):
+            await switch
+        self.assertEqual(await change, 7000)
+        self.assertIs(self.cameras.active, a)
+        self.assertEqual(self.bus.streaming, {a.manager})
+        self.assertNotIn(('B', 'start'), self.bus.events)
+
+    async def test_expired_queued_stop_cannot_cancel_resume_after_settings(self):
+        await self._check_expired_stop('settings')
+
+    async def test_cancelling_the_page_handler_does_not_abandon_a_pending_restart(self):
+        await self._check_expired_stop('settings', cancel_handler=True)
+
+    async def test_expired_queued_stop_cannot_cancel_automatic_recovery(self):
+        await self._check_expired_stop('automatic')
+
+    async def test_expired_queued_stop_cannot_cancel_manual_reconnect(self):
+        await self._check_expired_stop('manual')
+
+    async def _check_expired_stop(self, action, *, cancel_handler=False):
+        a = await self.cameras.connect(self.a, start=True)
+        b = await self.cameras.connect(self.b)
+        old = self.cameras.control.take_over('first')
+        block = self.bus.gates['B', 'gain'] = Gate()
+        first = self.bus.gates['A', 'exposure' if action == 'settings' else 'open'] = Gate()
+        if action == 'automatic':
+            self.cameras.recovery.delays = (0.,)
+            a.manager.worker_alive = False
+            self.cameras.recovery.check()
+            work = a.recovery
+        elif action == 'manual':
+            work = asyncio.create_task(self.cameras.reconnect(a, lease=old))
+        else:
+            work = asyncio.create_task(self.controls.set_exposure(a, 7000, lease=old))
+        try:
+            self.assertTrue(await asyncio.to_thread(first.entered.wait, 3))
+            update = asyncio.create_task(self.controls.set_gain(b, 2, lease=old))
+            stop = asyncio.create_task(self.cameras.stop(a, lease=old))
+            await asyncio.sleep(0)
+            first.release.set()
+            self.assertTrue(await asyncio.to_thread(block.entered.wait, 3))
+            self.cameras.control.take_over('second')
+            if cancel_handler:
+                work.cancel()
+                await asyncio.sleep(0)
+        finally:
+            first.release.set()
+            block.release.set()
+        with self.assertRaises(ControlLost):
+            await stop
+        await asyncio.gather(work, update)
+        self.assertIs(self.cameras.active, a)
+        self.assertEqual(self.bus.streaming, {a.manager})
+        self.assertIs(self.stream.analysis_job()[0], a.manager)
+        self.assertEqual(self.bus.peak_streams, 1)
+
+    async def test_takeover_during_cleanup_of_late_open_preserves_last_retry(self):
+        a = await self.cameras.connect(self.a, start=True)
+        old = self.cameras.control.enter('first')
+        self.cameras.recovery.delays = (0.,)
+        opening = self.bus.gates['A', 'open'] = Gate()
+        closing = Gate()
+        a.manager.worker_alive = False
+        self.cameras.recovery.check()
+        try:
+            self.assertTrue(await asyncio.to_thread(opening.entered.wait, 3))
+            self.bus.gates['A', 'close'] = closing
+            stop = asyncio.create_task(self.cameras.stop(a, lease=old))
+            await asyncio.sleep(0)
+            opening.release.set()
+            self.assertTrue(await asyncio.to_thread(closing.entered.wait, 3))
+            self.cameras.control.take_over('second')
+        finally:
+            opening.release.set()
+            closing.release.set()
+        with self.assertRaises(ControlLost):
+            await stop
+        await self.cameras.recovery.finish()
+        self.assertIs(self.cameras.active, a)
+        self.assertEqual(self.bus.peak_handles, 1)
+        self.assertEqual(self.bus.events.count(('A', 'start')), 2)
+
+    async def test_stop_during_manual_reconnect_preserves_standby_without_restart(self):
+        a = await self.cameras.connect(self.a, start=True)
+        opening = self.bus.gates['A', 'open'] = Gate()
+        reconnect = asyncio.create_task(self.cameras.reconnect(a))
+        try:
+            self.assertTrue(await asyncio.to_thread(opening.entered.wait, 3))
+            stop = asyncio.create_task(self.cameras.stop(a))
+            await asyncio.sleep(0)
+        finally:
+            opening.release.set()
+        await asyncio.gather(reconnect, stop)
+        self.assertEqual(a.phase, 'Standby')
+        self.assertFalse(a.desired_active)
+        self.assertFalse(self.cameras.preferences.last_camera.active)
+        self.assertTrue(a.manager.is_open)
+        self.assertEqual(self.bus.events.count(('A', 'start')), 1)
+
     async def test_disconnect_all_discards_late_and_queued_opens(self):
         gate = self.bus.gates['A', 'open'] = Gate()
         opening = asyncio.create_task(self.cameras.connect(self.a))

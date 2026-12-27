@@ -3,8 +3,9 @@ from dataclasses import replace
 import tempfile
 from pathlib import Path
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from beam_profiler import _camera_base
 from beam_profiler.application import ProfilerApplication
 from beam_profiler.preferences import StartupPreferences
 from live_profiler_web import _build_argument_parser
@@ -14,7 +15,7 @@ from tests.fake_camera import FakeBus, Gate, device
 class TestStartup(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.bus = FakeBus('A', 'B')
-        self.bus.install(self)
+        self.driver = self.bus.install(self)
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.path = self.folder / 'user_settings.json'
         self.choice = StartupPreferences().opened(self.bus.devices[1], True)
@@ -53,6 +54,50 @@ class TestStartup(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bus.scans, 0)
         self.assertFalse(self.bus.events)
         self.assertEqual(self.path.read_bytes(), before)
+
+    async def test_failed_sdk_is_never_scanned_opened_or_finalized(self):
+        self.choice.write(self.path)
+        with patch.object(self.driver, 'init_sdk', side_effect=RuntimeError('driver unavailable')):
+            app = await self.start()
+            await app.cameras.refresh()
+            self.assertFalse(app.cameras.devices)
+            self.assertIsNone(app.cameras.active)
+            self.assertIn('driver unavailable', app.cameras.scan_errors['fake'])
+            self.assertTrue(await app.shutdown())
+        self.assertEqual(self.bus.scans, 0)
+        self.assertFalse(self.bus.events)
+        self.assertEqual(StartupPreferences.read(self.path), self.choice)
+
+    async def test_failed_sdk_does_not_prevent_using_another_backend(self):
+        failed = Mock()
+        failed.init_sdk.side_effect = RuntimeError('driver unavailable')
+        failed.enumerate_devices_without_opening.return_value = []
+        with patch.dict(_camera_base._BACKEND_REGISTRY, {'broken': failed}):
+            app = await self.start(camera=0)
+            self.assertEqual(app.cameras.active.device.serial, 'A')
+            await app.cameras.refresh()
+            self.assertTrue(await app.shutdown())
+        failed.enumerate_devices_without_opening.assert_not_called()
+        failed.finalize_sdk.assert_not_called()
+        self.assertEqual(self.bus.events.count(('', 'finalize')), 1)
+
+    async def test_shutdown_during_initialization_finalizes_the_driver(self):
+        app = ProfilerApplication(runtime_dir=self.folder)
+        self.addAsyncCleanup(app.shutdown)
+        gate = Gate()
+        with patch.object(self.driver, 'init_sdk', side_effect=gate.wait):
+            starting = asyncio.create_task(app.startup())
+            try:
+                self.assertTrue(await asyncio.to_thread(gate.entered.wait, 2))
+                stopping = asyncio.create_task(app.shutdown())
+                await asyncio.wait({stopping}, timeout=.1)
+                self.assertFalse(stopping.done())
+            finally:
+                gate.release.set()
+            await starting
+            self.assertTrue(await stopping)
+        self.assertFalse(app.drivers)
+        self.assertEqual(self.bus.events, [('', 'finalize')])
 
     async def test_explicit_camera_wins_and_shutdown_preserves_active_target(self):
         replace(self.choice, restore_last_camera=False).write(self.path)
@@ -103,6 +148,44 @@ class TestStartup(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(app.cameras.sessions)
             await app.shutdown()
         self.assertEqual(self.bus.peak_handles, 0)
+
+    async def test_saved_mac_matches_the_address_even_when_a_serial_appears(self):
+        saved = device('', mac='A0-B1-C2-D3-E4-F5')
+        current = device('B', 1, mac='a0:b1:c2:d3:e4:f5')
+        StartupPreferences().opened(saved, True).write(self.path)
+        self.bus.devices = [device('A'), current]
+        app = await self.start()
+        self.assertIsNotNone(app.cameras.active)
+        self.assertEqual(app.cameras.active.identity, current.stable_id)
+        self.assertNotIn(('A', 'open'), self.bus.events)
+        await app.cameras.stop(app.cameras.active)
+        self.assertFalse(StartupPreferences.read(self.path).last_camera.active)
+
+    async def test_a_new_serial_does_not_hide_an_ambiguous_saved_mac(self):
+        saved = device('', mac='A0-B1-C2-D3-E4-F5')
+        StartupPreferences().opened(saved, True).write(self.path)
+        self.bus.devices = [saved, device('B', 1, mac='a0:b1:c2:d3:e4:f5')]
+        app = await self.start()
+        self.assertIn('ambiguous', app.cameras.startup_error.lower())
+        self.assertEqual(self.bus.peak_handles, 0)
+
+    async def test_saved_mac_must_still_match_the_open_handle(self):
+        saved = device('', mac='A0-B1-C2-D3-E4-F5')
+        choice = StartupPreferences().opened(saved, True)
+        choice.write(self.path)
+        self.bus.devices = [device('B', mac=saved.mac)]
+        open_device = self.driver.open
+
+        def changed(manager, *args, **kwargs):
+            self.bus.devices = [device('B', mac='A0-B1-C2-D3-E4-F6')]
+            open_device(manager, *args, **kwargs)
+
+        with patch.object(self.driver, 'open', changed):
+            app = await self.start()
+        self.assertIn('identity', app.cameras.startup_error.lower())
+        self.assertEqual(app.cameras.held_count, 0)
+        self.assertNotIn(('B', 'start'), self.bus.events)
+        self.assertEqual(StartupPreferences.read(self.path), choice)
 
     async def test_failed_open_readback_or_start_is_cleaned_up_and_not_replaced(self):
         self.choice.write(self.path)

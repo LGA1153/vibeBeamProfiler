@@ -1,6 +1,8 @@
 """Input drafts, hardware readbacks and display units on the live page."""
 
+import asyncio
 from dataclasses import replace
+import threading
 from unittest.mock import Mock
 
 from beam_profiler.application_state import Reference
@@ -17,6 +19,32 @@ class TestNumericControls(WebTest):
         self.view = self.browser.view
         self.settings = self.view.settings
         self.live = self.view.live
+
+    async def test_first_background_capture_can_be_cleared_while_waiting_for_frames(self):
+        waiting = threading.Event()
+        self.camera.exposure = 800_000
+        read = self.camera.get_frame_snapshot
+
+        def read_frame(*args, **kwargs):
+            waiting.set()
+            return read(*args, **kwargs)
+
+        self.camera.get_frame_snapshot = read_frame
+        self.assertFalse(self.live.clear_bg.enabled)
+        capture = asyncio.create_task(self.click(self.browser, 'Bg'))
+        try:
+            self.assertTrue(await asyncio.to_thread(waiting.wait, 2))
+            await self.tick(self.browser)
+            self.assertTrue(self.live.clear_bg.enabled)
+            self.assertEqual(self.live.background.text, 'Bg: Capturing')
+        finally:
+            await self.click(self.browser, 'Clr')
+            await asyncio.wait_for(asyncio.shield(capture), 2)
+        self.assertFalse(self.live.clear_bg.enabled)
+        self.assertEqual(self.live.background.text, 'Bg: OFF')
+        self.assertTrue(self.session.ready)
+        self.assertIsNone(self.session.image.background)
+        self.publish()
 
     async def test_pixel_pitch_validation_precedes_clamping_and_rounding(self):
         field, image = self.settings.pitch, self.session.image
@@ -94,6 +122,49 @@ class TestNumericControls(WebTest):
         self.assertEqual(self.settings.exposure_range.text, '44 – 830000 us')
         self.assertEqual(self.live.limits.text, '44–830000')
         self.assertEqual((self.live.exposure.min, self.live.exposure.max), (44, 830000))
+
+    async def test_rounding_on_blur_cannot_write_past_the_camera_limits(self):
+        gain = self.settings.gain
+        for maximum in (23.981199, 23.987):
+            self.camera.gain = 0
+            self.camera.get_gain_info = lambda: dict(value=self.camera.gain, min=0, max=maximum, step=0.1)
+            apply_readback(self.session, read_camera_configuration(self.camera))
+            self.view.sync()
+            self.assertEqual(gain.max, maximum)
+            await self.blur(gain, 30)
+            self.assertLessEqual(self.camera.gain, maximum)
+            self.assertAlmostEqual(self.camera.gain, maximum, delta=0.005)
+            events = self.bus.events.copy()
+            await self.blur(gain, float(gain.props['model-value']))
+            self.assertEqual(self.bus.events, events)
+
+    async def test_readout_ports_are_distinct_and_unsupported_file_actions_disabled(self):
+        self.camera.supports_config_files = False
+        configs = tuple(dict(port=i, port_name=name, speed_index=0, speed_name='Fast',
+                             gain_index=1, gain_name='Low', bit_depth=16)
+                        for i, name in enumerate(('Port A', 'Port B')))
+        config = replace(self.session.config, readout_configs=configs, readout=configs[1])
+        apply_readback(self.session, config)
+        self.view.sync()
+        self.assertIn('Port A', self.settings.readout.options[0])
+        self.assertIn('Port B', self.settings.readout.options[1])
+        self.assertEqual(self.settings.readout.value, 1)
+        self.assertFalse(self.settings.save.enabled)
+        self.assertFalse(self.settings.load.enabled)
+        self.camera.supports_config_files = True
+        self.view.sync()
+        self.assertTrue(self.settings.save.enabled)
+        self.assertTrue(self.settings.load.enabled)
+
+    async def test_manual_target_matches_the_sanitized_pixel_coordinates(self):
+        self.live.x.value, self.live.y.value = 14, 19
+        self.view.on('manual_target')()
+        for field, value, expected in ((self.live.x, -4, 0), (self.live.y, 18.8, 19)):
+            field.value = value
+            self.view.on('manual_target')()
+            await self.blur(field, value)
+            self.assertEqual(field.value, expected)
+            self.assertEqual(self.session.image.reference, Reference(self.live.x.value, self.live.y.value))
 
     async def test_measured_reference_can_be_replaced_one_coordinate_at_a_time(self):
         self.settings.integration.value = 'full'

@@ -73,6 +73,7 @@ class TestAutoExposurePresentation(unittest.TestCase):
             AutoExposureStatus.NO_SIGNAL,
             AutoExposureStatus.TOO_BRIGHT_AT_MINIMUM,
             AutoExposureStatus.TOO_DIM_AT_MAXIMUM,
+            AutoExposureStatus.RESOLUTION_LIMIT,
             AutoExposureStatus.ITERATION_LIMIT,
         )
         for status in warning_statuses:
@@ -104,6 +105,17 @@ class TestDeviceIdentity(unittest.TestCase):
         device = make_device(serial='', mac='AA-BB-CC-DD-EE-FF')
         self.assertEqual(device.stable_id, 'fake:mac:aa:bb:cc:dd:ee:ff')
         self.assertEqual(device.stable_id, make_device(serial='', mac='aabbccddeeff').stable_id)
+
+    def test_match_only_the_saved_identity_field_on_the_same_backend(self):
+        before = make_device(serial='', mac='A0-B1-C2-D3-E4-F5')
+        current = make_device(serial='A', mac='a0:b1:c2:d3:e4:f5')
+        other = make_device(serial='B', mac=before.mac)
+        different = make_device(serial='A', mac=current.mac, backend='other')
+        before.verify_identity(current.backend, current.serial, current.mac)
+        self.assertEqual(matching_devices([different, current], before.stable_id), [current])
+        self.assertFalse(matching_devices([other, different], current.stable_id))
+        with self.assertRaises(CameraError):
+            current.verify_identity(other.backend, other.serial, other.mac)
 
     def test_placeholder_and_malformed_addresses_are_not_identities(self):
         for mac in ('00:00:00:00:00:00', 'ff:ff:ff:ff:ff:ff', 'invalid', 'aa:bb', '12:34:56:78:90:xy'):
@@ -188,6 +200,9 @@ class TestAcquisitionHealth(unittest.TestCase):
             acquisition_fault_reason(health, 10_000),
             'acquisition thread stopped',
         )
+        self.camera._record_acquisition_error('FreeImageBuffer failed')
+        self.assertIn('FreeImageBuffer failed',
+                      acquisition_fault_reason(self.camera.get_acquisition_health(), 10_000))
 
     def test_stale_threshold_scales_with_exposure(self):
         self.assertEqual(camera_stale_timeout(10_000), 5.0)
@@ -221,6 +236,48 @@ class TestRecoveryPolicy(unittest.TestCase):
 
 
 class TestHeadlessRecovery(SessionTest):
+    async def test_mac_recovery_after_serial_appears_preserves_state_and_later_stop(self):
+        before = device('', mac='A0-B1-C2-D3-E4-F5')
+        self.bus.devices = [before]
+        await self.cameras.refresh()
+        s = await self.cameras.connect(before, start=True)
+        await self.controls.set_exposure(s, 7200)
+        await self.capture(s, 7)
+        s.image.reference = Reference(3, 2)
+        self.bus.devices = [device('B'), device('A', 1, mac='a0:b1:c2:d3:e4:f5')]
+        self.cameras.recovery.delays = (0,)
+        await self.recover(s)
+        self.assertIs(self.cameras.active, s)
+        self.assertEqual(s.identity, self.bus.devices[1].stable_id)
+        self.assertEqual(s.config.status.exposure_us, 7200)
+        self.assertEqual(s.image.reference, Reference(3, 2))
+        self.assertIsNotNone(s.dark_frame)
+        self.assertEqual(s.dark_frame.mean(), 7)
+        self.assertNotIn(('B', 'open'), self.bus.events)
+        await self.cameras.stop(s)
+        self.assertFalse(self.cameras.preferences.last_camera.active)
+        await self.cameras.disconnect(s)
+        self.assertIsNone(self.cameras.preferences.last_camera)
+
+    async def test_new_frame_before_recovery_gets_lock_preserves_healthy_stream(self):
+        session = await self.cameras.connect(self.a, start=True)
+        camera = session.manager
+        events = self.bus.events.copy()
+        async with self.cameras.operation_lock:
+            for _ in range(3):
+                camera._record_acquisition_error('Transient timeout')
+            self.cameras.recovery.check()
+            await asyncio.sleep(0)
+            self.assertIsNotNone(session.recovery)
+            camera.publish(23)
+        await self.cameras.recovery.finish()
+        self.assertIsNone(session.recovery)
+        self.assertIs(self.cameras.active, session)
+        self.assertIs(session.manager, camera)
+        self.assertEqual(self.bus.events, events)
+        self.assertTrue(self.stream.analysis.process_next())
+        self.assertEqual(self.stream.latest_analysis().result.peak_fluence, 23)
+
     async def recover(self, source):
         source.manager.worker_alive = False
         self.cameras.recovery.check()

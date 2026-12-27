@@ -68,7 +68,9 @@ class TestPendingOperations(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.s.config.status.exposure_us, 6200)
         self.assertEqual(self.s.config.status.gain_value, 0)
         self.assertIs(self.c.control.owner, new)
-        self.assertEqual(self.bus.events.count(('A', 'start')), 1)
+        # The in-flight exposure write owns one pause and one restart.
+        self.assertEqual([action for _, action in self.bus.events if action in ('start', 'stop')],
+                         ['start', 'stop', 'start'])
 
     async def test_old_owner_cannot_modify_or_consume_operation_results(self):
         current = self.c.control.take_over('second')
@@ -103,6 +105,24 @@ class TestPendingOperations(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await closing)
         self.assertFalse(self.bus.opened)
         self.assertEqual(self.bus.events.count(('B', 'close')), 1)
+        self.assertEqual(self.bus.events[-1], ('', 'finalize'))
+
+    async def test_takeover_keeps_background_wait_until_server_shutdown(self):
+        self.s.manager.exposure = 800_000
+        capture = asyncio.create_task(self.c.controls.capture_background(self.s, lease=self.owner))
+        await asyncio.sleep(0)
+        cancel = self.s.background_cancel
+        self.assertIsNotNone(cancel)
+        self.c.control.take_over('second')
+        with self.assertRaises(ControlLost):
+            self.c.controls.clear_background(self.s, lease=self.owner)
+        with self.assertRaises(ControlLost):
+            await self.c.stop(self.s, lease=self.owner)
+        self.assertFalse(cancel.is_set())
+        self.assertTrue(await asyncio.wait_for(self.app.shutdown(), 2))
+        self.assertTrue(cancel.is_set())
+        self.assertFalse(await capture)
+        self.assertFalse(self.bus.opened)
         self.assertEqual(self.bus.events[-1], ('', 'finalize'))
 
     async def test_quit_from_current_owner_prevents_late_recovery_start(self):

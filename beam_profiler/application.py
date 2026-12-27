@@ -27,18 +27,24 @@ class ProfilerApplication:
         self.closed = False
 
     async def startup(self) -> None:
-        if self._started:
-            return
-        self._started = True
-        if not self.cameras.demo:
-            for backend in available_backends():
-                driver = get_camera_class(backend)
-                try:
-                    await run_io(driver.init_sdk)
-                    self.drivers[backend] = driver
-                except Exception as exc:
-                    camera_log(f'{backend} initialization failed: {exc}')
-                    self.cameras.notify(f'{backend} initialization failed. {exc}', 'warning')
+        # Shutdown must see every successful initialization before finalizing SDKs.
+        async with self.cameras.operation_lock:
+            if self._started or self.cameras.shutting_down:
+                return
+            self._started = True
+            self.cameras.drivers = self.drivers
+            if not self.cameras.demo:
+                for backend in available_backends():
+                    driver = get_camera_class(backend)
+                    try:
+                        await run_io(driver.init_sdk)
+                        self.drivers[backend] = driver
+                    except Exception as exc:
+                        detail = str(exc) or type(exc).__name__
+                        self.cameras.initialization_errors[backend] = f'Initialization failed. {detail}'
+                        self.cameras.notify(f'{backend} initialization failed. {detail}', 'warning')
+                    if self.cameras.shutting_down:
+                        return
         await self.cameras.startup(self.requested_camera)
         if not self.cameras.shutting_down:
             self.cameras.measurements.analysis.start()
@@ -65,6 +71,8 @@ class ProfilerApplication:
                 return True
             if lease is None and not console:
                 cameras.shutting_down = True
+                if cameras.active:
+                    cameras.active.cancel_background()
                 operation = cameras.operation_lock
             else:
                 # Register a pending Quit so a blocked recovery cannot restart

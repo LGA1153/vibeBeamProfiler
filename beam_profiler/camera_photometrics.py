@@ -32,6 +32,7 @@ import numpy as np
 from ._camera_base import (BaseCamera, DeviceInfo, CameraStatus,
                            CameraError, CameraIdentityError, CameraNotAvailable, CameraProbeCloseError,
                            CameraStopError, register_backend)
+from .auto_exposure import auto_exposure_timeout_ms
 from .utils import max_value_for_bit_depth, bit_depth_to_pixel_name
 
 # ---------------------------------------------------------------------------
@@ -52,28 +53,9 @@ except (ImportError, OSError) as exc:
     _PVCAM_AVAILABLE = False
 
 
-_PVCAM_VERSION: str = "N/A"
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
-def _lookup_pvcam_version() -> str:
-    """Get PVCAM driver version from the DLL if SDK is available."""
-    global _PVCAM_VERSION
-    if _PVCAM_VERSION != "N/A":
-        return _PVCAM_VERSION
-    if not _PVCAM_AVAILABLE:
-        return "N/A"
-    try:
-        PhotometricsCamera.init_sdk()
-        ver = pvc.get_pvcam_version()  # type: ignore
-        _PVCAM_VERSION = f"{(ver >> 24) & 0xFF}.{(ver >> 16) & 0xFF}." \
-                         f"{(ver >> 8) & 0xFF}.{ver & 0xFF}"
-    except Exception:
-        _PVCAM_VERSION = "unknown"
-    return _PVCAM_VERSION
+_PVCAM_INITIALIZED = False
+_SEQUENCE_PIXEL_BUDGET = 256 * 1024**2
+_POLL_SLICE_MS = 250
 
 
 # ---------------------------------------------------------------------------
@@ -85,6 +67,7 @@ class PhotometricsCamera(BaseCamera):
     """Manages a single Teledyne Photometrics camera for beam profiling."""
 
     _identity_cache: dict[str, tuple[str, str, str, str]] = {}
+    _exposure_unit_us = 1000  # Default for cameras without PARAM_EXP_RES
 
     def __init__(self):
         if not _PVCAM_AVAILABLE:
@@ -108,21 +91,18 @@ class PhotometricsCamera(BaseCamera):
     @staticmethod
     def init_sdk():
         """Initialise the PVCAM driver."""
-        if _PVCAM_AVAILABLE:
-            try:
-                pvc.init_pvcam()  # type: ignore
-            except RuntimeError:
-                # Already initialised
-                pass
+        global _PVCAM_INITIALIZED
+        if _PVCAM_AVAILABLE and not _PVCAM_INITIALIZED:
+            pvc.init_pvcam()  # type: ignore
+            _PVCAM_INITIALIZED = True
 
     @staticmethod
     def finalize_sdk():
         """Unload the PVCAM driver."""
-        if _PVCAM_AVAILABLE:
-            try:
-                pvc.uninit_pvcam()  # type: ignore
-            except RuntimeError:
-                pass
+        global _PVCAM_INITIALIZED
+        if _PVCAM_INITIALIZED:
+            pvc.uninit_pvcam()  # type: ignore
+            _PVCAM_INITIALIZED = False
 
     @staticmethod
     def get_sdk_version() -> str:
@@ -133,7 +113,12 @@ class PhotometricsCamera(BaseCamera):
             from pyvcam import __version__ as pv
         except ImportError:
             pv = "?"
-        return f"PVCAM {_lookup_pvcam_version()} (PyVCAM {pv})"
+        try:
+            # PyVCAM returns the formatted version and needs no open camera.
+            version = pvc.get_pvcam_version()
+        except Exception:
+            version = "unknown"
+        return f"PVCAM {version} (PyVCAM {pv})"
 
     @staticmethod
     def is_sdk_available() -> bool:
@@ -266,18 +251,11 @@ class PhotometricsCamera(BaseCamera):
                 raise
             raise CameraError(f"Failed to open camera '{names[device_index]}': {exc}") from exc
 
-        # Read current hardware values for parameters not explicitly provided
-        if exposure_us is None:
-            try:
-                self._exposure_us = self._cam.exp_time * 1000.0  # type: ignore  # ms → µs
-            except Exception:
-                self._exposure_us = 5000.0
-        else:
-            self._exposure_us = exposure_us
-
         try:
             if exposure_us is not None:
-                self._apply_exposure()
+                self.set_exposure(exposure_us)
+            elif self.get_exposure() is None:
+                raise CameraError("PVCAM exposure readback failed")
             if gain is None:
                 self.get_gain()
             else:
@@ -310,16 +288,21 @@ class PhotometricsCamera(BaseCamera):
         Uses ``start_seq`` (multi-frame sequence) instead of
         ``start_live`` (circular buffer) because some PyVCAM /
         PVCAM driver combinations hang on ``start_live`` for
-        sCMOS cameras.  Sequence mode with max frame count
-        provides equivalent functionality for beam profiling.
+        sCMOS cameras. A sequence allocates space for every frame up front.
         """
         self._check_start_allowed()
         if not self._opened or self._streaming:
             return
+        roi = self.get_roi()
+        frame_bytes = roi["width"] * roi["height"] * ((self.get_bit_depth() + 7) // 8)
+        if frame_bytes <= 0:
+            raise CameraError("Cannot determine PVCAM frame size")
+        # PyVCAM 2.3.2 uses a 32-bit byte count for the entire sequence.
+        batch = max(1, min(1000, _SEQUENCE_PIXEL_BUDGET // frame_bytes))
         self._exit = False
         self._streaming = True
         self._mark_stream_started()
-        self._thread = threading.Thread(target=self._grab_loop, daemon=True)
+        self._thread = threading.Thread(target=self._grab_loop, args=(batch,), daemon=True)
         self._thread.start()
 
     def _finish_sequence(self):
@@ -346,7 +329,23 @@ class PhotometricsCamera(BaseCamera):
     # Grab loop (internal)
     # ==================================================================
 
-    def _grab_loop(self):
+    def _poll_stream_frame(self, timeout_ms: int):
+        """Wait for one frame, checking for Stop during long exposures."""
+        while not self._exit:
+            wait_ms = min(timeout_ms, _POLL_SLICE_MS)
+            try:
+                return self._cam.poll_frame(timeout_ms=wait_ms, oldestFrame=True)
+            except RuntimeError as exc:
+                # PyVCAM 2.3.2 reports a poll timeout as RuntimeError and
+                # leaves the sequence running. Other driver errors are fatal.
+                if not str(exc).startswith("Frame timeout."):
+                    raise
+                timeout_ms -= wait_ms
+                if timeout_ms <= 0 and not self._exit:
+                    raise
+        return None
+
+    def _grab_loop(self, batch: int = 1):
         """Continuous acquisition via repeated ``start_seq`` / ``poll_frame``.
 
         Uses sequence mode (not live mode) because ``start_live`` hangs
@@ -356,23 +355,26 @@ class PhotometricsCamera(BaseCamera):
         """
         while not self._exit:
             try:
-                # Start a sequence — 1000 frames per batch, then restart
                 self._cam.start_seq(exp_time=self._to_pvcam_exp(),  # type: ignore
-                                    num_frames=1000)
-                # timeout = exposure_ms + 2000ms margin for readout
-                poll_timeout = max(1000, self._to_pvcam_exp() + 2000)
-                while not self._exit:
-                    frame, _fps, fc = self._cam.poll_frame(  # type: ignore
-                        timeout_ms=poll_timeout, oldestFrame=True)
-                    if frame is not None:
-                        data = frame['pixel_data']
-                        if isinstance(data, list):
-                            data = data[0]
-                        self._publish_frame(
-                            data.astype(np.float32),
-                            {"frame_num": fc},
-                            frame_count=fc,
-                        )
+                                    num_frames=batch)
+                poll_timeout = auto_exposure_timeout_ms(self._exposure_us)
+                # A non-circular sequence ends after exactly this many frames.
+                # Another poll would wait for a timeout before each restart.
+                for _ in range(batch):
+                    received = self._poll_stream_frame(poll_timeout)
+                    if self._exit:
+                        break
+                    frame, _fps, fc = received
+                    if frame is None:
+                        raise CameraError("PVCAM poll_frame returned no frame")
+                    data = frame['pixel_data']
+                    if isinstance(data, list):
+                        data = data[0]
+                    self._publish_frame(
+                        data.astype(np.float32),
+                        {"frame_num": fc},
+                        frame_count=fc,
+                    )
             except Exception as exc:
                 self._record_acquisition_error(exc)
                 time.sleep(0.01)
@@ -391,6 +393,7 @@ class PhotometricsCamera(BaseCamera):
 
         if self._cam is None or not self._opened:
             raise CameraError("cannot set exposure while camera is closed")
+        self._exposure_unit_us = self._read_exposure_unit()
         previous_exposure = self._exposure_us
         self._exposure_us = float(exposure_us)
         try:
@@ -400,9 +403,16 @@ class PhotometricsCamera(BaseCamera):
             raise
 
     def get_exposure(self) -> Optional[float]:
-        if self._cam is not None and self._opened:
+        if self._cam is not None and self._opened and not self._streaming:
             try:
-                self._exposure_us = float(self._cam.exp_time) * 1000.0  # type: ignore
+                # Timing parameters may be unavailable during a sequence.
+                # Re-read them while idle, including after a readout change.
+                self._exposure_unit_us = self._read_exposure_unit()
+                # A fresh PyVCAM handle caches zero until exp_time is written.
+                # Some cameras require more than one tick for start_seq.
+                minimum, maximum = self.get_exposure_limits()
+                exposure = self._pvcam_to_us(self._cam.exp_time)
+                self._exposure_us = min(maximum, max(minimum, exposure))
             except Exception:
                 return None
         return self._exposure_us
@@ -443,11 +453,13 @@ class PhotometricsCamera(BaseCamera):
                                           _const.ATTR_MIN)  # type: ignore
             exp_max = self._cam.get_param(_const.PARAM_EXPOSURE_TIME,  # type: ignore
                                           _const.ATTR_MAX)  # type: ignore
-            exp_min_us = self._pvcam_to_us(exp_min)
+            exp_min_us = max(self._pvcam_to_us(exp_min), self._exposure_unit_us)
             exp_max_us = self._pvcam_to_us(exp_max)
-            return (max(exp_min_us, 1.0), exp_max_us)
         except Exception:
-            return (10.0, 10_000_000.0)
+            return (self._exposure_unit_us, 10_000_000.0)
+        if not 0 < exp_min_us <= exp_max_us < float('inf'):
+            raise CameraError("Invalid PVCAM exposure limits")
+        return exp_min_us, exp_max_us
 
     def get_gain_info(self) -> dict:
         """Return gain metadata — integer index for PVCAM."""
@@ -468,19 +480,25 @@ class PhotometricsCamera(BaseCamera):
 
     # ---- exposure unit helpers --------------------------------------
 
-    def _to_pvcam_exp(self) -> int:
-        """Convert float microseconds to PVCAM integer exposure.
+    def _read_exposure_unit(self) -> int:
+        """Read the existing resolution. Do not write EXP_RES."""
+        try:
+            resolution = self._cam.exp_res
+        except AttributeError:
+            return 1000
+        units = {_const.EXP_RES_ONE_MICROSEC: 1, _const.EXP_RES_ONE_MILLISEC: 1000,
+                 _const.EXP_RES_ONE_SEC: 1_000_000}
+        if resolution not in units:
+            raise CameraError(f"Unknown PVCAM exposure resolution: {resolution}")
+        return units[resolution]
 
-        PVCAM exposure is an integer whose unit depends on ``exp_res``
-        (default: milliseconds).  We keep the default resolution to
-        avoid touching EXP_RES which can trigger C-extension edge cases
-        in some PyVCAM versions.
-        """
-        return max(1, int(self._exposure_us / 1000.0))
+    def _to_pvcam_exp(self) -> int:
+        """Convert microseconds to whole ticks at the camera's resolution."""
+        return max(1, int(self._exposure_us / self._exposure_unit_us))
 
     def _pvcam_to_us(self, value: int) -> float:
-        """Convert PVCAM integer exposure value (milliseconds) to microseconds."""
-        return float(value) * 1000.0
+        """Convert PVCAM exposure ticks to microseconds."""
+        return float(value) * self._exposure_unit_us
 
     def _apply_exposure(self) -> float:
         """Set PVCAM exposure and return its quantized hardware value."""
@@ -489,7 +507,7 @@ class PhotometricsCamera(BaseCamera):
             raise CameraError("cannot apply exposure while camera is closed")
         try:
             self._cam.exp_time = self._to_pvcam_exp()  # type: ignore
-            actual = float(self._cam.exp_time) * 1000.0  # type: ignore
+            actual = self._pvcam_to_us(self._cam.exp_time)
         except Exception as exc:
             raise CameraError(f"PVCAM exposure write failed: {exc}") from exc
         self._exposure_us = actual
@@ -557,16 +575,35 @@ class PhotometricsCamera(BaseCamera):
     def set_roi(self, x: int, y: int, width: int, height: int
                 ) -> "tuple[int, int, int, int]":
         """Set ROI. PVCAM uses (s1, p1, w, h) which maps to (x, y, w, h)."""
+        return self._apply_roi((x, y, width, height))
+
+    def reset_roi(self):
+        """Restore the unbinned full sensor and verify the resulting ROI."""
+        return self._apply_roi(None)
+
+    def _apply_roi(self, requested: tuple[int, int, int, int] | None):
         if self._cam is None or not self._opened:
-            return x, y, width, height
-        if self._streaming:
-            raise CameraError("Cannot change ROI while streaming.")
+            raise CameraError("Cannot change ROI while camera is closed")
+        if self._streaming or self._thread is not None or self._stop_error:
+            raise CameraError("Cannot change ROI before acquisition has stopped")
+        sw, sh = self.get_sensor_size()
+        if not sw or not sh:
+            raise CameraError("Cannot change ROI without sensor dimensions")
+        target = requested or (0, 0, sw, sh)
+        x, y, width, height = target
+        if x < 0 or y < 0 or width < 1 or height < 1 or x + width > sw or y + height > sh:
+            raise CameraError(f"Invalid ROI {target} for sensor {sw}x{sh}")
         try:
             self._cam.reset_rois()  # type: ignore
-            self._cam.set_roi(x, y, width, height)  # type: ignore
-        except Exception as e:
-            raise CameraError(f"set_roi failed: {e}") from e
-        return x, y, width, height
+            if requested is not None:
+                self._cam.set_roi(*requested)  # type: ignore
+        except Exception as exc:
+            raise CameraError(f"PVCAM ROI change failed: {exc}") from exc
+        roi = self.get_roi()
+        actual = roi["offset_x"], roi["offset_y"], roi["width"], roi["height"]
+        if actual != target:
+            raise CameraError(f"PVCAM ROI readback mismatch: requested {target}, got {actual}")
+        return actual
 
     def get_sensor_size(self) -> "tuple[int, int]":
         """Return (width, height) of full sensor."""
@@ -577,17 +614,6 @@ class PhotometricsCamera(BaseCamera):
             return (int(sz[0]), int(sz[1]))
         except Exception:
             return (0, 0)
-
-    def reset_roi(self):
-        """Reset ROI to full sensor."""
-        if self._cam is None or not self._opened:
-            return
-        try:
-            self._cam.reset_rois()  # type: ignore
-        except Exception:
-            pass
-        sw, sh = self.get_sensor_size()
-        return 0, 0, sw, sh
 
     # ==================================================================
     # Readout config (sCMOS-specific)
@@ -601,17 +627,22 @@ class PhotometricsCamera(BaseCamera):
             port = self._cam.readout_port  # type: ignore
             spd = self._cam.speed  # type: ignore
             gn = self._cam.gain  # type: ignore
-            return {
-                "port": port,
-                "speed_index": spd,
-                "speed_name": self._cam.speed_name,  # type: ignore
-                "gain_index": gn,
-                "gain_name": self._cam.gain_name,  # type: ignore
-                "bit_depth": self.get_bit_depth(),
-                "pixel_time_ns": float(self._cam.pix_time),  # type: ignore
-            }
         except Exception:
             return {}
+        config = {"port": port, "speed_index": spd, "gain_index": gn,
+                  "bit_depth": self.get_bit_depth()}
+        # Optional labels and pixel timing must not erase verified indices.
+        try:
+            config["port_name"] = self._cam.readout_ports[port]
+        except Exception:
+            pass
+        try:
+            config["speed_name"] = self._cam.speed_name
+            config["gain_name"] = self._cam.gain_name
+            config["pixel_time_ns"] = float(self._cam.pix_time)
+        except Exception:
+            pass
+        return config
 
     def set_readout_config(self, port=None, speed_index=None,
                            gain_index=None):
@@ -746,12 +777,15 @@ class PhotometricsCamera(BaseCamera):
         s.offset_y = roi["offset_y"]
 
         # Pixel format
-        pf = self.get_pixel_format()
-        s.pixel_format = pf["symbolic"] if pf else "Unknown"
+        s.bit_depth = self.get_bit_depth()
+        s.pixel_format = bit_depth_to_pixel_name(s.bit_depth) if s.bit_depth else "Unknown"
         s.pixel_format_value = 0
 
         # Exposure / gain
-        s.exposure_us = self._exposure_us
+        exposure = self.get_exposure()
+        if exposure is None:
+            raise CameraError("PVCAM exposure readback failed")
+        s.exposure_us = exposure
         s.gain_db = 0.0  # PVCAM doesn't use dB
         s.frame_rate = 0.0  # Will be filled by streaming if available
 
@@ -790,7 +824,6 @@ class PhotometricsCamera(BaseCamera):
         if rc:
             s.readout_port = rc.get("port_name", "")
             s.speed_name = rc.get("speed_name", "")
-            s.bit_depth = rc.get("bit_depth", 0)
             s.pixel_time_ns = rc.get("pixel_time_ns", 0.0)
         s.backend = "photometrics"
 
@@ -824,8 +857,11 @@ class PhotometricsCamera(BaseCamera):
     def _get_auto_exposure_max_value(self) -> float:
         bit_depth = self.get_bit_depth()
         if bit_depth <= 0:
-            return 255.0
+            raise CameraError("Cannot read PVCAM bit depth for automatic exposure")
         return float(max_value_for_bit_depth(bit_depth))
+
+    def _get_auto_exposure_step_us(self) -> float:
+        return self._exposure_unit_us
 
     def _grab_single_frame(
         self,

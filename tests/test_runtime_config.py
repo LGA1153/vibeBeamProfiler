@@ -1,4 +1,5 @@
-from unittest.mock import Mock
+from pathlib import Path
+from unittest.mock import Mock, patch
 
 from beam_profiler._camera_base import CameraError
 from beam_profiler.application_state import Reference
@@ -10,15 +11,74 @@ class TestRuntimeCameraConfig(SessionTest):
         await super().asyncSetUp()
         self.session = await self.cameras.connect(self.a)
         self.camera = self.session.manager
+        self.camera.supports_config_files = True
 
     async def test_save_creates_runtime_directory_and_uses_expected_path(self):
         self.cameras.runtime_dir = self.folder / 'runtime'
-        self.camera.save_config = Mock(return_value=True)
+        self.camera.save_config = Mock(side_effect=self.write_features)
         path = await self.controls.save_config(self.session)
         self.assertEqual(path, self.folder / 'runtime' / 'camera_config.cfg')
-        self.assertTrue(path.parent.is_dir())
-        self.camera.save_config.assert_called_once_with(str(path))
+        self.assertEqual(path.read_bytes(), b'camera features')
+        self.camera.save_config.assert_called_once()
+        staging = Path(self.camera.save_config.call_args.args[0])
+        self.assertEqual(staging.parent, path.parent)
+        self.assertEqual(staging.suffix, '.cfg')
+        self.assertFalse(staging.exists())
         self.assertNotIn(('A', 'start'), self.bus.events)
+
+    def write_features(self, path):
+        self.assertFalse(self.camera.is_streaming)
+        Path(path).write_bytes(b'camera features')
+        return True
+
+    async def test_failed_save_cannot_damage_previous_file(self):
+        await self.cameras.start(self.session)
+        path = self.controls.config_path
+        path.write_bytes(b'previous features')
+        before = set(path.parent.iterdir())
+        for failure in ('rejected', 'exception', 'empty'):
+            def save(filename):
+                if failure == 'empty':
+                    return True
+                Path(filename).write_bytes(b'partial')
+                if failure == 'exception':
+                    raise OSError('disk full')
+                return False
+
+            with self.subTest(failure=failure):
+                self.camera.save_config = save
+                with self.assertRaises((CameraError, OSError)):
+                    await self.controls.save_config(self.session)
+                self.assertEqual(path.read_bytes(), b'previous features')
+                self.assertEqual(set(path.parent.iterdir()), before)
+                self.assertTrue(self.camera.is_streaming)
+
+    async def test_replace_failure_keeps_previous_snapshot_and_removes_staging_file(self):
+        path = self.controls.config_path
+        path.write_bytes(b'previous features')
+        before = set(path.parent.iterdir())
+        self.camera.save_config = self.write_features
+        with patch.object(Path, 'replace', side_effect=PermissionError('in use')):
+            with self.assertRaises(PermissionError):
+                await self.controls.save_config(self.session)
+        self.assertEqual(path.read_bytes(), b'previous features')
+        self.assertEqual(set(path.parent.iterdir()), before)
+
+    async def test_unsupported_config_files_never_interrupt_a_live_source(self):
+        self.camera.supports_config_files = False
+        self.camera.save_config = self.camera.load_config = Mock(return_value=False)
+        self.controls.config_path.touch()
+        await self.cameras.start(self.session)
+        await self.capture(self.session)
+        token = self.stream.token
+        events = self.bus.events.copy()
+        for operation in (self.controls.save_config, self.controls.load_config):
+            with self.assertRaisesRegex(CameraError, 'does not support'):
+                await operation(self.session)
+        self.assertEqual(self.bus.events, events)
+        self.assertEqual(self.stream.token, token)
+        self.assertFalse(self.session.image.stale_reasons)
+        self.camera.save_config.assert_not_called()
 
     async def test_save_false_result_is_reported_and_stream_is_resumed(self):
         await self.cameras.start(self.session)
@@ -31,8 +91,10 @@ class TestRuntimeCameraConfig(SessionTest):
 
     async def test_save_pauses_and_restores_streaming(self):
         await self.cameras.start(self.session)
-        self.camera.save_config = lambda path: not self.camera.is_streaming
+        self.camera.save_config = self.write_features
+        self.controls.config_path.write_bytes(b'previous features')
         await self.controls.save_config(self.session)
+        self.assertEqual(self.controls.config_path.read_bytes(), b'camera features')
         self.assertTrue(self.camera.is_streaming)
         self.assertEqual(self.bus.events.count(('A', 'stop')), 1)
 
@@ -42,16 +104,25 @@ class TestRuntimeCameraConfig(SessionTest):
             await self.controls.load_config(self.session)
         self.assertNotIn(('A', 'stop'), self.bus.events)
 
+    async def test_empty_config_is_rejected_before_pause(self):
+        self.controls.config_path.touch()
+        self.camera.load_config = Mock(return_value=True)
+        await self.cameras.start(self.session)
+        with self.assertRaisesRegex(CameraError, 'empty'):
+            await self.controls.load_config(self.session)
+        self.camera.load_config.assert_not_called()
+        self.assertNotIn(('A', 'stop'), self.bus.events)
+
     async def test_load_uses_existing_runtime_file(self):
         self.camera.load_config = Mock(return_value=True)
         expected = self.folder / 'camera_config.cfg'
-        expected.touch()
+        expected.write_bytes(b'camera features')
         self.assertEqual(await self.controls.load_config(self.session), expected)
         self.camera.load_config.assert_called_once_with(str(expected))
         self.assertFalse(self.camera.is_streaming)
 
     async def test_success_and_partial_failure_use_actual_readback(self):
-        self.controls.config_path.touch()
+        self.controls.config_path.write_bytes(b'camera features')
         await self.cameras.start(self.session)
         await self.capture(self.session)
         for accepted, offset in ((False, 8), (True, 16)):
@@ -76,7 +147,7 @@ class TestRuntimeCameraConfig(SessionTest):
             self.assertTrue(self.camera.is_streaming)
 
     async def test_load_cannot_reactivate_after_stop(self):
-        self.controls.config_path.touch()
+        self.controls.config_path.write_bytes(b'camera features')
         self.camera.load_config = Mock(return_value=True)
         await self.cameras.start(self.session)
         await self.cameras.stop(self.session)

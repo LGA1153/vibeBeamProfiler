@@ -24,7 +24,9 @@ def histogram(frame: np.ndarray, peak: float | None = None) -> tuple[np.ndarray,
     """Count every raw pixel. The live analysis already knows the full-ROI peak."""
     if peak is None:
         peak = float(np.max(frame))
-    limit = max(math.ceil(peak / 10) * 10, int(peak) + 1)
+    if not math.isfinite(peak):
+        peak = float(np.max(frame, where=np.isfinite(frame), initial=0))
+    limit = max(1, math.ceil(peak / 10) * 10, int(peak) + 1)
     if frame.dtype != np.float32 or frame.ndim != 2 or limit > 65540:
         return np.histogram(frame, bins=_BINS, range=(0, limit))
 
@@ -106,6 +108,9 @@ def _profile(title, left, positions, values, center, fwhm, accepted, units):
         lo, hi = min(lo, pos), max(hi, pos)
     pad = (hi - lo) * .05 or .5
     lo, hi = lo - pad, hi + pad
+    if present and not np.isfinite(values).all():
+        # SVG coordinates must be finite. Preserve the raw frame for the cursor.
+        values = np.nan_to_num(values, nan=0, posinf=0, neginf=0)
     peak = float(np.max(values)) if present else 0
     ymax = peak * 1.05 if peak > 0 else .05
     sx, sy = width / (hi - lo), (_BOTTOM - top) / ymax
@@ -152,7 +157,7 @@ def _histogram_svg(result: BeamResult) -> str:
     for count in counts:
         height = (math.log10(count) - low) * scale if count else 0
         path.append(f'V{_BOTTOM - height:.3f}h{width / _BINS}')
-    peak = _marker(left + width * result.peak_fluence / limit, top, 'peak')
+    peak = _marker(left + width * max(0.0, result.peak_fluence) / limit, top, 'peak')
     return (_SVG + axes + '<path fill="#1f77b4" fill-opacity=".8" d="' +
             ''.join(path) + f'V{_BOTTOM}Z"/>' + peak + '</svg>')
 

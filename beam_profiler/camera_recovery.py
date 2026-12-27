@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 from ._camera_base import AcquisitionHealth, CameraIdentityError
 from .application_state import CameraSession
-from .camera_operations import camera_log
+from .camera_operations import OpenSuperseded, camera_log
 from .preferences import matching_devices
 
 if TYPE_CHECKING:
@@ -33,7 +33,8 @@ def acquisition_fault_reason(health: AcquisitionHealth, exposure_us: float,
     if not health.is_streaming:
         return 'acquisition is not running'
     if not health.thread_alive:
-        return 'acquisition thread stopped'
+        return (f'acquisition thread stopped: {health.last_error}' if health.last_error
+                else 'acquisition thread stopped')
     if health.last_error and health.consecutive_errors >= 3:
         return health.last_error
     reference = health.last_frame_time or health.stream_started_time
@@ -48,23 +49,28 @@ class CameraRecovery:
         self.delays = RECONNECT_ATTEMPT_DELAYS
         self.tasks: set[asyncio.Task] = set()
 
-    def check(self) -> None:
+    def _current_fault(self, source: CameraSession) -> str | None:
         cameras = self.cameras
-        source = cameras.active
-        if (cameras.shutting_down or source is None or not source.desired_active
-                or source.busy or source.recovery or source.phase != 'Active'):
-            return
+        if (cameras.shutting_down or cameras.active is not source or not source.desired_active
+                or source.busy or source.phase != 'Active'):
+            return None
         # This is a snapshot under the camera's frame lock, never an SDK query.
-        reason = acquisition_fault_reason(source.manager.get_acquisition_health(),
-                                          source.config.status.exposure_us)
+        return acquisition_fault_reason(source.manager.get_acquisition_health(),
+                                        source.config.status.exposure_us)
+
+    def check(self) -> None:
+        source = self.cameras.active
+        if source is None or source.recovery:
+            return
+        reason = self._current_fault(source)
         if reason:
             camera_log(f'fault detected: {source.identity} {reason}')
             source.cancel_recovery = asyncio.Event()
-            source.recovery = asyncio.create_task(self._recover(source, reason))
+            source.recovery = asyncio.create_task(self._recover(source))
             self.tasks.add(source.recovery)
             source.recovery.add_done_callback(self.tasks.discard)
 
-    async def _recover(self, source: CameraSession, reason: str) -> None:
+    async def _recover(self, source: CameraSession) -> None:
         cameras = self.cameras
         identity = source.identity
         cancelled = source.cancel_recovery
@@ -73,11 +79,18 @@ class CameraRecovery:
             async with cameras.operation_lock:
                 if cancelled.is_set() or cameras.superseded(source):
                     return
+                # Another SDK operation can hold the lock long enough for a
+                # transient timeout or series of errors to clear on its own.
+                reason = self._current_fault(source)
+                if not reason:
+                    return
                 cameras.notify(f'Acquisition fault: {reason}', 'warning')
                 await cameras.begin_recovery(source, reason)
             if identity is None:
                 raise RuntimeError('No stable serial number or MAC')
-            for index, offset in enumerate(self.delays, 1):
+            index = 0
+            while index < len(self.delays):
+                offset = self.delays[index]
                 remaining = started + offset - time.monotonic()
                 if remaining > 0:
                     try:
@@ -86,13 +99,18 @@ class CameraRecovery:
                     except asyncio.TimeoutError:
                         pass
                 async with cameras.operation_lock:
-                    if cancelled.is_set() or cameras.superseded(source):
+                    if cancelled.is_set() or cameras.shutting_down:
                         return
-                    source.error = f'Attempt {index}/{len(self.delays)}. {reason}'
-                    camera_log(f'recovery {index}/{len(self.delays)} for {identity} at {offset:g}s')
+                    # Yield the lock to queued commands. An interruption alone
+                    # neither cancels recovery nor consumes a retry.
+                    if cameras.superseded(source):
+                        continue
+                    attempt = f'{index + 1}/{len(self.delays)}'
+                    source.error = f'Attempt {attempt}. {reason}'
+                    camera_log(f'recovery {attempt} for {identity} at {offset:g}s')
                     await cameras.scan()
                     if cancelled.is_set() or cameras.superseded(source):
-                        return
+                        continue
                     matches = matching_devices(cameras.devices, identity)
                     if len(matches) > 1:
                         raise RuntimeError('Ambiguous camera identity')
@@ -101,17 +119,21 @@ class CameraRecovery:
                                for d in cameras.devices):
                             raise RuntimeError('Passive scan cannot verify the original camera')
                         reason = cameras.scan_errors.get(source.device.backend, 'Camera unavailable')
+                        index += 1
                         continue
                     try:
                         await cameras.reopen(source, matches[0])
+                    except OpenSuperseded:
+                        continue
                     except Exception as exc:
                         if isinstance(exc, CameraIdentityError) or source.manager is not None:
                             raise
                         if cancelled.is_set() or cameras.superseded(source):
-                            return
+                            continue
                         reason = str(exc)
                         source.phase, source.error = 'Recovering', reason
                         camera_log(f'cannot reopen {identity}: {exc}')
+                        index += 1
                         continue
                     if source.phase == 'Active':
                         cameras.notify('Camera reconnected automatically', 'positive')

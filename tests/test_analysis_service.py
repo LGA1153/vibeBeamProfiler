@@ -133,6 +133,20 @@ class TestAnalysisLifecycle(unittest.TestCase):
 
 
 class TestAnalysisGeometry(unittest.TestCase):
+    def test_nonfinite_dark_samples_are_cleared_before_subtraction(self):
+        frame = np.zeros((64, 64), dtype=np.float32)
+        frame[30:35, 30:35] = 90
+        dark = np.zeros_like(frame)
+        dark[32, 30:35] = [5, np.inf, np.nan, -np.inf, 5]
+        dark.flags.writeable = False
+        for adaptive in (True, False):
+            with self.subTest(adaptive=adaptive):
+                result = analyze_snapshot(FrameSnapshot(frame, {}, 1, 1, 0),
+                                          AnalysisSettings(background=dark, adaptive=adaptive))
+                self.assertEqual(result.total_power, 25 * 90 - 10)
+                self.assertAlmostEqual(result.centroid_x, 32)
+                self.assertTrue(np.isnan(dark[32, 32]))
+
     def analyze(self, frame, width, **kwargs):
         snapshot = FrameSnapshot(frame, {'frame_num': 1}, 1, 1, 0)
         return analyze_snapshot(snapshot, AnalysisSettings(max_width=width, adaptive=False, **kwargs))

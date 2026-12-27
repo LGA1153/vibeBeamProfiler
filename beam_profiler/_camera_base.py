@@ -80,10 +80,18 @@ class DeviceInfo:
         """
         return _stable_camera_id(self.backend, self.serial, self.mac)
 
+    @property
+    def mac_id(self) -> Optional[str]:
+        return _stable_camera_id(self.backend, "", self.mac)
+
+    def matches_identity(self, identity: str | None) -> bool:
+        """Match the recorded field, even if a later scan reports both fields."""
+        return bool(identity and (identity == self.stable_id or identity == self.mac_id))
+
     def verify_identity(self, backend: str, serial: str, mac: str = ""):
         """A missing readback cannot confirm a previously known identity."""
         expected = self.stable_id
-        observed = _stable_camera_id(backend, serial or "", mac or "")
+        observed = _stable_camera_id(backend, "" if expected == self.mac_id else serial, mac)
         if expected and observed != expected:
             logging.getLogger(__name__).warning(
                 'Identity mismatch: expected=%s, observed=%s', expected, observed)
@@ -265,6 +273,8 @@ class BaseCamera:
     can do something more efficient.
     """
 
+    supports_config_files = False
+
     # ---- shared frame-buffer infrastructure -------------------------
 
     def __init__(self):
@@ -272,6 +282,8 @@ class BaseCamera:
         self._frame_condition = threading.Condition(self._lock)
         self._acquisition_generation = 0
         self._publication_sequence = 0
+        self._expected_frame_shape: tuple[int, int] | None = None
+        self._expected_pixel_type = 0
         self._latest_frame: Optional[np.ndarray] = None
         self._latest_frame_info: Optional[dict] = None
         self._frame_count: int = 0
@@ -345,7 +357,13 @@ class BaseCamera:
         if self.is_open:
             raise CameraError("Close the current camera before opening another.")
         self.open(device_index=device.index)
-        if device.stable_id:
+        if device.stable_id and device.stable_id == device.mac_id:
+            # CameraStatus has no MAC. The opened handle must supply it.
+            actual = self.get_device_info()
+            if actual is None:
+                raise CameraIdentityError("Cannot verify camera MAC address")
+            device.verify_identity(actual.backend, actual.serial, actual.mac)
+        elif device.stable_id:
             status = self.get_status()
             device.verify_identity(status.backend or device.backend, status.device_serial)
         if exposure_us is not None:
@@ -391,6 +409,7 @@ class BaseCamera:
     def get_frame_snapshot(
         self, after_token: tuple[int, int] | None = None,
         timeout: float = 0.0, *, copy: bool = True,
+        cancel: threading.Event | None = None,
     ) -> FrameSnapshot | None:
         """Atomically read a new publication; unchanged polls never copy pixels.
 
@@ -401,11 +420,14 @@ class BaseCamera:
         """
         with self._frame_condition:
             def available():
+                if cancel is not None and cancel.is_set():
+                    return True
                 return self._latest_frame is not None and (
                     self._acquisition_generation, self._publication_sequence
                 ) != after_token
 
-            if not self._frame_condition.wait_for(available, timeout=timeout):
+            if (not self._frame_condition.wait_for(available, timeout=timeout)
+                    or (cancel is not None and cancel.is_set())):
                 return None
             frame = self._latest_frame
             metadata = dict(self._latest_frame_info or {})
@@ -417,6 +439,12 @@ class BaseCamera:
             frame = frame.view()
             frame.setflags(write=False)
         return FrameSnapshot(frame, metadata, generation, sequence, timestamp)
+
+    def cancel_frame_wait(self, cancel: threading.Event) -> None:
+        """Interrupt only the matching waiter, including before it starts waiting."""
+        with self._frame_condition:
+            cancel.set()
+            self._frame_condition.notify_all()
 
     @property
     def stop_error(self) -> str | None:
@@ -487,6 +515,16 @@ class BaseCamera:
         with self._lock:
             self._clear_frame_locked()
 
+    def expect_frame_format(self, width: int, height: int, pixel_type: int = 0) -> None:
+        """Bind the stopped stream to the readback used for the next acquisition."""
+        self._expected_frame_shape = (height, width)
+        self._expected_pixel_type = pixel_type & 0xFFFFFFFF
+
+    def _check_frame_size(self, frame: np.ndarray) -> None:
+        expected = self._expected_frame_shape
+        if expected is not None and frame.shape != expected:
+            raise CameraError(f'Discarded frame with shape {frame.shape}, expected ROI shape {expected}')
+
     def _mark_stream_started(self):
         """Reset frame/error health when a new acquisition starts."""
         with self._lock:
@@ -503,6 +541,11 @@ class BaseCamera:
     def _publish_frame(self, frame: np.ndarray, info: dict,
                        frame_count: Optional[int] = None):
         """Publish a frame and mark acquisition healthy in one operation."""
+        try:
+            self._check_frame_size(frame)
+        except CameraError as exc:
+            self._record_acquisition_error(exc)
+            return
         with self._lock:
             self._latest_frame = frame
             self._latest_frame_info = dict(info)
@@ -702,17 +745,20 @@ class BaseCamera:
         import cv2
         cv2.imwrite(path, frame_u8)
 
-    def capture_dark_frame(self, n_frames: int = 10) -> Optional[np.ndarray]:
+    def capture_dark_frame(self, n_frames: int = 10, *,
+                           cancel: threading.Event | None = None) -> Optional[np.ndarray]:
         """Average distinct new frames; timeout/geometry change rejects the capture."""
         if n_frames < 1:
             raise ValueError('Background frame count must be positive')
         with self._lock:
+            if cancel is not None and cancel.is_set():
+                return None
             token = (self._acquisition_generation, self._publication_sequence)
         exposure_us = self.get_exposure() or 0.0
         timeout = max(1.0, 2.0 * exposure_us / 1_000_000.0 + 1.0)
         total = None
         for _ in range(n_frames):
-            snapshot = self.get_frame_snapshot(token, timeout=timeout, copy=False)
+            snapshot = self.get_frame_snapshot(token, timeout=timeout, copy=False, cancel=cancel)
             if snapshot is None or snapshot.acquisition_generation != token[0]:
                 return None
             token = snapshot.token
@@ -729,6 +775,10 @@ class BaseCamera:
     def _get_auto_exposure_max_value(self) -> float:
         """Return the raw-frame ADC full-scale value for auto exposure."""
         raise NotImplementedError
+
+    def _get_auto_exposure_step_us(self) -> float | None:
+        """Return a known hardware tick, or use continuous exposure requests."""
+        return None
 
     def _grab_single_frame(
         self,
@@ -750,7 +800,19 @@ class BaseCamera:
             self.stop_streaming()
             time.sleep(0.2)
 
+        def apply_exposure(value):
+            # Capture retries and rollback must respect a failed single-frame stop.
+            self._check_start_allowed()
+            return self.set_exposure(value)
+
+        def capture(expected_exposure_us, timeout_ms):
+            frame = self._grab_single_frame(
+                timeout_ms=timeout_ms, expected_exposure_us=expected_exposure_us)
+            self._check_frame_size(frame)
+            return frame
+
         try:
+            self._check_start_allowed()
             exposure = self.get_exposure()
             if exposure is None:
                 return AutoExposureResult(
@@ -766,21 +828,17 @@ class BaseCamera:
             return run_auto_exposure(
                 initial_exposure_us=exposure,
                 exposure_limits=exposure_limits,
+                exposure_step_us=self._get_auto_exposure_step_us(),
                 max_value=max_value,
-                capture_frame=lambda expected_exposure_us, timeout_ms: (
-                    self._grab_single_frame(
-                        timeout_ms=timeout_ms,
-                        expected_exposure_us=expected_exposure_us,
-                    )
-                ),
-                apply_exposure=self.set_exposure,
+                capture_frame=capture,
+                apply_exposure=apply_exposure,
                 target_fraction=target_pct,
                 success_min_fraction=max(0.0, target_pct - 0.05),
                 success_max_fraction=min(0.99, target_pct + 0.05),
                 max_iterations=max_iters,
             )
         finally:
-            if was_streaming:
+            if was_streaming and not self.stop_error:
                 self.start_streaming()
 
     # ---- context manager --------------------------------------------
@@ -839,12 +897,13 @@ def available_backends() -> list[str]:
 
 
 def enumerate_all_devices_with_errors(
-    *, allow_camera_open: bool = True,
+    *, allow_camera_open: bool = True, drivers: dict[str, type] | None = None,
 ) -> tuple[list[DeviceInfo], dict[str, str]]:
-    """Enumerate installed backends and retain per-backend failures."""
+    """Enumerate the supplied drivers, or all installed backends for standalone callers."""
     all_devices: list[DeviceInfo] = []
     errors: dict[str, str] = {}
-    for backend_name, cls in _BACKEND_REGISTRY.items():
+    registry = _BACKEND_REGISTRY if drivers is None else drivers
+    for backend_name, cls in registry.items():
         try:
             if not cls.is_sdk_available():
                 continue

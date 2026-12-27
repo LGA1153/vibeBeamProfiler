@@ -19,6 +19,29 @@ class TestCameraSelection(WebTest):
         d = device('N/A', mac='A0-B1-C2-D3-E4-F5')
         self.assertEqual(device_label(d, 2), '#2 [fake] Test · a0:b1:c2:d3:e4:f5')
 
+    async def test_refresh_preserves_only_a_unique_match_for_the_selected_identity(self):
+        known = device('A', name='PVC-0')
+        mac = device('', 1, mac='A0-B1-C2-D3-E4-F5')
+        self.bus.devices = [known, mac]
+        await self.cameras.refresh()
+        browser = self.build_page()
+        bar = browser.view.bar
+        bar.available.value = 0
+        self.bus.devices = [replace(known, serial='B'), mac]
+        await self.click(browser, 'refresh')
+        self.assertIsNone(bar.available.value)
+        self.assertFalse(bar.connect.enabled)
+        bar.available.value = 1
+        self.bus.devices = [replace(mac, index=0, serial='C'), replace(known, index=1)]
+        await self.click(browser, 'refresh')
+        self.assertEqual(bar.available.value, 0)
+        self.assertTrue(bar.connect.enabled)
+        self.bus.devices = [replace(mac, index=0, serial='C'), replace(mac, serial='C')]
+        await self.click(browser, 'refresh')
+        self.assertIsNone(bar.available.value)
+        self.assertFalse(bar.connect.enabled)
+        self.assertFalse(self.bus.events)
+
     async def test_idle_buttons_use_the_selected_device_and_keep_standby_open(self):
         browser = self.build_page()
         view = browser.view

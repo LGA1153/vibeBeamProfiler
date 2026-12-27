@@ -43,6 +43,7 @@ class PageState:
     seen: dict = field(default_factory=dict)
     image_key: tuple | None = None
     plot_key: tuple | None = None
+    presented_reference: Reference | None = None
     started: float = field(default_factory=time.monotonic)
     ticks: int = 0
     plots: int = 0
@@ -219,8 +220,13 @@ class MainView:
                 if field.value is None or field.value == float(field.format % previous):
                     field.value = previous
                     return
+                # The number input can round beyond a fractional SDK limit on blur.
+                value = min(max(field.value, field.min), field.max)
+                if value == previous:
+                    field.value = previous
+                    return
                 write = controls.set_exposure if action == 'exposure' else controls.set_gain
-                return write(s, field.value, lease=lease)
+                return write(s, value, lease=lease)
             if action == 'set_roi':
                 return controls.set_roi(s, *(field.value for field in self.settings.roi), lease=lease)
             if action == 'pixel_format':
@@ -286,7 +292,7 @@ class MainView:
         elif action == 'cmap':
             display.cmap = settings.cmap.value
         elif action == 'display_width':
-            if settings.width.value is not None:
+            if settings.width.value is not None and settings.width.value != self.state.width:
                 self.state.width = int(settings.width.value)
                 self.state.height = int(self.state.width * .85)
                 self.state.manual_size = True
@@ -294,9 +300,12 @@ class MainView:
         elif action == 'overlay_mode':
             display.overlay_mode = live.mode.value
         elif action == 'reference':
-            current = self.stream.latest_analysis()
-            if current and current.result.integration.accepted:
-                self.image.reference = Reference.measured(displayed_result(current))
+            # The analysis worker may already be ahead of the page. Keep only
+            # the scalars from the last Results update, scoped to its settings.
+            state = self.state
+            if (state.presented_reference is not None and state.image_key
+                    and state.image_key[0] == self.stream.token and self.stream.latest_analysis() is not None):
+                self.image.reference = state.presented_reference
         elif action == 'clear_ref':
             self.image.reference = None
             live.x.value = live.y.value = None
@@ -321,10 +330,13 @@ class MainView:
         if cameras.devices is not previous:
             pending = previous[bar.available.value] if previous and bar.available.value is not None else None
             choices = {i: device_label(d, i) for i, d in enumerate(cameras.devices)}
-            matches = [i for i, d in enumerate(cameras.devices) if pending and (
-                (pending.stable_id and pending.stable_id == d.stable_id)
-                or (pending.camera_name and pending.camera_name == d.camera_name
-                    and d.backend == pending.backend))]
+            matches = []
+            if pending and pending.stable_id:
+                matches = [i for i, d in enumerate(cameras.devices)
+                           if d.matches_identity(pending.stable_id)]
+            elif pending and pending.camera_name:
+                matches = [i for i, d in enumerate(cameras.devices)
+                           if d.backend == pending.backend and d.camera_name == pending.camera_name]
             bar.available.set_options(choices, value=matches[0] if len(matches) == 1 else None)
             seen['devices'] = cameras.devices
         connected = {s.number: session_label(s) for s in cameras.sessions.values()}
@@ -364,13 +376,14 @@ class MainView:
         ready = bool(target and target.ready and config)
         for control in [*panel.hardware, live.exposure]:
             control.set_enabled(ready)
+        files = ready and target.manager.supports_config_files
+        panel.save.set_enabled(files)
+        panel.load.set_enabled(files)
         panel.format.set_enabled(ready and target.device.backend != 'photometrics')
         live.auto.set_enabled(ready and self.stream.active is target)
         live.capture.set_enabled(ready and self.stream.active is target)
-        live.clear_bg.set_enabled(bool(target and self.image.background))
+        live.clear_bg.set_enabled(bool(target and (target.background_cancel or self.image.background)))
         live.background.set_text(background_status(target))
-        current = self.stream.latest_analysis()
-        live.reference.set_enabled(bool(current and current.result.integration.accepted))
         for control in (live.x, live.y, live.clear, panel.pitch):
             control.set_enabled(bool(config or self.cameras.demo))
         if 'bound' in seen and seen.get('bound') is target and seen.get('revision') == (target.revision if target else None):
@@ -398,7 +411,7 @@ class MainView:
         gain.min, gain.max = info.get('min', 0), info.get('max', 30)
         step = info.get('step', 0.1)
         gain.set_label('Gain Index' if st.backend == 'photometrics' else 'Gain')
-        gain.format, gain.precision = ('%d', 0) if step >= 1 else ('%.1f', 1)
+        gain.format, gain.precision = ('%d', 0) if step >= 1 else ('%.2f', 2)
         gain.props['step'] = step
         gain.value = st.gain_value
         gain.update()
@@ -410,7 +423,8 @@ class MainView:
         if st.pixel_format not in formats:
             formats.append(st.pixel_format)
         panel.format.set_options(formats, value=st.pixel_format)
-        readouts = {i: f"{item['speed_name']} | {item['gain_name']} | {item['bit_depth']}-bit"
+        readouts = {i: f"{item.get('port_name') or item['port']} | {item['speed_name']} | "
+                       f"{item['gain_name']} | {item['bit_depth']}-bit"
                     for i, item in enumerate(config.readout_configs)}
         current = next((i for i, item in enumerate(config.readout_configs)
                         if all(item.get(key) == config.readout.get(key)
@@ -542,11 +556,12 @@ class MainView:
             return
         if size and self.authorized and not self.state.manual_size:
             width, height = size
+            # A resize can arrive while the user is typing a new limit.
+            editing = self.settings.width.value != self.state.width
             self.state.width = max(200, min(4000, int(width)))
             self.state.height = max(200, min(4000, int(height)))
-            if self.state.seen.get('width') != self.state.width:
+            if not editing:
                 self.settings.width.value = self.state.width
-            self.state.seen['width'] = self.state.width
 
     def mouse(self, event):
         args, state = event.args, self.state
@@ -608,6 +623,9 @@ class MainView:
             stats = publication.statistics if publication else None
             live.average.set_text(f'AVG {stats.sample_count if stats else 0}/{options.window_size}')
         result = displayed_result(publication) if publication else None
+        self.state.presented_reference = (Reference.measured(result)
+                                          if result and result.integration.accepted else None)
+        live.reference.set_enabled(self.state.presented_reference is not None)
         fields = readouts(result, display.metric, options.gaussian, self.units,
                           self.image.reference, display.overlay_mode)
         for widgets, texts in ((live.names, fields.names), (live.values, fields.values),

@@ -46,6 +46,11 @@ def auto_exposure_notification(
             f"Auto exposure: target not reached at maximum {exposure_text}",
             "warning",
         )
+    if result.status is AutoExposureStatus.RESOLUTION_LIMIT:
+        return (
+            f"Auto exposure: limited by exposure steps, using {exposure_text}{peak_text}",
+            "warning",
+        )
     if result.status is AutoExposureStatus.ITERATION_LIMIT:
         return (
             f"Auto exposure: did not converge; using {exposure_text}",
@@ -324,6 +329,8 @@ def displayed_result(publication: AnalysisSnapshot) -> BeamResult:
 
 
 def background_status(session: CameraSession | None) -> str:
+    if session is not None and session.background_cancel is not None:
+        return 'Bg: Capturing'
     if session is None or session.image.background is None:
         return 'Bg: OFF'
     if session.dark_frame is None:
@@ -396,18 +403,16 @@ def readouts(result: BeamResult | None, metric: str, gaussian: bool, units: Unit
     if reference is None:
         return Readouts(names, values, alignment, '')
 
-    previous = widths(reference, metric)
-    prefix = '1/e² Diameter' if metric == '1/e²' else metric
-    ref_width = f'{prefix} N/A'
-    if previous.valid:
-        ref_width = f'{prefix} {convert(previous.x):.1f}×{convert(previous.y):.1f}'
-        if metric != 'FWHM':
-            ref_width += f'  θ {image_axis_angle_degrees(previous.theta):.1f}°'
-
-    alignment.update(
-        ref_centroid=f'Ref  ({convert(reference.centroid_x):.1f}, {convert(reference.centroid_y):.1f})',
-        ref_width=ref_width, ref_peak=f'Peak {reference.peak_fluence:.0f}',
-    )
+    alignment['ref_centroid'] = f'Ref  ({convert(reference.centroid_x):.1f}, {convert(reference.centroid_y):.1f})'
+    previous = None if reference.manual else widths(reference, metric)
+    if previous is not None:
+        prefix = '1/e² Diameter' if metric == '1/e²' else metric
+        ref_width = f'{prefix} N/A'
+        if previous.valid:
+            ref_width = f'{prefix} {convert(previous.x):.1f}×{convert(previous.y):.1f}'
+            if metric != 'FWHM':
+                ref_width += f'  θ {image_axis_angle_degrees(previous.theta):.1f}°'
+        alignment.update(ref_width=ref_width, ref_peak=f'Peak {reference.peak_fluence:.0f}')
     if not result.integration.accepted:
         return Readouts(names, values, alignment, '')
     dx = convert(result.centroid_x - reference.centroid_x)
@@ -415,7 +420,7 @@ def readouts(result: BeamResult | None, metric: str, gaussian: bool, units: Unit
     alignment.update(dx=f'Δx {dx:+.1f} {label}', dy=f'Δy {dy:+.1f} {label}')
     overlays = dict(position=f'ΔXY {dx:+.1f}, {dy:+.1f} {label}',
                     size='ΔSize N/A', theta='Δθ N/A')
-    if not reference.manual:
+    if previous is not None:
         if current.valid and previous.valid:
             x_name, y_name, pair_name = {
                 'D4σ': ('Maj', 'Min', 'Maj/Min'),

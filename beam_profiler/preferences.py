@@ -73,7 +73,7 @@ class StartupPreferences:
         return replace(self, last_camera=last)
 
     def update_target(self, device: DeviceInfo, active: bool | None) -> 'StartupPreferences':
-        if not self.last_camera or self.last_camera.identity != device.stable_id:
+        if not self.last_camera or not device.matches_identity(self.last_camera.identity):
             return self
         return self.opened(device, active) if active is not None else replace(self, last_camera=None)
 
@@ -83,7 +83,7 @@ def matching_devices(devices, identity: str | None) -> list[DeviceInfo]:
     if not identity:
         return []
     return [device for device in devices
-            if not device.identity_hint and device.stable_id == identity]
+            if not device.identity_hint and device.matches_identity(identity)]
 
 
 def startup_target(preferences: StartupPreferences, devices: list[DeviceInfo],

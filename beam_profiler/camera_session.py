@@ -8,13 +8,14 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 import logging
 from pathlib import Path
+from typing import Literal
 
 from .camera import DeviceInfo, enumerate_all_devices_with_errors, get_camera_class
-from ._camera_base import CameraError, CameraIdentityError, CameraStopError, _stable_camera_id
+from ._camera_base import CameraError, CameraIdentityError, CameraStopError
 from .application_state import CameraSession, DisplayOptions, ImageState, SavedCamera
 from .camera_operations import (
-    apply_connection, camera_log, open_verified, read_camera_configuration,
-    restore_configuration, run_io,
+    OpenSuperseded, apply_connection, camera_log, complete_operation, open_verified,
+    read_camera_configuration, restore_configuration, run_io,
 )
 from .camera_recovery import CameraRecovery
 from .control import Control, Lease
@@ -38,8 +39,7 @@ def same_device(a: DeviceInfo, b: DeviceInfo) -> bool:
         return True
     if a.stable_id and a.stable_id == b.stable_id:
         return True
-    mac = _stable_camera_id(a.backend, '', a.mac)
-    if mac and mac == _stable_camera_id(b.backend, '', b.mac):
+    if a.mac_id and a.mac_id == b.mac_id:
         return True
     # With no stable ID or distinct backend selection key, a second open
     # cannot be proved to target a different physical camera.
@@ -61,6 +61,8 @@ class CameraSessionController:
         self.demo_image = ImageState()
         self.operation_lock = asyncio.Lock()
         self._waiting: list[_Request] = []
+        self.drivers: dict[str, type] | None = None
+        self.initialization_errors: dict[str, str] = {}
         self.devices: list[DeviceInfo] = []
         self.scan_errors: dict[str, str] = {}
         self.sessions: dict[int, CameraSession] = {}
@@ -126,6 +128,11 @@ class CameraSessionController:
         request = _Request(action, session, lease)
         self._waiting.append(request)
         try:
+            # A background frame wait owns the lock but need not delay a
+            # requested stop, switch or release through a long exposure.
+            active = self.active
+            if active and active.background_cancel and self.superseded(active):
+                active.cancel_background()
             await self.operation_lock.acquire()
         finally:
             self._waiting.remove(request)
@@ -139,13 +146,44 @@ class CameraSessionController:
             yield
         finally:
             self.operation_lock.release()
-            if previous is not self.preferences:
-                await self.flush_preferences()
+            try:
+                if (session and action in ('settings', 'reconnect')
+                        and session.desired_active and session.phase == 'Standby'):
+                    await complete_operation(self._finish_pause(session))
+            finally:
+                if previous is not self.preferences:
+                    await self.flush_preferences()
+
+    async def _finish_pause(self, session: CameraSession) -> None:
+        """Let pending commands run first. They can lose their lease or target."""
+        while not self.shutting_down:
+            async with self.operation_lock:
+                if not session.desired_active or session.phase != 'Standby':
+                    return
+                if not self.superseded(session):
+                    await self.resume(session)
+                    return
+
+    async def resume(self, session: CameraSession) -> None:
+        """Restart the paused source unless a stop, switch or release is pending."""
+        if not session.desired_active or self.superseded(session):
+            if self.active is session:
+                self.measurements.select(None)
+            return
+        try:
+            await self._start(session)
+        except Exception as exc:
+            session.desired_active = False
+            if self.active is session:
+                self.measurements.select(None)
+            camera_log(f'Cannot resume {session.identity}: {exc}')
+            raise
 
     async def scan(self) -> None:
-        self.devices, self.scan_errors = await run_io(
-            enumerate_all_devices_with_errors, allow_camera_open=False)
-        for backend, detail in self.scan_errors.items():
+        self.devices, errors = await run_io(
+            enumerate_all_devices_with_errors, allow_camera_open=False, drivers=self.drivers)
+        self.scan_errors = {**self.initialization_errors, **errors}
+        for backend, detail in errors.items():
             camera_log(f'{backend} scan failed: {detail}')
 
     async def refresh(self, *, lease: Lease | None = None) -> None:
@@ -187,7 +225,9 @@ class CameraSessionController:
             await self.refresh()
             device, active = startup_target(self.preferences, self.devices, requested)
             if device is not None:
-                await self.connect(device, start=active, initialize=requested is not None)
+                saved = self.preferences.last_camera if requested is None else None
+                await self.connect(device, start=active, initialize=requested is not None,
+                                   restore_identity=saved.identity if saved else None)
         except Exception as exc:
             self.startup_error = str(exc)
             self.notify(f'Camera startup failed. {exc}', 'negative')
@@ -205,7 +245,7 @@ class CameraSessionController:
     def _validate(self, device: DeviceInfo, current: CameraSession | None = None) -> None:
         if self.demo or device not in self.devices:
             raise CameraError('Camera selection changed. Refresh devices.')
-        if device.stable_id and sum(d.stable_id == device.stable_id for d in self.devices) > 1:
+        if device.stable_id and sum(d.matches_identity(device.stable_id) for d in self.devices) > 1:
             raise CameraIdentityError('Ambiguous camera identity. Refresh devices.')
         owner = self.conflicting_session(device, current)
         if owner is not None:
@@ -214,7 +254,8 @@ class CameraSessionController:
             raise CameraError('Camera already owned or cannot be distinguished from an owned device')
 
     async def connect(self, device: DeviceInfo, *, start: bool = False,
-                      initialize: bool = False, lease: Lease | None = None) -> CameraSession:
+                      initialize: bool = False, lease: Lease | None = None,
+                      restore_identity: str | None = None) -> CameraSession:
         async with self.operation('connect', None, lease):
             self._validate(device)
             if start and self.sessions:
@@ -223,7 +264,8 @@ class CameraSessionController:
             self._next_number += 1
             self.sessions[session.number] = session
             try:
-                await self._open(session, device, initialize=initialize, start=start)
+                await self._open(session, device, initialize=initialize, start=start,
+                                 restore_identity=restore_identity)
             except Exception:
                 if session.manager is None:
                     self.sessions.pop(session.number)
@@ -233,7 +275,9 @@ class CameraSessionController:
             return session
 
     async def _open(self, session: CameraSession, device: DeviceInfo, *,
-                    initialize: bool = False, start: bool = False, recovering: bool = False) -> None:
+                    initialize: bool = False, start: bool = False,
+                    restore_identity: str | None = None,
+                    retry: Literal['automatic', 'manual'] | None = None) -> None:
         """Own even a partially opened handle until close is confirmed."""
         if session.manager is not None:
             raise CameraError('Previous handle has not been released')
@@ -241,30 +285,48 @@ class CameraSessionController:
         session.phase, session.error = 'Opening', ''
 
         def check_intent():
-            if self.releasing(session) or (recovering and start and self.superseded(session)):
-                raise CameraError('Open superseded by a newer request')
+            if (self.shutting_down or (retry is None and self.releasing(session))
+                    or (retry == 'automatic' and self.superseded(session))):
+                raise OpenSuperseded('Open superseded by a newer request')
 
         try:
-            manager = get_camera_class(device.backend)()
+            driver = (get_camera_class(device.backend) if self.drivers is None
+                      else self.drivers[device.backend])
+            manager = driver()
             session.manager = manager
             session.unverified_handle = True
-            actual = await run_io(open_verified, manager, device, initialize)
-            if recovering:
+            # A newly reported serial must not displace the MAC that authorized
+            # this restore. Keep it as the SDK selection key through handle checks.
+            original = session.identity if retry else restore_identity
+            cached_mac = None
+            if (not initialize and not original and device.mac_id in self._cache
+                    and device.stable_id not in self._cache
+                    and matching_devices(self.devices, device.mac_id) == [device]):
+                # A manually reopened camera can now report both identifiers.
+                # Verify its former key before applying the MAC-only cache.
+                cached_mac = original = device.mac_id
+            selection = device
+            if original and original == device.mac_id and original != device.stable_id:
+                selection = replace(device, serial='')
+            actual = await run_io(open_verified, manager, selection, initialize)
+            if selection is not device:
+                device.verify_identity(actual.backend, actual.serial, actual.mac)
+            if retry:
                 # A manual retry may use a PVCAM name to find the candidate.
                 # Only the original verified identity can authorize restoration.
                 session.device.verify_identity(actual.backend, actual.serial, actual.mac)
             identity = actual.stable_id
-            if identity and any(d != device and d.stable_id == identity for d in self.devices):
+            if identity and any(d != device and d.matches_identity(identity) for d in self.devices):
                 raise CameraIdentityError('Ambiguous camera identity. Refresh devices.')
             if self.conflicting_session(actual, session):
                 raise CameraError('Camera is already owned')
             saved = None
             from_cache = False
             if identity and not initialize:
-                if session.config and session.identity == identity:
+                if session.config and actual.matches_identity(session.identity):
                     saved = SavedCamera(session.config, session.image)
                 else:
-                    saved = self._cache.get(identity)
+                    saved = self._cache.get(cached_mac or identity)
                     from_cache = saved is not None
             session.device = actual
             session.unverified_handle = False
@@ -279,7 +341,11 @@ class CameraSessionController:
             check_intent()
             apply_connection(session, config, saved, warnings, from_cache=from_cache)
             session.phase = 'Standby'
-            if start:
+            if start and retry == 'manual':
+                # Stop during an explicit reconnect keeps the verified handle
+                # in standby. A queued release owns its eventual cleanup.
+                await self.resume(session)
+            elif start:
                 await self._start(session)
                 check_intent()
             if device.backend == 'photometrics' and identity:
@@ -289,6 +355,8 @@ class CameraSessionController:
                 # The live session now owns the image state. Retaining the cache
                 # could pin a superseded full-resolution dark frame in memory.
                 self._cache.pop(identity, None)
+                if cached_mac:
+                    self._cache.pop(cached_mac, None)
             else:
                 warnings.append('No verified camera identity. Automatic recovery and cache disabled.')
             for message in warnings:
@@ -333,7 +401,16 @@ class CameraSessionController:
                 if session.manager is None:
                     session.phase, session.error = 'Disconnected', 'Recovery cancelled'
                 else:
+                    retry = session.phase == 'Stop failed'
                     await self._stop_driver(session)
+                    if retry:
+                        # An interrupted single grab may have changed exposure
+                        # before the driver failed to confirm the stop.
+                        session.busy = True
+                        try:
+                            await self.controls.readback(session)
+                        finally:
+                            session.busy = False
             finally:
                 self._remember(self.preferences.update_target(session.device, False))
 
@@ -343,6 +420,7 @@ class CameraSessionController:
             active = session.desired_active
             session.cancel()
             await self._release(session)
+            session.desired_active = active
             try:
                 await self.scan()
                 matches = matching_devices(self.devices, session.identity)
@@ -353,8 +431,9 @@ class CameraSessionController:
                                and d.camera_name == session.device.camera_name]
                 if len(matches) != 1 or not session.identity:
                     raise CameraError('Original identity unavailable. Disconnect and select a camera.')
-                await self._open(session, matches[0], start=active, recovering=True)
+                await self._open(session, matches[0], start=active, retry='manual')
             except Exception as exc:
+                session.desired_active = False
                 if session.manager is None:
                     session.phase, session.error = 'Disconnected', str(exc)
                 raise
@@ -366,6 +445,8 @@ class CameraSessionController:
         session.phase, session.error = 'Starting', ''
         session.stop_required = True
         try:
+            session.manager.expect_frame_format(*session.config.roi[2:],
+                                                session.config.status.pixel_format_value)
             await run_io(session.manager.start_streaming)
             if not session.manager.is_streaming:
                 raise CameraError('Driver did not start acquisition')
@@ -387,6 +468,8 @@ class CameraSessionController:
         session.revision += 1
         try:
             await run_io(session.manager.stop_streaming)
+            if session.manager.stop_error:
+                raise CameraStopError(session.manager.stop_error)
             health = session.manager.get_acquisition_health()
             if health.is_streaming or health.thread_alive:
                 raise CameraStopError('Acquisition has not stopped')
@@ -424,13 +507,13 @@ class CameraSessionController:
         session.phase, session.error = 'Recovering', reason
 
     async def reopen(self, session: CameraSession, device: DeviceInfo) -> None:
-        await self._open(session, device, start=True, recovering=True)
+        await self._open(session, device, start=True, retry='automatic')
 
     async def _disconnect(self, session: CameraSession) -> None:
         session.cancel()
         await self._release(session)
         if session.identity and session.config:
-            if sum(d.stable_id == session.identity for d in self.devices) <= 1:
+            if sum(d.matches_identity(session.identity) for d in self.devices) <= 1:
                 self._cache[session.identity] = SavedCamera(session.config, replace(session.image))
             else:
                 self._cache.pop(session.identity, None)

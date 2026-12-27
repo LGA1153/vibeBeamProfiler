@@ -154,6 +154,34 @@ class TestRenderUpdates(WebTest):
         self.encode.assert_not_called()
         self.assertEqual(self.view.live.title.text, 'Idle')
 
+    async def test_reference_uses_presented_average_while_newer_frame_is_pending(self):
+        self.stream.configure(average=True, adaptive=False)
+        self.publish(10)
+        self.publish(30)
+        await self.render()
+        self.assertEqual(self.view.live.values['peak'].text, '20')
+        newer = self.publish(80)
+        self.assertEqual(newer.statistics.peak_fluence, 40)
+        await self.click(self.browser, 'Set Ref')
+        self.assertEqual(self.session.image.reference.peak_fluence, 20)
+        await self.render()
+        self.assertEqual(self.view.live.alignment['ref_peak'].text, 'Peak 20')
+        self.assertEqual(self.view.live.values['peak'].text, '40')
+
+    async def test_reference_cannot_use_an_unpresented_configuration(self):
+        self.stream.configure(adaptive=False)
+        self.publish(35)
+        await self.render()
+        self.stream.configure(threshold=15)
+        self.publish(25)
+        await self.click(self.browser, 'Set Ref')
+        self.assertIsNone(self.session.image.reference)
+        self.assertFalse(self.view.live.reference.enabled)
+        await self.render()
+        self.assertTrue(self.view.live.reference.enabled)
+        await self.click(self.browser, 'Set Ref')
+        self.assertEqual(self.session.image.reference.peak_fluence, 25)
+
     async def test_plot_timer_rechecks_a_late_frame_without_inflating_fps(self):
         timer = self.view.plot_timer
         self.assertEqual(timer.interval, .05)

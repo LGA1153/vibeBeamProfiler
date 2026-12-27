@@ -28,6 +28,39 @@ def marker_positions(axis, name):
 
 
 class TestRawPlots(unittest.TestCase):
+    def test_nonfinite_pixels_cannot_invalidate_peak_saturation_or_svg(self):
+        for adaptive in (True, False):
+            for invalid in (np.nan, np.inf, -np.inf):
+                with self.subTest(adaptive=adaptive, invalid=invalid):
+                    pixels = np.zeros((32, 32), dtype=np.float32)
+                    pixels[14:19, 14:19] = 120
+                    pixels[16, 16] = invalid
+                    pixels[16, 15] = pixels[16, 17] = 255
+                    pixels.flags.writeable = False
+                    result = analyze_snapshot(FrameSnapshot(pixels, {}, 1, 1, 0.0),
+                                              AnalysisSettings(adaptive=adaptive))
+                    self.assertEqual(result.peak_fluence, 255)
+                    self.assertEqual(result.saturated_pixel_count, 2)
+                    self.assertEqual(result.total_power, 22 * 120 + 2 * 255)
+                    self.assertIs(result.frame, pixels)
+                    self.assertFalse(np.isfinite(pixels[16, 16]))
+                    for svg in render_plots(result, Units()):
+                        ElementTree.fromstring(svg)
+                        self.assertNotRegex(svg.lower(), r'\b(?:nan|inf)\b')
+
+    def test_invalid_only_inputs_do_not_break_raw_plot_axes(self):
+        for invalid in (np.nan, np.inf, -np.inf, -1.0):
+            with self.subTest(invalid=invalid):
+                pixels = np.full((6, 8), invalid, dtype=np.float32)
+                counts, edges = histogram(pixels)
+                self.assertGreater(edges[-1], 0)
+                self.assertTrue(np.isfinite(counts).all())
+                profiles, chart = panels(analyze(pixels))
+                self.assertEqual(marker_positions(chart, 'peak'), [44.0])
+                for polyline in profiles.findall('{*}g/{*}polyline'):
+                    coordinates = np.array([p.split(',') for p in polyline.get('points').split()], float)
+                    self.assertTrue(np.isfinite(coordinates).all())
+
     def check_bins(self, pixels, limit):
         expected, edges = np.histogram(pixels, bins=64, range=(0, limit))
         counts, actual_edges = histogram(pixels)

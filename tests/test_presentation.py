@@ -75,6 +75,8 @@ class TestReadouts(unittest.TestCase):
             self.assertEqual(fields.overlay, expected)
             self.assertEqual(fields.alignment['dx'], 'Δx +8.0 px')
             self.assertEqual(fields.alignment['dtheta'], '')
+            self.assertEqual(fields.alignment['ref_width'], '')
+            self.assertEqual(fields.alignment['ref_peak'], '')
 
     def test_averaging_retains_current_frame_warnings_and_raw_data(self):
         values = RollingBeamStatistics(4)

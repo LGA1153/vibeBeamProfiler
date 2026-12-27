@@ -5,12 +5,13 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
 import numpy as np
 
 from beam_profiler._camera_base import CameraError, CameraStopError
 from beam_profiler.application_state import Reference
+from beam_profiler.auto_exposure import AutoExposureStatus
 from beam_profiler.camera_session import CameraSessionController
 from beam_profiler.preferences import StartupPreferences
 from tests.fake_camera import FakeBus, Gate
@@ -40,7 +41,7 @@ class SessionTest(unittest.IsolatedAsyncioTestCase):
         x, y, w, h = session.config.roi
         session.manager.capture_dark_frame = Mock(return_value=np.full((h, w), value))
         self.assertTrue(await self.controls.capture_background(session))
-        session.manager.capture_dark_frame.assert_called_once_with(10)
+        session.manager.capture_dark_frame.assert_called_once_with(10, cancel=ANY)
 
 
 class TestSingleCamera(SessionTest):
@@ -113,6 +114,104 @@ class TestSingleCamera(SessionTest):
         self.assertEqual(s.config.status.gain_value, 0.0)
         self.assertEqual(s.image.reference, Reference(10, 10))
         self.assertTrue(s.manager.is_streaming)
+
+    async def test_exposure_and_gain_start_with_only_new_frames(self):
+        s = await self.cameras.connect(self.a, start=True)
+        self.stream.configure(average=True)
+
+        def publish(peak):
+            pixels = np.zeros((48, 64), np.float32)
+            pixels[18:24, 25:31] = peak
+            s.manager._publish_frame(pixels, {})
+
+        for write, value in ((self.controls.set_exposure, 10000), (self.controls.set_gain, 2)):
+            with self.subTest(setting=write.__name__):
+                publish(40)
+                self.assertTrue(self.stream.analysis.process_next())
+                # An unprocessed frame may already be waiting in the driver.
+                publish(50)
+                generation = s.manager.frame_progress[0]
+                await write(s, value)
+                self.assertGreater(s.manager.frame_progress[0], generation)
+                self.assertFalse(self.stream.analysis.process_next())
+                self.assertIsNone(self.stream.latest_analysis())
+                publish(100)
+                self.assertTrue(self.stream.analysis.process_next())
+                avg = self.stream.latest_analysis().statistics
+                self.assertEqual((avg.sample_count, avg.peak_fluence), (1, 100))
+
+    async def test_stop_retry_after_failed_single_grab_verifies_changed_exposure(self):
+        s = await self.cameras.connect(self.a, start=True)
+        await self.capture(s)
+
+        def failed_adjustment():
+            s.manager.exposure = 14000
+            s.manager._stop_error = 'single grab stop failed'
+            raise CameraStopError(s.manager.stop_error)
+
+        s.manager.auto_exposure = failed_adjustment
+        with self.assertRaises(CameraStopError):
+            await self.controls.auto_expose(s)
+        self.assertEqual(s.phase, 'Stop failed')
+        s.manager.stop_streaming = Mock(side_effect=lambda: setattr(s.manager, '_stop_error', None))
+        await self.cameras.stop(s)
+        self.assertEqual(s.phase, 'Standby')
+        self.assertEqual(s.config.status.exposure_us, 14000)
+        self.assertIn('exposure change', s.image.stale_reasons)
+        self.assertIsNone(self.stream.analysis_job())
+
+    async def test_no_automatic_rollback_write_before_single_grab_stop_is_confirmed(self):
+        session = await self.cameras.connect(self.a, start=True)
+        camera = session.manager
+        camera._get_auto_exposure_max_value = lambda: 255
+
+        def grab(**kwargs):
+            if camera.exposure == 5000:
+                return np.full((48, 64), 100, np.float32)
+            camera._stop_error = 'Single grab could not stop'
+            raise CameraStopError(camera.stop_error)
+
+        camera._grab_single_frame = grab
+        self.addCleanup(setattr, camera, '_stop_error', None)
+        with self.assertRaises(CameraStopError):
+            await self.controls.auto_expose(session)
+        self.assertEqual(self.bus.events.count(('A', 'exposure')), 1)
+        self.assertFalse(camera.is_streaming)
+        self.assertTrue(session.stop_required)
+
+    async def test_failed_auto_rollback_reports_actual_readback(self):
+        session = await self.cameras.connect(self.a, start=True)
+        camera = session.manager
+        camera._get_auto_exposure_max_value = lambda: 255
+        camera._grab_single_frame = Mock(return_value=np.full((48, 64), 100, np.float32))
+
+        def write(exposure):
+            if exposure == 5000:
+                raise CameraError('Rollback rejected')
+            camera.exposure = exposure
+            raise CameraError('Readback failed after write')
+
+        camera.set_exposure = write
+        result = await self.controls.auto_expose(session)
+        self.assertEqual(result.status, AutoExposureStatus.EXPOSURE_WRITE_FAILED)
+        self.assertNotEqual(camera.exposure, 5000)
+        self.assertEqual(result.exposure_us, session.config.status.exposure_us)
+        self.assertEqual(result.exposure_us, camera.exposure)
+        self.assertIn('Rollback rejected', result.detail)
+
+    async def test_stop_retry_requires_readback_before_start(self):
+        s = await self.cameras.connect(self.a, start=True)
+        self.bus.failures.add(('A', 'stop'))
+        with self.assertRaises(CameraStopError):
+            await self.controls.set_exposure(s, 7000)
+        self.assertNotIn(('A', 'exposure'), self.bus.events)
+        self.bus.failures = {('A', 'read')}
+        with self.assertRaisesRegex(CameraError, 'readback'):
+            await self.cameras.stop(s)
+        self.assertEqual(s.phase, 'Readback failed')
+        with self.assertRaises(CameraError):
+            await self.cameras.start(s)
+        self.assertFalse(self.bus.streaming)
 
     async def test_readback_failure_keeps_a_releasable_non_analyzing_handle(self):
         s = await self.cameras.connect(self.a, start=True)
@@ -205,7 +304,7 @@ class TestSingleCamera(SessionTest):
         s = await self.cameras.connect(self.a, start=True)
         for action in ('clear', 'settings', 'disconnect'):
             gate = Gate()
-            def capture(count):
+            def capture(count, *, cancel):
                 gate.wait()
                 return np.ones((48, 64))
             s.manager.capture_dark_frame = capture

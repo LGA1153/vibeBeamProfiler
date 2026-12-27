@@ -173,8 +173,7 @@ class Settings:
                                                 max=MAX_AVERAGE_WINDOW_SIZE, format='%d').classes('w-20')
                         self.window.on('blur', on('window'))
                         ui.button('Reset', icon='restart_alt', on_click=on('reset_average')).props('flat dense')
-        self.hardware = [self.gain, self.save, self.load, *self.roi, self.set_roi, self.reset_roi,
-                         self.readout]
+        self.hardware = [self.gain, *self.roi, self.set_roi, self.reset_roi, self.readout]
 
 
 class BeamImage(ui.element, component='beam_image.js'):
@@ -285,7 +284,8 @@ class LiveWidgets:
                     self.x, self.y = [ui.number(name, min=0, format='%.0f').classes('w-16')
                                       for name in ('X', 'Y')]
                     for coordinate in (self.x, self.y):
-                        coordinate.on('update:model-value', on('manual_target'))
+                        # Include the number input's rounding and clamping on blur.
+                        coordinate.on_value_change(on('manual_target'))
                 ui.separator()
                 with ui.element('div').classes('w-full beam-camera-background').style(
                     'display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); '
