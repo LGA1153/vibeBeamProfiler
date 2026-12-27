@@ -9,14 +9,15 @@ import threading
 import time
 
 from ._camera_base import (
-    BaseCamera, CameraError, CameraIdentityError, CameraNotAvailable, CameraStatus,
+    CameraError, CameraIdentityError, CameraNotAvailable, CameraStatus,
     CameraStopError, register_backend,
 )
 from ._mvs_grab import GrabSettings
+from ._genicam_binning import GenICamCamera, integer_factors
 from ._gentl_discovery import Producers, SEARCH_PATH
 
 
-class GenTLCamera(BaseCamera):
+class GenTLCamera(GenICamCamera):
     _transport: Producers | None = None
     scan_warning = ''
     explicit_producer = False
@@ -161,6 +162,8 @@ class GenTLCamera(BaseCamera):
             controls.add('gain')
         if writable('Width') and writable('Height'):
             controls.add('roi')
+            if writable('BinningHorizontal') and writable('BinningVertical'):
+                controls.add('binning')
         if writable('PixelFormat'):
             controls.add('format')
         self.controls = frozenset(controls)
@@ -221,6 +224,23 @@ class GenTLCamera(BaseCamera):
     def get_pixel_pitch_um(self):
         return self._read('SensorPixelWidth'), self._read('SensorPixelHeight')
 
+    def _sampling_factor(self, name):
+        return int(str(self._read(name, 1)).removeprefix(name))
+
+    def _binning_axis(self, name):
+        from genicam import genapi
+        node = self._node(name)
+        if node is None or not genapi.is_writable(node):
+            return {}, None
+        if isinstance(node.value, int):
+            return integer_factors(node.min, node.max, node.inc), self._set
+        values = {}
+        for symbol in node.symbolics:
+            suffix = symbol.removeprefix(name)
+            if suffix.isdecimal() and int(suffix) > 0:
+                values[int(suffix)] = symbol
+        return values, self._set
+
     def set_roi(self, x, y, width, height):
         def write(name, value):
             node = self._node(name)
@@ -247,12 +267,6 @@ class GenTLCamera(BaseCamera):
         if not self._opened:
             return CameraStatus(backend='gentl')
 
-        def factors(prefix):
-            def factor(axis):
-                name = prefix + axis
-                return int(str(self._read(name, 1)).removeprefix(name))
-            return factor('Horizontal'), factor('Vertical')
-
         self._update_controls()
         fmt = self.get_pixel_format()
         exposure, gain = self.get_exposure(), self.get_gain()
@@ -265,7 +279,7 @@ class GenTLCamera(BaseCamera):
             exposure_us=exposure or 0., gain_db=gain or 0., exposure_known=exposure is not None,
             gain_known=gain is not None, frame_rate=self._read('ResultingFrameRate', 0.),
             acquisition_mode=self._read('AcquisitionMode', ''), trigger_mode=self._read('TriggerMode', ''),
-            binning=factors('Binning'), decimation=factors('Decimation'),
+            binning=self.get_binning(), decimation=self.get_decimation(),
             reverse=(self._read('ReverseX', False), self._read('ReverseY', False)),
             is_connected=True, is_streaming=self.is_streaming)
 

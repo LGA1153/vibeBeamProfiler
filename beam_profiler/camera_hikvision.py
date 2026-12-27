@@ -29,9 +29,10 @@ from ipaddress import IPv4Address
 
 import numpy as np
 
-from ._camera_base import (BaseCamera, DeviceInfo, CameraStatus,
+from ._camera_base import (DeviceInfo, CameraStatus,
                            CameraError, CameraIdentityError, CameraNotAvailable, CameraStopError,
                            register_backend)
+from ._genicam_binning import GenICamCamera, integer_factors
 from ._mvs_grab import GrabSettings
 from .utils import (
     PIXEL_TYPE_MONO8_SIGNED,
@@ -163,9 +164,10 @@ def _mvs_device_info(index: int, info) -> DeviceInfo:
     return entry
 
 
-class HikvisionCamera(BaseCamera):
+class HikvisionCamera(GenICamCamera):
     """Manages a single Hikvision camera for beam profiling."""
 
+    controls = GenICamCamera.controls | {'binning'}
     _grab_settings: GrabSettings | None = None
 
     def __init__(self):
@@ -482,6 +484,29 @@ class HikvisionCamera(BaseCamera):
         # SFNC PixelSize is bits per pixel. Only these two nodes report pitch.
         return self.get_float_param("SensorPixelWidth"), self.get_float_param("SensorPixelHeight")
 
+    @staticmethod
+    def _enum_factor(name: str, symbolic: str, value: int) -> int:
+        suffix = symbolic.removeprefix(name)
+        return int(suffix) if suffix.isdecimal() else value
+
+    def _binning_axis(self, name):
+        access = ctypes.c_int()
+        query = getattr(self._cam, 'MV_XML_GetNodeAccessMode', None)
+        if query and (query(name, access) != 0 or access.value != 4):  # AM_RW
+            return {}, None
+        node = self.get_enum_param(name)
+        if node is not None:
+            values = {}
+            for code in node['supported']:
+                factor = self._enum_factor(name, self._get_enum_symbolic(name, code), code)
+                if factor > 0:
+                    values[factor] = code
+            return values, self.set_enum_param
+        limits = self.get_int_param_range(name)
+        if not limits:
+            return {}, None
+        return integer_factors(limits['min'], limits['max'], limits['inc']), self.set_int_param
+
     def _sampling_factor(self, name: str) -> int:
         """MVS exposes binning and decimation as enum or integer nodes."""
         node = self.get_enum_param(name)
@@ -491,8 +516,7 @@ class HikvisionCamera(BaseCamera):
                 self._check_missing_node(name)
                 return 1
         else:
-            suffix = node["symbolic"].removeprefix(name)
-            value = int(suffix) if suffix.isdecimal() else node["value"]
+            value = self._enum_factor(name, node["symbolic"], node["value"])
         if value < 1:
             raise CameraError(f"Invalid {name} readback: {value}")
         return value
@@ -544,8 +568,8 @@ class HikvisionCamera(BaseCamera):
 
         # Sensor
         s.sensor_width, s.sensor_height = self.get_sensor_size()
-        s.binning = self._sampling_factor("BinningHorizontal"), self._sampling_factor("BinningVertical")
-        s.decimation = self._sampling_factor("DecimationHorizontal"), self._sampling_factor("DecimationVertical")
+        s.binning = self.get_binning()
+        s.decimation = self.get_decimation()
         s.reverse = self._axis_reversed("ReverseX"), self._axis_reversed("ReverseY")
 
         # ROI

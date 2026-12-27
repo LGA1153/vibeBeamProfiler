@@ -101,7 +101,9 @@ class Toolbar:
                     self.retry = ui.button(icon='sync', color=None, on_click=on('reconnect')).props('flat dense')
                     self.retry.tooltip('Reconnect selected camera')
                     self.disconnect = ui.button('Disconnect', color=None, on_click=on('disconnect')).props('flat')
+                    self.disconnect.tooltip('Release this camera and clear its startup record.')
                     self.release = ui.button('Disconnect All', color=None, on_click=on('disconnect_all')).props('flat')
+                    self.release.tooltip('Release all cameras and start idle next time.')
             self.status = ui.badge('Demo' if demo else 'Idle', color='blue-grey-8')
             self.quick = ui.button('Quick Save', icon='photo_camera', color='white').props('text-color=primary')
             self.quick.tooltip('Save the displayed beam and results to runtime/captures')
@@ -124,30 +126,31 @@ class Settings:
         with self.panel:
             with ui.tabs() as tabs:
                 camera_tab = ui.tab('Camera')
-                roi_tab = ui.tab('ROI')
                 display_tab = ui.tab('Display')
                 analysis_tab = ui.tab('Analysis')
                 quick_tab = ui.tab('Quick Save')
             with ui.tab_panels(tabs, value=camera_tab).classes('w-full'):
-                with ui.tab_panel(camera_tab), ui.row().classes('items-center gap-3'):
-                    self.format = ui.select([], label='Pixel fmt').classes('w-36')
-                    self.format.on('update:model-value', on('pixel_format'))
-                    self.readout = ui.select({}, label='Readout').classes('w-64')
-                    self.readout.on('update:model-value', on('readout'))
-                    self.gain = ui.number('Gain', format='%.1f').classes('w-28')
-                    self.gain.on('blur', on('gain'))
-                    self.exposure_range = ui.label('').classes('text-grey text-caption')
-                    self.restore = ui.checkbox('Restore last camera at startup',
-                                               value=cameras.preferences.restore_last_camera)
-                    self.restore.set_enabled(not cameras.demo)
-                    self.restore.on_value_change(on('restore'))
-                with ui.tab_panel(roi_tab), ui.row().classes('items-center gap-2'):
-                    self.roi = [ui.number(name, min=0, format='%d').classes('w-20')
-                                for name in ('CX (px)', 'CY (px)', 'W (px)', 'H (px)')]
-                    ui.label('(center)').classes('text-caption text-grey')
-                    self.set_roi = ui.button('Set ROI', on_click=on('set_roi'))
-                    self.reset_roi = ui.button('Full', on_click=on('reset_roi'))
-                    self.sensor = ui.label('').classes('text-grey text-caption')
+                with ui.tab_panel(camera_tab):
+                    with ui.row().classes('items-center gap-3'):
+                        self.format = ui.select([], label='Pixel fmt').classes('w-36')
+                        self.format.on('update:model-value', on('pixel_format'))
+                        self.readout = ui.select({}, label='Readout').classes('w-64')
+                        self.readout.on('update:model-value', on('readout'))
+                        self.gain = ui.number('Gain', format='%.1f').classes('w-28')
+                        self.gain.on('blur', on('gain'))
+                        self.exposure_range = ui.label('').classes('text-grey text-caption')
+                    with ui.row().classes('items-center gap-3'):
+                        self.binning = ui.select({}, label='Binning').classes('w-36')
+                        self.binning.tooltip('Changing hardware binning restores the full frame and '
+                                             'clears the background and alignment reference.')
+                        self.binning.on('update:model-value', on('binning'))
+                        self.roi = [ui.number(name, min=0, format='%d').classes('w-20')
+                                    for name in ('CX (px)', 'CY (px)', 'W (px)', 'H (px)')]
+                        ui.label('(center)').classes('text-caption text-grey')
+                        self.set_roi = ui.button('Set ROI', on_click=on('set_roi'))
+                        self.reset_roi = ui.button('Full', on_click=on('reset_roi'))
+                        self.reset_roi.tooltip('Use the full frame at the current binning.')
+                        self.sensor = ui.label('').classes('text-grey text-caption')
                 with ui.tab_panel(display_tab), ui.row().classes('items-center gap-3'):
                     ui.label('Colormap:')
                     self.cmap = ui.select(COLORMAPS, value=display.cmap).classes('w-28')
@@ -228,7 +231,7 @@ class Settings:
                                 self.capture_options[key] = box
                     ui.label('If live Gauss is off, Quick Save fits the single frame on demand. '
                              'Raw data always includes the entire camera ROI.').classes('text-caption text-grey')
-        self.hardware = [self.gain, *self.roi, self.set_roi, self.reset_roi, self.readout]
+        self.hardware = [self.gain, self.binning, *self.roi, self.set_roi, self.reset_roi, self.readout]
 
 
 class FrameLabel(ui.element):

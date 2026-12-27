@@ -189,6 +189,35 @@ class TestPhotometricsAcquisition(unittest.TestCase):
         region.sbin, region.shape = 4, (512, 1024)
         self.assertIsNone(read_camera_configuration(self.camera).sampling_factor)
 
+    def test_square_binning_uses_pvcam_pairs_and_resets_a_crop_to_the_new_grid(self):
+        self.camera.open()
+        self.handle.binnings = [(1, 1), (2, 2), (4, 1), (1, 4)]
+        self.assertEqual(read_camera_configuration(self.camera).binning_factors, (1, 2))
+        with self.assertRaisesRegex(CameraError, 'Unsupported'):
+            self.camera.set_binning(4)
+
+        def region(x, y, w, h, bx, by):
+            self.handle.rois = [SimpleNamespace(s1=x, p1=y, shape=(w // bx, h // by), sbin=bx, pbin=by)]
+
+        def change(handle, pair):
+            roi = handle.rois[0]
+            region(roi.s1, roi.p1, roi.shape[0] * roi.sbin, roi.shape[1] * roi.pbin, *pair)
+
+        self.handle.reset_rois = lambda: region(0, 0, 2048, 2048, 1, 1)
+        self.handle.set_roi = lambda *bounds: region(*bounds, *self.camera.get_binning())
+        region(64, 48, 128, 64, 1, 1)
+        with patch.object(PhotometricsHandle, 'binning', property(fset=change), create=True):
+            self.camera.set_binning(2)
+            config = read_camera_configuration(self.camera)
+            self.assertEqual(config.status.binning, (2, 2))
+            self.assertEqual(config.roi, (0, 0, 1024, 1024))
+            self.assertEqual(self.camera.set_roi(8, 4, 16, 12), (8, 4, 16, 12))
+            self.assertEqual(self.handle.rois[0].s1, 16)
+            self.handle.binnings = None
+            self.assertEqual(self.camera.get_supported_binning(), (1, 2, 4))
+            self.camera.set_binning(1)
+            self.assertEqual(read_camera_configuration(self.camera).roi, (0, 0, 2048, 2048))
+
     def test_binned_roi_origin_size_and_sensor_extent_share_the_output_grid(self):
         self.camera.open()
         self.handle.sensor_size = (2050, 1024)

@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from .camera_session import CameraSessionController
 
 
-_WriteKind = Literal['exposure', 'gain', 'format', 'readout', 'roi', 'auto_exposure']
+_WriteKind = Literal['exposure', 'gain', 'format', 'readout', 'roi', 'binning', 'auto_exposure']
 
 
 def _auto_expose(manager: BaseCamera, *, cancel: threading.Event):
@@ -105,6 +105,16 @@ class CameraControls:
     async def reset_roi(self, session, *, lease=None):
         _, config = await self._write(session, lambda cam: cam.reset_roi(), kind='roi', lease=lease)
         return config.roi
+
+    async def set_binning(self, session, factor, *, lease=None):
+        self.cameras._check(lease)
+        if type(factor) is not int or not session.config or factor not in session.config.binning_factors:
+            raise ValueError('Select a supported binning factor')
+        if session.config.status.binning == (factor, factor):
+            return
+        _, config = await self._write(session, lambda cam: cam.set_binning(factor), kind='binning', lease=lease)
+        if config.status.binning != (factor, factor) or config.roi != (0, 0, *config.sensor_size):
+            raise CameraError(f'Actual binning {config.status.binning}, ROI {config.roi}')
 
     async def set_pixel_format(self, session, value, *, lease=None):
         if session.device.backend == 'photometrics':

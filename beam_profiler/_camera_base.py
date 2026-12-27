@@ -690,6 +690,55 @@ class BaseCamera:
 
     # ---- ROI --------------------------------------------------------
 
+    def get_supported_binning(self) -> tuple[int, ...]:
+        """Writable square hardware binning factors for the current mode."""
+        return ()
+
+    def get_binning(self) -> tuple[int, int]:
+        """Current horizontal and vertical factors."""
+        return (1, 1)
+
+    def get_decimation(self) -> tuple[int, int]:
+        return (1, 1)
+
+    def _write_binning(self, factors: tuple[int, int]) -> None:
+        raise CameraError("Binning is not supported")
+
+    def set_binning(self, factor: int) -> None:
+        """Switch to a full frame on the new grid, while acquisition is stopped."""
+        self._check_start_allowed()
+        if not self.is_open or self.is_streaming or self._thread is not None:
+            raise CameraError("Binning requires an open, stopped camera")
+        if (type(factor) is not int or factor < 1 or 'binning' not in self.controls
+                or self.get_decimation() != (1, 1) or factor not in self.get_supported_binning()):
+            raise CameraError(f"Unsupported binning factor: {factor}")
+        previous = self.get_binning()
+        target = (factor, factor)
+        if previous == target:
+            return
+        roi = self.get_roi()
+        try:
+            self._write_binning(target)
+            full = self.reset_roi()
+            actual = self.get_binning()
+            if actual != target:
+                raise CameraError(f"Binning readback mismatch: requested {target}, got {actual}")
+            if full != (0, 0, *self.get_sensor_size()):
+                raise CameraError(f"Full ROI readback mismatch after binning: {full}")
+        except Exception as exc:
+            # An axis may be coupled to the other one, or only the first write
+            # may have succeeded. Restore the old grid before its coordinates.
+            try:
+                if self.get_binning() != previous:
+                    self._write_binning(previous)
+                if self.get_binning() != previous:
+                    raise CameraError("Cannot restore previous binning")
+                if self.get_roi() != roi:
+                    self.set_roi(roi['offset_x'], roi['offset_y'], roi['width'], roi['height'])
+            except Exception as rollback:
+                raise CameraError(f"{exc}. Binning rollback failed: {rollback}") from exc
+            raise
+
     def get_roi(self) -> dict:
         """Return current ROI {width, height, offset_x, offset_y}."""
         raise NotImplementedError

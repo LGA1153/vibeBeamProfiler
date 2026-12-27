@@ -66,6 +66,7 @@ _POLL_SLICE_MS = 250
 class PhotometricsCamera(BaseCamera):
     """Manages a single Teledyne Photometrics camera for beam profiling."""
 
+    controls = BaseCamera.controls | {'binning'}
     _identity_cache: dict[str, tuple[str, str, str, str]] = {}
     _exposure_unit_us = 1000  # Default for cameras without PARAM_EXP_RES
     _sequence_cleanup: Literal['abort', 'finish'] | None = None
@@ -708,7 +709,21 @@ class PhotometricsCamera(BaseCamera):
     # ROI
     # ==================================================================
 
-    def _binning(self) -> tuple[int, int]:
+    def get_supported_binning(self) -> tuple[int, ...]:
+        if not self.is_open:
+            return ()
+        pairs = getattr(self._cam, 'binnings', ())
+        if pairs is None:
+            # PyVCAM uses None for arbitrary integer binning.
+            pairs = ((1, 1), (2, 2), (4, 4))
+        limit = min(self._cam.sensor_size)
+        return tuple(sorted({int(x) for x, y in pairs if x == y and 0 < x <= limit}))
+
+    def _write_binning(self, factors):
+        self._require_idle()
+        self._cam.binning = factors
+
+    def get_binning(self) -> tuple[int, int]:
         regions = self._cam.rois
         if len(regions) != 1:
             raise CameraError("PVCAM requires a single ROI")
@@ -722,7 +737,7 @@ class PhotometricsCamera(BaseCamera):
         if self._cam is None or not self._opened:
             return {"width": 0, "height": 0, "offset_x": 0, "offset_y": 0}
         try:
-            bx, by = self._binning()
+            bx, by = self.get_binning()
             roi = self._cam.rois[0]  # type: ignore
             # PyVCAM bins shape but leaves s1 and p1 in native pixels.
             if roi.s1 % bx or roi.p1 % by:
@@ -758,18 +773,18 @@ class PhotometricsCamera(BaseCamera):
         x, y, width, height = map(int, target)
         if x < 0 or y < 0 or width < 1 or height < 1 or x + width > sw or y + height > sh:
             raise CameraError(f"Invalid ROI {target} for sensor {sw}x{sh}")
-        bx, by = self._binning()
+        bx, by = self.get_binning()
         try:
             self._cam.reset_rois()  # type: ignore
             # reset_rois restores the default region, which can have different
             # binning from a crop. set_roi takes native sensor coordinates.
-            if self._binning() != (bx, by):
+            if self.get_binning() != (bx, by):
                 self._cam.binning = (bx, by)
             if requested is not None or (sw * bx, sh * by) != tuple(self._cam.sensor_size):
                 self._cam.set_roi(x * bx, y * by, width * bx, height * by)
         except Exception as exc:
             raise CameraError(f"PVCAM ROI change failed: {exc}") from exc
-        if self._binning() != (bx, by):
+        if self.get_binning() != (bx, by):
             raise CameraError("PVCAM binning changed during ROI update")
         roi = self.get_roi()
         actual = roi["offset_x"], roi["offset_y"], roi["width"], roi["height"]
@@ -791,7 +806,7 @@ class PhotometricsCamera(BaseCamera):
             return (0, 0)
         try:
             sz = self._cam.sensor_size  # type: ignore
-            bx, by = self._binning()
+            bx, by = self.get_binning()
             return int(sz[0]) // bx, int(sz[1]) // by
         except CameraError:
             raise
@@ -968,7 +983,7 @@ class PhotometricsCamera(BaseCamera):
         s.offset_x = roi["offset_x"]
         s.offset_y = roi["offset_y"]
         if s.width and s.height:
-            s.binning = self._binning()
+            s.binning = self.get_binning()
 
         # Pixel format
         s.bit_depth = self.get_bit_depth()

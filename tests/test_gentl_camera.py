@@ -78,6 +78,32 @@ class TestGenTL(unittest.TestCase):
         values.update(options)
         return SimpleNamespace(**values)
 
+    def test_binning_uses_writable_genapi_symbols_and_integer_steps(self):
+        camera = GenTLCamera()
+        camera._opened = True
+        nodes = SimpleNamespace(
+            BinningHorizontal=SimpleNamespace(value='BinningHorizontal1',
+                                             symbolics=['BinningHorizontal1', 'BinningHorizontal2',
+                                                        'BinningHorizontal3']),
+            BinningVertical=SimpleNamespace(value=1, min=1, max=7, inc=2),
+            Width=SimpleNamespace(value=60), Height=SimpleNamespace(value=48))
+        camera._remote = SimpleNamespace(node_map=nodes)
+        camera.reset_roi = Mock(return_value=(0, 0, 20, 16))
+        camera.get_sensor_size = Mock(return_value=(20, 16))
+        with patch('genicam.genapi.is_available', return_value=True), \
+                patch('genicam.genapi.is_writable', return_value=True) as writable:
+            camera._update_controls()
+            self.assertIn('binning', camera.controls)
+            self.assertEqual(camera.get_supported_binning(), (1, 3))
+            camera.set_binning(3)
+            self.assertEqual(nodes.BinningHorizontal.value, 'BinningHorizontal3')
+            self.assertEqual(nodes.BinningVertical.value, 3)
+            camera.reset_roi.assert_called_once()
+            writable.side_effect = lambda node: node is not nodes.BinningVertical
+            camera._update_controls()
+            self.assertNotIn('binning', camera.controls)
+            self.assertEqual(camera.get_supported_binning(), ())
+
     def decode(self, buf):
         return self.t.decode_buffer(buf, (buf.width, buf.height, buf.pixel_format))
 

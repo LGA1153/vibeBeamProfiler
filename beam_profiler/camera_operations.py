@@ -121,9 +121,15 @@ def read_camera_configuration(manager: BaseCamera, *,
                 or readout.get('gain_index') not in (None, status.gain_index)
                 or gain_info.get('value') not in (None, status.gain_index)):
             raise CameraError('Inconsistent PVCAM gain index readback')
+    factors = ()
+    if 'binning' in manager.controls and status.decimation == (1, 1):
+        try:
+            factors = manager.get_supported_binning()
+        except Exception:
+            logging.getLogger(__name__).debug('Binning options unavailable', exc_info=True)
     return CameraConfiguration(
         status, tuple(manager.get_supported_pixel_formats()), modes, readout,
-        manager.get_exposure_limits(), gain_info,
+        manager.get_exposure_limits(), gain_info, factors,
     )
 
 
@@ -166,11 +172,28 @@ def restore_configuration(manager: BaseCamera, saved: CameraConfiguration) -> di
         except Exception as exc:
             failures[name] = str(exc) or type(exc).__name__
 
+    def restore_binning():
+        # An unchanged grid can still be used if the nodes are now read-only.
+        if manager.get_decimation() != status.decimation:
+            raise CameraError('Decimation changed')
+        if manager.get_binning() == status.binning:
+            return
+        bx, by = status.binning
+        if bx != by or bx not in saved.binning_factors:
+            raise CameraError('Previous binning is unavailable')
+        manager.set_binning(bx)
+        if manager.get_binning() != status.binning:
+            raise CameraError('Binning readback mismatch')
+
     if readout:
         attempt('readout', set_readout, manager, readout)
     if status.backend != 'photometrics' and 'format' in manager.controls:
         attempt('pixel format', manager.set_pixel_format, status.pixel_format)
-    if 'roi' in manager.controls:
+    if saved.binning_factors or 'binning' in manager.controls:
+        attempt('binning', restore_binning)
+    if 'binning' in failures:
+        failures['ROI'] = 'Skipped because binning could not be restored'
+    elif 'roi' in manager.controls:
         attempt('ROI', manager.set_roi, *saved.roi)
     if status.exposure_known and 'exposure' in manager.controls:
         attempt('exposure (us)', manager.set_exposure, status.exposure_us)

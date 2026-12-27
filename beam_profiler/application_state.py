@@ -52,6 +52,7 @@ class CameraConfiguration:
     readout: dict
     exposure_limits: tuple[float, float]
     gain_info: dict
+    binning_factors: tuple[int, ...] = ()
 
     @property
     def roi(self) -> ROI:

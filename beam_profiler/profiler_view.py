@@ -207,8 +207,6 @@ class MainView:
             panel = self.settings.panel
             panel.set_visibility(not panel.visible)
             return
-        if action == 'restore':
-            return cameras.set_restore(self.settings.restore.value, lease=lease)
         if action == 'markers':
             markers = BeamMarkers(**{k: box.value for k, box in self.settings.markers.items()},
                                   integration_window=self.settings.show_integration_window.value)
@@ -242,7 +240,7 @@ class MainView:
             if self.state.seen.pop('pitch', None) != value:
                 return cameras.set_pixel_pitch(s, value, lease=lease)
             return
-        if action in ('exposure', 'gain', 'auto', 'set_roi', 'reset_roi',
+        if action in ('exposure', 'gain', 'auto', 'binning', 'set_roi', 'reset_roi',
                       'readout', 'pixel_format', 'capture', 'clear_bg'):
             if s is None:
                 return
@@ -263,6 +261,11 @@ class MainView:
                     return
                 write = controls.set_exposure if action == 'exposure' else controls.set_gain
                 return write(s, value, lease=lease)
+            if action == 'binning':
+                factor = self.settings.binning.value
+                if factor and s.config.status.binning != (factor, factor):
+                    return controls.set_binning(s, factor, lease=lease)
+                return
             if action == 'set_roi':
                 return controls.set_roi(s, *(field.value for field in self.settings.roi), lease=lease)
             if action == 'pixel_format':
@@ -441,6 +444,8 @@ class MainView:
         controls = target.manager.controls if ready else ()
         for control in [*panel.roi, panel.set_roi, panel.reset_roi]:
             control.set_enabled('roi' in controls)
+        panel.binning.set_enabled('binning' in controls and any(
+            (n, n) != config.status.binning for n in config.binning_factors))
         panel.readout.set_enabled('readout' in controls)
         live.exposure.set_enabled('exposure' in controls)
         panel.gain.set_enabled('gain' in controls)
@@ -458,6 +463,7 @@ class MainView:
             seen.pop(key, None)
         if not config:
             panel.format.set_options([], value=None)
+            panel.binning.set_options({}, value=None)
             panel.readout.set_visibility(False)
             live.limits.set_text('')
             panel.exposure_range.set_text('')
@@ -484,6 +490,13 @@ class MainView:
         gain.props['step'] = step
         gain.value = st.gain_value if st.gain_known else None
         gain.update()
+        bx, by = st.binning
+        factors = {n: f'{n}×{n}' for n in config.binning_factors}
+        current = None
+        if st.backend != 'usb':
+            current = bx if bx == by else 0
+            factors[current] = f'{bx}×{by}'
+        panel.binning.set_options(factors, value=current)
         x, y, w, h = config.roi
         for field, value in zip(panel.roi, (x + w // 2, y + h // 2, w, h)):
             field.value = value
@@ -522,7 +535,6 @@ class MainView:
                 panel.pitch.set_label(self.image.pitch_source)
             options, display = self.stream.options, self.cameras.display
             profile = options if active or self.cameras.demo else self.cameras.profile_for(self.bound)
-            panel.restore.value = self.cameras.preferences.restore_last_camera
             panel.integration.value = 'adaptive' if profile.adaptive else 'full'
             panel.analysis_width.set_enabled(not profile.adaptive)
             panel.show_integration_window.set_visibility(profile.adaptive)

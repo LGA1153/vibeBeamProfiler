@@ -220,14 +220,19 @@ On first use, select a device in **Available** and click **Connect** to start
 acquisition. If A is running, connecting B verifies B first, then stops A
 and keeps it connected. B starts only after A has stopped. To switch back,
 select A in **Connected** and click **Start**.
-**Settings → Camera → Restore last camera at
-startup** is on by default. The app records the last camera you successfully
-opened and its latest Active or Standby state in `runtime/user_settings.json`.
-If you connect B and then click **Stop**, the next launch restores B in
-standby. Normal **Quit** preserves this choice. Disconnecting that device
-or using **Disconnect All** clears the startup choice and keeps manual pixel
-pitches. If you disabled startup restore, a
-damaged device record will not turn it back on when you connect manually.
+
+By default, the app records the last camera you successfully opened and its
+latest Active or Standby state in `runtime/user_settings.json`. What you do
+before quitting determines what happens on the next normal launch.
+
+- **Quit** preserves this camera and its state. Click **Stop** before quitting
+  to restore the connection in standby.
+- To start idle next time, click **Disconnect** for that camera or **Disconnect All**
+  before quitting. Disconnecting another camera leaves the startup record intact.
+  The app keeps manual pixel pitches.
+
+An existing `"restore_last_camera": false` setting still applies. A damaged device
+record will not turn startup restore back on when you connect manually.
 The settings file accepts UTF-8 with or without a BOM. Duplicate fields
 invalidate a device record. An explicit opt-out survives conflicting camera
 records in the same file.
@@ -241,7 +246,7 @@ starts that device. A failed selection never falls back to index 0.
 real-camera preferences untouched.
 
 Automatic startup restore remembers the device and its Active or Standby
-state. Exposure, gain and ROI come from the camera when it opens. An explicit
+state. Exposure, gain, binning and ROI come from the camera when it opens. An explicit
 `--camera N` requests a 10 ms exposure, gain 0 on MVS or GenTL or gain index 1
 on PVCAM, and a full-frame ROI where supported. Generic USB video uses the
 driver defaults. Neither startup path loads
@@ -658,7 +663,7 @@ opens a camera or starts acquisition.
 | **Disconnect** | Cancel retries and release the selected camera. Releasing the active camera leaves the others in standby. |
 | **Disconnect All** | Attempt every release and return to **Idle** when all succeed. You can connect again without restarting. |
 
-Exposure, gain, ROI, pixel format and readout controls apply
+Exposure, gain, binning, ROI, pixel format and readout controls apply
 to the active camera. When none is streaming they apply to the selected
 standby device. **Auto Exp** and **Bg** need an active source. Releasing
 a standby device leaves live measurements and the average intact.
@@ -745,7 +750,9 @@ cause a readback error.
   and reference. Reopening it in the same process attempts to restore compatible
   state. When a serial becomes available later, settings saved under a MAC
   require a unique match and verification of that MAC on the open handle.
-  On reconnection the app checks the final exposure, gain, ROI, pixel format,
+  On reconnection the app restores writable binning before the ROI. If restoring
+  binning fails, it skips the old crop to avoid applying it to a different grid.
+  It checks the final exposure, gain, binning, ROI, pixel format,
   bit depth and recorded readout indices. If acquisition fails to restart,
   the next attempt still uses the pre-fault settings and checks the original
   background and alignment reference for compatibility.
@@ -825,22 +832,29 @@ and fractional inputs retain the same bin boundaries. Raw frames and measurement
   readout and analysis time can limit the supply of new frames. Short-term readings vary with
   the sampling window and system scheduling.
 
-**Settings panel** (toggle via header ⚙ button, 5 tabs):
-- **Camera** includes startup restore, pixel format, gain and exposure limits. PVCAM **Readout** lists the port, speed, gain and bit depth.
+**Settings panel** (toggle via header ⚙ button, 4 tabs)
+- **Camera** shows pixel format, gain and exposure limits in the first row. PVCAM **Readout** lists the port, speed, gain and bit depth.
   The readout menu shows numeric indices when labels are unavailable. It skips modes
   without valid port, speed and gain indices.
-- **ROI** uses center coordinates CX/CY and dimensions in pixels, checked against
-  the sensor bounds. MVS rounds each offset and dimension down to a valid step
-  from its own minimum. Click **Full** to restore the largest frame available
-  in the current sampling mode, such as 2736×1824 with 2×2 binning on the
-  MV-CS200-10UM. If the readback
-  differs from the aligned target, the app reports a failure and shows the
-  actual offsets and dimensions.
-  On MVS, CX/CY use camera coordinates. With **Reverse X/Y**, the background,
-  reference and **EDGE** indicators use positions in the flipped full frame.
-  Acquisition stays stopped if the app cannot verify the full extent of a
-  reversed axis. On PVCAM, ROI offsets and dimensions use output pixels
-  after binning. The app supports one rectangular ROI.
+  - **Binning** in the second row offers equal horizontal and vertical hardware factors.
+    MVS and GenTL list factors writable on both axes. PVCAM uses the driver's
+    list or offers 1×1, 2×2 and 4×4 for arbitrary binning. The menu is disabled
+    in Demo, on generic USB cameras, during decimation or when no alternative is available.
+  - Changing the factor immediately resets the crop to the new full frame and clears
+    the background and alignment reference. The app pauses live acquisition and
+    resumes after readback. Standby cameras remain idle. If the write fails,
+    the app tries to restore the previous binning and ROI and shows the actual readback.
+  - Enter the ROI center (CX/CY), width and height in output pixels in the same
+    row and click **Set ROI**. The app checks the sensor bounds. MVS rounds each
+    offset and dimension down to a valid step from its own minimum. Click **Full**
+    to restore the full frame at the current factor. On the MV-CS200-10UM this is
+    2736×1824 at 2×2 and 1368×912 at 4×4. If the readback differs from the aligned
+    target, the app reports a failure and shows the actual offsets and dimensions.
+    On MVS, CX/CY use camera coordinates. With **Reverse X/Y**, the background,
+    reference and **EDGE** indicators use positions in the flipped full frame.
+    Acquisition stays stopped if the app cannot verify the full extent of a
+    reversed axis. On PVCAM, ROI offsets and dimensions use output pixels
+    after binning. The app supports one rectangular ROI.
 - **Display** controls the colormap and preview size. By default, the preview follows the window.
   Change **Max px** and leave the field to set a preview width limit. Leaving the value
   unchanged keeps automatic sizing. Reload the page to restore automatic sizing after

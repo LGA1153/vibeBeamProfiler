@@ -241,6 +241,8 @@ class CameraSessionController:
         if self.active is session:
             self.measurements.select(None)
         session.phase, session.error = phase, error
+        # Even a standby edit must revert to the last verified values on failure.
+        session.revision += 1
         session.stop_required = phase == 'Stop failed'
         session.desired_active = False
 

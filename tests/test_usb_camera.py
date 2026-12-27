@@ -99,10 +99,11 @@ class TestUsbBackend(WebTest):
         self.assertIsNone(info['camera']['exposure_us'])
         self.assertIsNone(info['camera']['gain_db'])
         for widget in (view.live.auto, view.live.exposure, view.settings.gain,
-                       view.settings.set_roi, view.settings.format, view.bar.retry):
+                       view.settings.binning, view.settings.set_roi, view.settings.format, view.bar.retry):
             self.assertFalse(widget.enabled)
         self.assertIsNone(view.live.exposure.value)
         self.assertIsNone(view.settings.gain.value)
+        self.assertIsNone(view.settings.binning.value)
         self.assertTrue(view.live.capture.enabled)
         with self.assertRaisesRegex(CameraError, 'does not support'):
             await self.controls.set_gain(session, 5)
