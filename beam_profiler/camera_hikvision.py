@@ -26,6 +26,7 @@ from ctypes import (
     sizeof,
 )
 from ipaddress import IPv4Address
+from xml.etree import ElementTree
 
 import numpy as np
 
@@ -99,6 +100,8 @@ MV_GENTL_CAMERALINK_DEVICE = 0x00000080
 MV_GENTL_CXP_DEVICE = 0x00000100
 MV_GENTL_XOF_DEVICE = 0x00000200
 MV_E_NODATA = 0x80000007
+MV_E_NOENOUGH_BUF = 0x8000000A
+_MAX_GENICAM_XML_BYTES = 32 * 1024 * 1024
 _READABLE_NODE_ACCESS = (3, 4)  # MV_XML_AccessMode: AM_RO, AM_RW
 
 _TRANSPORT_NAMES = {
@@ -181,6 +184,7 @@ class HikvisionCamera(GenICamCamera):
         self._device_index: int = -1
         self._exposure_us: float = 5000.0
         self._gain_db: float = 0.0
+        self._gain_unit = ""
 
     # ==================================================================
     # SDK lifecycle (static)
@@ -320,6 +324,7 @@ class HikvisionCamera(GenICamCamera):
                     'Cannot verify TriggerMode after MVS error 0x%08X', ret & 0xFFFFFFFF)
 
             self._set_exposure_gain()
+            self._gain_unit = self._read_gain_unit()
             self._reset_frame_source()
         except Exception:
             self.close()
@@ -334,6 +339,7 @@ class HikvisionCamera(GenICamCamera):
                 if ret != 0:
                     raise CameraError(f"CloseDevice failed: 0x{ret:08X}")
                 self._opened = False
+                self._gain_unit = ""
             # A failed destroy can be retried without closing a second time.
             ret = self._cam.MV_CC_DestroyHandle()
             if ret != 0:
@@ -591,6 +597,7 @@ class HikvisionCamera(GenICamCamera):
         # Exposure / gain / frame rate
         s.exposure_us = self._exposure_us = self._required_float("ExposureTime")
         s.gain_db = self._gain_db = self._required_float("Gain")
+        s.gain_unit = self._gain_unit
         s.frame_rate = self.get_float_param("ResultingFrameRate") or 0.0
 
         # Acquisition mode
@@ -866,10 +873,32 @@ class HikvisionCamera(GenICamCamera):
             raise CameraError(SIGNED_MONO_ERROR)
         return max_for_pixel_format(pf["value"]).bit_length()
 
+    def _read_gain_unit(self) -> str:
+        """Read optional metadata once per open. MVCC_FLOATVALUE has no unit."""
+        try:
+            read_xml = self._cam.MV_XML_GetGenICamXML
+            size = ctypes.c_uint()
+            # MVS 4.7 reports an insufficient buffer on a successful size query.
+            ret = read_xml(None, 0, size) & 0xFFFFFFFF
+            if ret not in (0, MV_E_NOENOUGH_BUF) or not 0 < size.value <= _MAX_GENICAM_XML_BYTES:
+                return ""
+            data = (c_ubyte * size.value)()
+            if read_xml(data, len(data), size) != 0 or not 0 < size.value <= len(data):
+                return ""
+            root = ElementTree.fromstring(bytes(data)[:size.value].rstrip(b"\0"))
+            # Selector EnumEntry nodes can also be named Gain.
+            for node in root.iterfind(".//*[@Name='Gain']"):
+                if node.tag.rsplit("}", 1)[-1] in ("Float", "FloatReg", "Converter", "SwissKnife"):
+                    return (node.findtext("{*}Unit") or "").strip()
+        except Exception:
+            logging.getLogger(__name__).debug("MVS gain unit unavailable", exc_info=True)
+        return ""
+
     def get_gain_info(self) -> dict:
-        """Return gain metadata for GUI rendering (float dB for MVS)."""
+        """Read current limits and value, reusing the connected camera's unit."""
         current, low, high = self._float_with_limits("Gain", self._gain_db, 0.0, 30.0)
-        return {"value": current, "min": low, "max": high, "step": 0.1, "label": "Gain (dB)", "unit": "dB"}
+        label = f"Gain ({self._gain_unit})" if self._gain_unit else "Gain"
+        return {"value": current, "min": low, "max": high, "step": 0.1, "label": label, "unit": self._gain_unit}
 
     # ==================================================================
     # ROI

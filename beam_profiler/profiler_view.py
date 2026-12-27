@@ -251,11 +251,18 @@ class MainView:
             if action in ('exposure', 'gain'):
                 field = self.live.exposure if action == 'exposure' else self.settings.gain
                 previous = s.config.status.exposure_us if action == 'exposure' else s.config.status.gain_value
-                if field.value is None or field.value == float(field.format % previous):
-                    field.value = previous
-                    return
-                # The number input can round beyond a fractional SDK limit on blur.
-                value = min(max(field.value, field.min), field.max)
+                if args:
+                    slider = self.live.exposure_slider if action == 'exposure' else self.settings.gain_slider
+                    value = slider.requested_value(args[0])
+                    if value is None:
+                        return
+                else:
+                    if field.value is None or field.value == float(field.format % previous):
+                        field.value = previous
+                        return
+                    # The two-decimal gain field can round past an exact SDK endpoint.
+                    low, high = s.config.gain_limits if action == 'gain' else (field.min, field.max)
+                    value = min(max(field.value, low), high)
                 if value == previous:
                     field.value = previous
                     return
@@ -449,6 +456,8 @@ class MainView:
         panel.readout.set_enabled('readout' in controls)
         live.exposure.set_enabled('exposure' in controls)
         panel.gain.set_enabled('gain' in controls)
+        live.exposure_slider.set_enabled(live.exposure.enabled)
+        panel.gain_slider.set_enabled(panel.gain.enabled)
         panel.format.set_enabled('format' in controls and target.device.backend != 'photometrics')
         live.auto.set_enabled('auto_exposure' in controls and self.stream.active is target)
         live.capture.set_enabled(ready and self.stream.active is target)
@@ -461,15 +470,19 @@ class MainView:
         seen.update(bound=target, revision=target.revision if target else None)
         for key in ('reference', 'pitch', 'unit'):
             seen.pop(key, None)
+        panel.limits.set_visibility(config is not None)
         if not config:
             panel.format.set_options([], value=None)
             panel.binning.set_options({}, value=None)
             panel.readout.set_visibility(False)
             live.limits.set_text('')
-            panel.exposure_range.set_text('')
+            panel.gain.set_label('Gain')
+            panel.gain_range.set_text('')
             panel.sensor.set_text('')
             for control in [*panel.roi, live.exposure, panel.gain]:
                 control.value = None
+            live.exposure_slider.configure(live.exposure, None)
+            panel.gain_slider.configure(panel.gain, None)
             return
         st = config.status
         # Number.sanitize clamps on blur, even when the user did not edit.
@@ -479,17 +492,24 @@ class MainView:
         live.exposure.min, live.exposure.max = low, high
         live.exposure.value = st.exposure_us if st.exposure_known else None
         live.exposure.update()
-        live.limits.set_text(f'{low:.0f}–{high:.0f}' if st.exposure_known else 'Exposure unavailable')
-        panel.exposure_range.set_text(f'{low:.0f} – {high:.0f} us' if st.exposure_known else 'Exposure unavailable')
+        live.exposure_slider.configure(live.exposure, target, unit='µs')
+        live.limits.set_text(f'{low:.0f}–{high:.0f} µs' if st.exposure_known else 'Exposure unavailable')
         gain, info = panel.gain, config.gain_info
-        gain.min = min(info.get('min', 0), st.gain_value)
-        gain.max = max(info.get('max', 30), st.gain_value)
-        step = info.get('step', 0.1)
-        gain.set_label('Gain Index' if st.backend == 'photometrics' else 'Gain')
-        gain.format, gain.precision = ('%d', 0) if step >= 1 else ('%.2f', 2)
-        gain.props['step'] = step
+        gain_limits = config.gain_limits
+        indexed = st.backend == 'photometrics'
+        slider_step = 1 if indexed else info.get('step', 0.1)
+        unit = info.get('unit', '')
+        label = f'Gain ({unit})' if unit else 'Gain'
+        gain.set_label('Gain Index' if indexed else label)
+        # Native number inputs validate every displayed value against min + n * step.
+        gain.format, gain.precision = ('%d', 0) if indexed else ('%.2f', 2)
+        gain.props['step'] = 10 ** -gain.precision
+        gain.min, gain.max = (round(limit, gain.precision) for limit in gain_limits)
         gain.value = st.gain_value if st.gain_known else None
         gain.update()
+        gain_range = f'{gain.min:g}–{gain.max:g} {unit}'.strip()
+        panel.gain_range.set_text(gain_range if st.gain_known else 'Unavailable')
+        panel.gain_slider.configure(gain, target, step=slider_step, unit=unit, limits=gain_limits)
         bx, by = st.binning
         factors = {n: f'{n}×{n}' for n in config.binning_factors}
         current = None

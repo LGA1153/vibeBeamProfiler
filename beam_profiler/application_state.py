@@ -55,6 +55,12 @@ class CameraConfiguration:
     binning_factors: tuple[int, ...] = ()
 
     @property
+    def gain_limits(self) -> tuple[float, float]:
+        """Keep full device precision and include the readback when limits are incomplete."""
+        value = self.status.gain_value
+        return min(self.gain_info.get('min', 0), value), max(self.gain_info.get('max', 30), value)
+
+    @property
     def roi(self) -> ROI:
         """SDK coordinates for editing and restoring camera settings."""
         st = self.status

@@ -84,6 +84,7 @@ class TestHikvisionSelection(unittest.TestCase):
         self.camera.get_string_param.return_value = 'B'
         with self.assertRaises(CameraError):
             self.camera.open_selected(self.selected, exposure_us=10000, gain=0)
+        self.handle.MV_XML_GetGenICamXML.assert_not_called()
         self.handle.MV_CC_SetEnumValue.assert_not_called()
         self.camera._set_exposure_gain.assert_not_called()
         self.handle.MV_CC_CloseDevice.assert_called_once()
@@ -120,6 +121,54 @@ class TestHikvisionSelection(unittest.TestCase):
                     self.camera.open_selected(self.selected)
                 self.camera._set_exposure_gain.assert_not_called()
                 self.assertFalse(self.camera.is_open)
+
+    def test_gain_unit_is_cached_only_for_the_current_mvs_connection(self):
+        def read_xml(data, capacity, size):
+            size.value = len(xml)
+            if data is None:
+                return 0x8000000A  # MVS 4.7 size query
+            ctypes.memmove(data, xml, min(capacity, len(xml)))
+            return 0
+
+        read = self.handle.MV_XML_GetGenICamXML
+        read.side_effect = read_xml
+        read.assert_not_called()  # Passive enumeration in setUp.
+        self.camera.get_float_param_range = Mock(return_value=None)
+        for xml, unit, label in (
+            (b'<RegisterDescription xmlns="urn:test"><EnumEntry Name="Gain"/>'
+             b'<Group><Float Name="Gain"><Unit> dB </Unit></Float></Group></RegisterDescription>\0',
+             'dB', 'Gain (dB)'),
+            (b'<Device><Float Name="Gain"><Unit> </Unit></Float></Device>', '', 'Gain'),
+            (b'<Device><Converter Name="Gain"><Unit>x</Unit></Converter></Device>', 'x', 'Gain (x)'),
+            (b'<Device><Float Name="GainRaw"><Unit>dB</Unit></Float></Device>', '', 'Gain'),
+            (b'<Device><Float Name="Gain">', '', 'Gain'),
+        ):
+            with self.subTest(xml=xml):
+                read.reset_mock()
+                self.camera.open_selected(self.selected, exposure_us=5000, gain=1.5)
+                for _ in range(3):
+                    info = self.camera.get_gain_info()
+                    self.assertEqual((info['unit'], info['label'], info['value']), (unit, label, 1.5))
+                self.assertEqual(read.call_count, 2)  # Size query and one payload.
+                self.camera.close()
+                self.assertEqual(self.camera.get_gain_info()['unit'], '')
+
+    def test_unavailable_mvs_xml_does_not_block_gain_or_retry_on_readback(self):
+        def invalid_size(data, capacity, size):
+            size.value = 0xFFFFFFFF
+            return 0
+
+        read = self.handle.MV_XML_GetGenICamXML
+        self.camera.get_float_param_range = Mock(return_value=dict(value=3, min=0, max=18))
+        for failure in (AttributeError('Missing API'), OSError('SDK error'), invalid_size):
+            with self.subTest(failure=failure):
+                read.reset_mock()
+                read.side_effect = failure
+                self.camera.open_selected(self.selected, exposure_us=5000, gain=3)
+                self.assertEqual(self.camera.get_gain_info()['unit'], '')
+                self.assertEqual(self.camera.get_gain_info()['max'], 18)
+                read.assert_called_once()
+                self.camera.close()
 
     def test_gain_and_exposure_limits_come_from_the_current_sdk_nodes(self):
         class FloatValue(ctypes.Structure):

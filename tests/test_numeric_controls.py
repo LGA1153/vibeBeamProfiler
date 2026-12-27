@@ -3,6 +3,7 @@
 import asyncio
 from dataclasses import replace
 import threading
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 from beam_profiler.application_state import Reference
@@ -179,10 +180,132 @@ class TestNumericControls(WebTest):
         self.assertEqual(self.session.image.pixel_size_um, 3.12)
         self.assertEqual(self.bus.events.count(('A', 'gain')), 1)
 
-    async def test_settings_exposure_limits_follow_hardware(self):
-        self.assertEqual(self.settings.exposure_range.text, '44 – 830000 us')
-        self.assertEqual(self.live.limits.text, '44–830000')
+    async def test_exposure_limits_are_shown_only_with_the_exposure_control(self):
+        captions = [getattr(element, 'text', '') for element in self.browser.client.elements.values()]
+        self.assertIn('Gain range', captions)
+        self.assertNotIn('Exposure range', captions)
+        self.assertEqual(self.live.limits.text, '44–830000 µs')
         self.assertEqual((self.live.exposure.min, self.live.exposure.max), (44, 830000))
+
+    @staticmethod
+    def slider_release(slider, value):
+        event = SimpleNamespace(args={'token': slider.props['scale']['token'], 'value': value})
+        listener, = slider._event_listeners.values()
+        return lambda: listener.handler(event)
+
+    async def test_slider_writes_once_and_tracks_the_actual_readback(self):
+        slider = self.live.exposure_slider
+        self.assertTrue(slider.props['logarithmic'])
+        scale = slider.props['scale']
+        self.assertEqual((scale['low'], scale['high'], scale['value']), (44, 830000, 5000))
+        # The camera can quantize a request to its own timing grid.
+        write = self.camera.set_exposure
+        self.camera.set_exposure = lambda value: write(value // 100 * 100)
+        release = self.slider_release(slider, 6043)
+        self.bus.events.clear()
+        await release()
+        self.assertIsNone(release())
+        self.assertEqual(self.bus.events, [('A', op) for op in ('stop', 'exposure', 'read', 'start')])
+        self.assertEqual(self.live.exposure.value, 6000)
+        self.assertEqual(slider.props['scale']['value'], 6000)
+        await self.blur(self.live.exposure, 7100)
+        self.assertEqual(slider.props['scale']['value'], 7100)
+
+    async def test_gain_unit_follows_each_readback_without_a_backend_default(self):
+        config = self.session.config
+        for backend, unit, label, limits in (
+            ('gentl', 'dB', 'Gain (dB)', '0–20 dB'),
+            ('gentl', '', 'Gain', '0–20'),
+            ('gentl', 'x', 'Gain (x)', '0–20 x'),
+            ('hikvision', None, 'Gain', '0–20'),
+            ('hikvision', 'dB', 'Gain (dB)', '0–20 dB'),
+            ('hikvision', '', 'Gain', '0–20'),
+            ('hikvision', 'x', 'Gain (x)', '0–20 x'),
+        ):
+            with self.subTest(backend=backend, unit=unit):
+                status = replace(config.status, backend=backend)
+                info = config.gain_info if unit is None else {**config.gain_info, 'unit': unit}
+                apply_readback(self.session, replace(config, status=status, gain_info=info))
+                self.view.sync()
+                self.assertEqual(self.settings.gain.label, label)
+                self.assertEqual(self.settings.gain_range.text, limits)
+                scale = self.settings.gain_slider.props['scale']
+                self.assertEqual((scale['label'], scale['unit']), (label, unit or ''))
+        await self.cameras.disconnect_all()
+        self.view.sync()
+        self.assertEqual(self.settings.gain.label, 'Gain')
+        self.assertEqual(self.settings.gain_range.text, '')
+
+    async def test_gain_slider_preserves_sdk_endpoint_and_standby(self):
+        await self.cameras.stop(self.session)
+        maximum = 23.981199
+        self.camera.get_gain_info = lambda: dict(value=self.camera.gain, min=0, max=maximum, step=.1, unit='dB')
+        apply_readback(self.session, read_camera_configuration(self.camera))
+        self.view.sync()
+        slider = self.settings.gain_slider
+        scale = slider.props['scale']
+        self.assertFalse(slider.props['logarithmic'])
+        self.assertEqual((scale['low'], scale['high'], scale['step'], scale['unit']), (0, maximum, .1, 'dB'))
+        self.assertEqual(self.settings.gain_range.text, '0–23.98 dB')
+        self.bus.events.clear()
+        for value in (0, -1, 24, float('nan'), True, '2.5'):
+            self.assertIsNone(self.slider_release(slider, value)())
+        self.assertEqual(self.bus.events, [])
+        await self.slider_release(slider, maximum)()
+        self.assertEqual(self.camera.gain, maximum)
+        self.assertEqual(slider.props['scale']['value'], maximum)
+        gain = self.settings.gain
+        self.assertEqual((gain.props['step'], gain.max, gain.props['model-value']), (.01, 23.98, '23.98'))
+        await self.blur(gain, 23.98)
+        self.assertEqual(self.camera.gain, maximum)
+        self.assertEqual(self.bus.events, [('A', 'gain'), ('A', 'read')])
+        self.assertFalse(self.camera.is_streaming)
+
+    async def test_gain_input_accepts_hundredths_between_slider_steps(self):
+        gain = self.settings.gain
+        self.camera.get_gain_info = lambda: dict(value=self.camera.gain, min=.003, max=23.987, step=.1)
+        self.camera.gain = .003
+        apply_readback(self.session, read_camera_configuration(self.camera))
+        self.view.sync()
+        self.assertEqual((gain.min, gain.max, gain.props['step']), (0, 23.99, .01))
+        await self.blur(gain, 12.34)
+        self.assertEqual(self.camera.gain, 12.34)
+        scale = self.settings.gain_slider.props['scale']
+        self.assertEqual((scale['low'], scale['high'], scale['step'], scale['value']), (.003, 23.987, .1, 12.34))
+        await self.blur(gain, 23.99)
+        self.assertEqual(self.camera.gain, 23.987)
+        await self.blur(gain, 0)
+        self.assertEqual(self.camera.gain, .003)
+
+    async def test_slider_release_cannot_follow_a_camera_switch_or_takeover(self):
+        stale = self.slider_release(self.live.exposure_slider, 9000)
+        await self.cameras.connect(self.b, start=True)
+        self.view.sync()
+        events = self.bus.events.copy()
+        self.assertIsNone(stale())
+        old_page = self.slider_release(self.settings.gain_slider, 4)
+        second = self.build_page()
+        await self.click(second, 'Take over')
+        self.assertIsNone(old_page())
+        self.assertEqual(self.bus.events, events)
+
+    async def test_sliders_need_an_adjustable_range_and_a_ready_camera(self):
+        sliders = self.live.exposure_slider, self.settings.gain_slider
+        self.session.busy = True
+        self.view.sync()
+        self.assertFalse(any(slider.enabled for slider in sliders))
+        self.session.busy = False
+        self.view.sync()
+        self.assertTrue(all(slider.enabled for slider in sliders))
+        config = replace(self.session.config, exposure_limits=(5000, 5000), gain_info=dict(min=0, max=0))
+        apply_readback(self.session, config)
+        self.view.sync()
+        self.assertFalse(any(slider.visible for slider in sliders))
+        await self.cameras.disconnect_all()
+        self.view.sync()
+        for slider in sliders:
+            self.assertFalse(slider.enabled)
+            self.assertIsNone(slider.props['scale'])
 
     async def test_leaving_an_unchanged_field_outside_fallback_limits_never_writes(self):
         self.camera.get_gain_info = lambda: dict(value=self.camera.gain, min=1, max=4, step=1)
@@ -192,8 +315,7 @@ class TestNumericControls(WebTest):
                 apply_readback(self.session, read_camera_configuration(self.camera))
                 self.view.sync()
                 low, high = min(exposure, 44), max(exposure, 830000)
-                self.assertEqual(self.live.limits.text, f'{low}–{high}')
-                self.assertEqual(self.settings.exposure_range.text, f'{low} – {high} us')
+                self.assertEqual(self.live.limits.text, f'{low}–{high} µs')
                 events = self.bus.events.copy()
                 for field, value in ((self.live.exposure, exposure), (self.settings.gain, gain)):
                     await self.blur(field, value)
@@ -208,7 +330,8 @@ class TestNumericControls(WebTest):
             self.camera.get_gain_info = lambda: dict(value=self.camera.gain, min=0, max=maximum, step=0.1)
             apply_readback(self.session, read_camera_configuration(self.camera))
             self.view.sync()
-            self.assertEqual(gain.max, maximum)
+            self.assertEqual(gain.max, round(maximum, 2))
+            self.assertEqual(self.settings.gain_slider.props['scale']['high'], maximum)
             await self.blur(gain, 30)
             self.assertLessEqual(self.camera.gain, maximum)
             self.assertAlmostEqual(self.camera.gain, maximum, delta=0.005)
@@ -289,7 +412,7 @@ class TestNumericControls(WebTest):
 
     async def test_switch_from_gain_index_preserves_fractional_db(self):
         gain = self.settings.gain
-        for backend, step, expected in [('photometrics', 1, 2), ('hikvision', 0.1, 3.8)]:
+        for backend, step, expected in [('photometrics', 1, 2), ('hikvision', 0.1, 3.8), ('gentl', 1, 3.8)]:
             config = read_camera_configuration(self.camera)
             status = replace(config.status, backend=backend, gain_index=2, gain_db=3.8)
             config = replace(config, status=status, gain_info={**config.gain_info, 'step': step})
@@ -297,3 +420,6 @@ class TestNumericControls(WebTest):
             self.view.sync()
             self.assertEqual(gain.value, expected)
             self.assertEqual(float(gain.props['model-value']), expected)
+            self.assertEqual(gain.props['step'], 1 if backend == 'photometrics' else .01)
+            scale = self.settings.gain_slider.props['scale']
+            self.assertEqual((scale['value'], scale['step']), (expected, step))

@@ -670,10 +670,15 @@ a standby device leaves live measurements and the average intact.
 Starting a new acquisition clears the previous image, plots and statistics.
 Readouts appear only after a new frame has been analyzed.
 
-Manual exposure and gain changes briefly stop acquisition. After writing and
-reading back the settings, the app starts a fresh stream so old frames cannot
-enter the new average. The MVS gain field uses the limits reported by the
-camera and checks the rounded value against those limits before writing.
+Click the slider icon at the right of the exposure or gain field to open its slider.
+Click the icon again, click outside or press Esc to close it. While you drag,
+the popup previews the target and the input keeps showing the current readback.
+Releasing the slider submits a changed value once. For precise control, type a
+value or use the up and down arrow keys, then leave the field.
+The app briefly pauses live acquisition, writes the setting, then reads it back
+before restarting so old frames cannot enter the new average. Standby cameras
+stay idle. Both controls follow the actual readback. The app checks MVS gain
+against the camera's limits before writing.
 If an **Auto Exp** write fails, the app attempts to
 restore the original exposure and reports the final readback. Auto exposure
 retries frames with the wrong ROI size or nonfinite pixels before making an
@@ -806,7 +811,7 @@ to keep the camera status row in view.
 | **Results** | Select a metric (D4σ / FWHM / 1/e²) and unit. Shows [window status](#window-status-and-troubleshooting), centroid, widths, rotation θ, ellipticity, peak, power and R² (Gaussian fit only). `AVG n/N` appears when averaging is enabled. |
 | **Cursor** | While the pointer is over the image, displays its ROI-local position in the Results unit (plus px for µm/mm) and the full-resolution pixel value. Clears on pointer leave or when no valid frame is available. |
 | **Alignment** | Set Ref records current beam centroid + widths + peak. Delta (Δ) shows real-time displacement from reference — position, size, and angle — useful for two-beam alignment and focus finding. The overlay dropdown switches the large image text between ΔXY, ΔSize, and Δθ. Target X/Y places a manual crosshair. |
-| **Camera** | Exp (us) + Auto Exp — targets 90% of ADC full scale and accepts 85–95%; acquisition pauses during adjustment. No signal, exposure limits, capture failures, and iteration limits are reported separately instead of as success. |
+| **Camera** | **Exp (us)** sets the exposure (integration time). The header shows the range in microseconds. Click the field's slider icon for a **Log scale**. Equal distances change the time by the same factor. **Auto Exp** pauses acquisition and targets 90% of ADC full scale, accepting 85–95%. It reports no signal, exposure limits, capture failures and iteration limits separately. |
 | **Background** | Bg Capture / Clear for dark-frame subtraction. Exposure, gain, readout, or pixel-format changes retain the dark frame but label it `Bg: ON (stale)` until recaptured or cleared. Thr (threshold) zeroes pixels below the given value *after* dark-frame subtraction. |
 | **FPS / warnings** | Cam / UI / Plot frame rates plus independent `SAT` and `EDGE` live-frame reliability states and a `COLOR: mono` warning for converted color/Bayer frames |
 | **Profiles / Histogram** | Raw X/Y profiles and a 64-bin intensity histogram. The histogram counts every pixel in the camera ROI and shows counts on a log scale. Each panel collapses independently. |
@@ -833,7 +838,15 @@ and fractional inputs retain the same bin boundaries. Raw frames and measurement
   the sampling window and system scheduling.
 
 **Settings panel** (toggle via header ⚙ button, 4 tabs)
-- **Camera** shows pixel format, gain and exposure limits in the first row. PVCAM **Readout** lists the port, speed, gain and bit depth.
+- **Camera** shows pixel format, the gain field and the gain range in the first row.
+  The exposure range appears next to the exposure control in the main view.
+  Click the icon in the gain field to open its slider. On MVS and GenTL, the **Gain** slider
+  defaults to steps of 0.1 and keeps the exact camera limits at both ends. The field accepts
+  two decimal places, and the arrow keys adjust the value by 0.01.
+  The field, range and slider show the camera's gain unit when available.
+  MVS reads the unit once from the camera's GenICam XML on each connection and caches it
+  until disconnect. The gain value and limits still update on each configuration readback.
+  PVCAM **Gain Index** uses integer steps. **Readout** lists the port, speed, gain and bit depth.
   The readout menu shows numeric indices when labels are unavailable. It skips modes
   without valid port, speed and gain indices.
   - **Binning** in the second row offers equal horizontal and vertical hardware factors.
@@ -893,8 +906,9 @@ and takeovers, including **1/e²**. At least one
 width metric must stay enabled. If you disable the active one, Results uses
 the first enabled option in the order D4σ, FWHM, 1/e².
 
-**Gain Index** on PVCAM starts at 1. MVS **Gain** is in dB. If an exposure or
-gain limit is unavailable, the input range still includes the current value.
+**Gain Index** on PVCAM starts at 1. Slider icons are hidden when there is no
+adjustable range. If an exposure or gain limit is unavailable, the input
+range still includes the current value.
 Leaving a field unchanged never writes a setting or pauses acquisition.
 PVCAM rechecks the time unit after readout changes and displays **Exp (us)**
 in microseconds. If a previously available time unit disappears or successive
@@ -1008,8 +1022,9 @@ exposure checks with `expect_frame_format`, `auto_exposure()` uses the final
 exposure readback when resuming acquisition and stays stopped if verification fails.
 A camera already in standby stays in standby with the updated check for its next start.
 
-`camera.get_status().summary()` includes 0 dB gain on MVS, the gain index
-on PVCAM and temperatures at or below freezing. The Python status field
+`camera.get_status().summary()` includes MVS gain even at zero, the gain index
+on PVCAM and temperatures at or below freezing. MVS shows the unit from
+`gain_unit` when available. The Python status field
 `temperature_c` is `None` for an unavailable reading and `0.0` for a measured 0 °C.
 
 When controlling a camera directly from Python, stop continuous acquisition

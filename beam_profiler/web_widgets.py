@@ -1,6 +1,9 @@
 """NiceGUI widgets for the single-camera workspace. Values are bound by MainView."""
 
+import math
+
 from nicegui import ui
+from nicegui.elements.mixins.disableable_element import DisableableElement
 
 from .application_state import COLORMAPS, OVERLAY_MODES
 from .image_rendering import MAX_ZOOM, DisplayImage, Viewport
@@ -49,6 +52,17 @@ def workspace_styles():
                         pointer-events: none; box-shadow: 0 0 0 1px #000, 0 0 0 300px #06102155}
         .beam-sidebar {font-variant-numeric: tabular-nums; container-type: inline-size}
         .beam-sidebar .text-grey {color: #526477 !important}
+        .beam-camera-number input[type=number] {appearance: textfield}
+        .beam-camera-number input::-webkit-inner-spin-button,
+        .beam-camera-number input::-webkit-outer-spin-button {appearance: none; margin: 0}
+        .beam-camera-number .q-field__append {padding-left: 4px}
+        .beam-slider-popup {width: min(22rem, calc(100vw - 2rem)); padding: 12px 16px 10px;
+                            font-variant-numeric: tabular-nums; color: #20364b}
+        .beam-slider-popup header, .beam-slider-popup footer {
+            display: flex; justify-content: space-between; align-items: baseline}
+        .beam-slider-popup header {font-weight: 600}
+        .beam-slider-popup output {color: #205782}
+        .beam-slider-popup footer {color: #526477; font-size: 12px}
         .beam-sidebar .beam-meter {display: grid; grid-template-columns: minmax(0,1.65fr)
                   minmax(0,.7fr) minmax(0,1.08fr); column-gap: .65rem; width: 100%}
         .beam-field {display: grid; column-gap: .25rem; align-items: baseline;
@@ -116,6 +130,37 @@ class Toolbar:
             ui.button('Quit', icon='power_settings_new', color='negative', on_click=on('quit'))
 
 
+class CameraSlider(DisableableElement, component='camera_slider.js'):
+    """Keep drag previews local. Only a release on the same readback can request a write."""
+
+    def __init__(self, view, action):
+        super().__init__()
+        self.props['logarithmic'] = action == 'exposure'
+        self.on('commit', lambda event: view.on(action, event.args)())
+
+    def configure(self, field, session, *, unit='', step=None, limits=None):
+        low, high = limits if limits is not None else (field.min, field.max)
+        valid = (session is not None and field.value is not None and -math.inf < low < high < math.inf
+                 and (low > 0 if self.props['logarithmic'] else step is not None and 0 < step < math.inf))
+        self.props['scale'] = dict(
+            camera=session.number, token=f'{session.number}/{session.revision}', low=low, high=high, value=field.value,
+            step=step, unit=unit, label=field.label,
+        ) if valid else None
+        self.set_visibility(valid)
+
+    def requested_value(self, event):
+        scale = self.props.get('scale')
+        if (not self.enabled or not scale or not isinstance(event, dict)
+                or event.get('token') != scale['token']):
+            return None
+        value = event.get('value')
+        if type(value) not in (int, float) or not scale['low'] <= value <= scale['high']:
+            return None
+        if scale['step'] == 1 and int(value) != value:
+            return None
+        return value
+
+
 class Settings:
     def __init__(self, view):
         on, cameras = view.on, view.cameras
@@ -136,9 +181,13 @@ class Settings:
                         self.format.on('update:model-value', on('pixel_format'))
                         self.readout = ui.select({}, label='Readout').classes('w-64')
                         self.readout.on('update:model-value', on('readout'))
-                        self.gain = ui.number('Gain', format='%.1f').classes('w-28')
+                        self.gain = ui.number('Gain').classes('beam-camera-number w-32')
                         self.gain.on('blur', on('gain'))
-                        self.exposure_range = ui.label('').classes('text-grey text-caption')
+                        with self.gain.add_slot('append'):
+                            self.gain_slider = CameraSlider(view, 'gain')
+                        with ui.column().classes('gap-0 text-caption').style('color: #526477') as self.limits:
+                            ui.label('Gain range')
+                            self.gain_range = ui.label('')
                     with ui.row().classes('items-center gap-3'):
                         self.binning = ui.select({}, label='Binning').classes('w-36')
                         self.binning.tooltip('Changing hardware binning restores the full frame and '
@@ -231,7 +280,8 @@ class Settings:
                                 self.capture_options[key] = box
                     ui.label('If live Gauss is off, Quick Save fits the single frame on demand. '
                              'Raw data always includes the entire camera ROI.').classes('text-caption text-grey')
-        self.hardware = [self.gain, self.binning, *self.roi, self.set_roi, self.reset_roi, self.readout]
+        self.hardware = [self.gain, self.gain_slider, self.binning, *self.roi,
+                         self.set_roi, self.reset_roi, self.readout]
 
 
 class FrameLabel(ui.element):
@@ -369,7 +419,10 @@ class LiveWidgets:
                             'display: grid; grid-template-columns: minmax(0, 1fr) auto; '
                             'gap: .25rem; align-items: center'
                         ):
-                            self.exposure = ui.number('Exp (us)', format='%.0f').classes('w-full min-w-0')
+                            self.exposure = ui.number('Exp (us)', format='%.0f').classes(
+                                'beam-camera-number w-full min-w-0')
+                            with self.exposure.add_slot('append'):
+                                self.exposure_slider = CameraSlider(view, 'exposure')
                             self.auto = ui.button('Auto Exp', icon='tune', on_click=on('auto')).props('flat dense')
                     with ui.column().classes('w-full gap-1 min-w-0'):
                         with ui.row().classes('w-full gap-1 items-baseline justify-between'):

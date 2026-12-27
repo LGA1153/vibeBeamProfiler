@@ -185,7 +185,15 @@ class GenTLCamera(GenICamCamera):
 
     def get_gain_info(self):
         node = self._node('Gain')
-        return dict(min=node.min, max=node.max, value=node.value) if node is not None else {}
+        if node is None:
+            return {}
+        try:
+            unit = node.unit
+        except Exception:
+            # Some GenApi nodes expose numeric gain without readable unit metadata.
+            unit = ''
+        return dict(min=node.min, max=node.max, value=node.value,
+                    unit=unit.strip() if isinstance(unit, str) else '')
 
     def set_gain(self, value):
         node = self._nodes.Gain

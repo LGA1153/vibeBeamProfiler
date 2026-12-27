@@ -150,7 +150,7 @@ class CameraStatus:
     offset_x: int = 0
     offset_y: int = 0
     exposure_us: float = 0.0
-    gain_db: float = 0.0          # float dB (MVS) / 0 (PVCAM)
+    gain_db: float = 0.0          # Legacy field for numeric gain in device units
     frame_rate: float = 0.0
     acquisition_mode: str = ""
     trigger_mode: str = ""
@@ -178,10 +178,11 @@ class CameraStatus:
     reverse: tuple[bool, bool] = (False, False)
     exposure_known: bool = True
     gain_known: bool = True
+    gain_unit: str = ""
 
     @property
     def gain_value(self) -> int | float:
-        """Value accepted by this camera's set_gain (PVCAM index or MVS dB)."""
+        """Value accepted by this camera's set_gain (PVCAM index or device gain)."""
         return self.gain_index if self.backend == "photometrics" else self.gain_db
 
     def summary(self) -> str:
@@ -204,7 +205,7 @@ class CameraStatus:
         elif self.backend == "gentl" and self.gain_known and self.is_connected:
             lines.append(f"  Gain:       {self.gain_db:g}")
         elif self.gain_db or (self.backend == "hikvision" and self.is_connected):
-            lines.append(f"  Gain:       {self.gain_db:.2f} dB")
+            lines.append(f"  Gain:       {self.gain_db:.2f} {self.gain_unit}".rstrip())
         if self.gain_name:
             lines.append(f"  Gain name:  {self.gain_name}")
         if self.bit_depth:
@@ -633,11 +634,11 @@ class BaseCamera:
         raise NotImplementedError
 
     def set_gain(self, value):
-        """Set gain.  MVS: float dB; PVCAM: int gain index."""
+        """Set numeric gain in device units or the integer PVCAM gain index."""
         raise NotImplementedError
 
     def get_gain(self):
-        """Get current gain.  MVS: float dB; PVCAM: int gain index."""
+        """Get numeric gain in device units or the integer PVCAM gain index."""
         raise NotImplementedError
 
     def get_exposure_limits(self) -> "tuple[float, float]":

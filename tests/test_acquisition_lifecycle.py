@@ -47,6 +47,8 @@ class TestAutomaticExposureRestart(unittest.TestCase):
 class TestCameraSummary(unittest.TestCase):
     def test_cooling_and_gain_do_not_depend_on_positive_numbers(self):
         mvs = CameraStatus(backend='hikvision', is_connected=True, gain_db=0.0)
+        self.assertIn('Gain:       0.00\n', mvs.summary())
+        mvs.gain_unit = 'dB'
         self.assertIn('0.00 dB', mvs.summary())
         self.assertNotIn('Temp:', mvs.summary())
         for temp in (-70.5, 0.0, 18.5):

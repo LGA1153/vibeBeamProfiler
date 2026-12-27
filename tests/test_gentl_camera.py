@@ -15,6 +15,29 @@ from tests.fake_camera import device
 from tests.test_camera_commands import SessionTest
 
 
+class TestGenTLGain(unittest.TestCase):
+    def test_gain_unit_is_optional_and_device_specific(self):
+        class UnreadableUnit(SimpleNamespace):
+            @property
+            def unit(self):
+                raise RuntimeError('Unit unavailable')
+
+        values = dict(min=0, max=24, value=1.5)
+        camera = GenTLCamera()
+        for node, expected in (
+            (SimpleNamespace(**values, unit=' dB '), 'dB'),
+            (SimpleNamespace(**values, unit='x'), 'x'),
+            (SimpleNamespace(**values, unit='  '), ''),
+            (SimpleNamespace(**values, unit=None), ''),
+            (SimpleNamespace(**values), ''),
+            (UnreadableUnit(**values), ''),
+        ):
+            with self.subTest(node=node), patch.object(camera, '_node', return_value=node):
+                self.assertEqual(camera.get_gain_info(), dict(**values, unit=expected))
+        with patch.object(camera, '_node', return_value=None):
+            self.assertEqual(camera.get_gain_info(), {})
+
+
 class TestGenTLOwnership(SessionTest):
     async def test_same_camera_on_another_transport_is_blocked_before_open(self):
         a = await self.cameras.connect(self.a, start=True)
