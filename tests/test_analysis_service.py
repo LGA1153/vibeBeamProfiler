@@ -29,6 +29,19 @@ def make_session():
 
 
 class TestAnalysisLifecycle(unittest.TestCase):
+    def test_demo_threshold_accepts_finite_counts_above_full_scale(self):
+        session = Measurements(demo=True)
+        session.configure(threshold=70000.5)
+        self.assertEqual(session.analysis_job()[2].threshold, 70000.5)
+        self.assertTrue(session.analysis.process_next())
+        self.assertEqual(session.latest_analysis().result.integration.status, 'empty')
+        for invalid in (math.inf, -math.inf, math.nan):
+            with self.assertRaises(ValueError):
+                session.configure(threshold=invalid)
+            self.assertEqual(session.options.threshold, 70000.5)
+        session.configure(threshold=-1)
+        self.assertEqual(session.options.threshold, 0)
+
     def test_configuration_change_during_frame_wait_leaves_new_frame_available(self):
         camera, session = make_session()
         read = camera.get_frame_snapshot

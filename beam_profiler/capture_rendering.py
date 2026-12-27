@@ -8,7 +8,7 @@ from matplotlib.figure import Figure
 from matplotlib.patches import Ellipse, Rectangle
 import matplotlib.patheffects as effects
 
-from .image_rendering import _preview_bgr, resize_frame
+from .image_rendering import INTEGRATION_WINDOW_COLOR, _preview_bgr, resize_frame
 from .plots import histogram
 from .quick_save import valid_fit
 from .presentation import (
@@ -22,20 +22,25 @@ _MUTED = '#516478'
 _OUTLINE = [effects.withStroke(linewidth=3.2, foreground='black'), effects.Normal()]
 
 
-def _mark(ax, measurement, metric, color, manual=False):
+def _mark(ax, measurement, metric, color, markers, manual=False):
     x, y = measurement.centroid_x, measurement.centroid_y
     style = dict(color=color, lw=1.2, path_effects=_OUTLINE)
     if manual:
         ax.axvline(x, **style)
         ax.axhline(y, **style)
-    ax.plot(x, y, 'o', markersize=5, fillstyle='none', **style)
+    if manual or markers.centroid:
+        ax.plot(x, y, 'o', markersize=5, fillstyle='none', **style)
+    if manual:
+        return
     shape = widths(measurement, metric)
-    if not shape.valid or manual:
+    if not shape.valid:
         return
     angle = 0 if metric == 'FWHM' else shape.theta
-    if metric != 'FWHM':
+    if markers.ellipse and metric != 'FWHM':
         ax.add_patch(Ellipse((x, y), shape.x, shape.y, angle=math.degrees(angle),
                              fill=False, **style))
+    if not markers.axes:
+        return
     for diameter, theta in ((shape.x, angle), (shape.y, angle + math.pi / 2)):
         dx, dy = diameter * math.cos(theta) / 2, diameter * math.sin(theta) / 2
         ax.plot([x - dx, x + dx], [y - dy, y + dy], '--', **style)
@@ -109,10 +114,15 @@ def render_capture(path, capture, result, options, saved):
               extent=(x-.5, x+width-.5, y+height-.5, y-.5))
     ax.set_xlim(view.x*w-.5, (view.x + 1/view.zoom)*w-.5)
     ax.set_ylim((view.y + 1/view.zoom)*h-.5, view.y*h-.5)
+    if capture.markers.integration_window and live.integration.box is not None:
+        # Match the pixel edges of the last attempted window, even on a skipped frame.
+        left, top, bw, bh = live.integration.box
+        ax.add_patch(Rectangle((left-.5, top-.5), bw, bh, fill=False, edgecolor=INTEGRATION_WINDOW_COLOR,
+                               lw=1.1, linestyle='--', path_effects=_OUTLINE))
     if live.integration.accepted:
-        _mark(ax, live, capture.metric, '#ffed41')
+        _mark(ax, live, capture.metric, '#ffed41', capture.markers)
     if options.alignment and capture.reference:
-        _mark(ax, capture.reference, capture.metric, 'magenta', capture.reference.manual)
+        _mark(ax, capture.reference, capture.metric, 'magenta', capture.markers, capture.reference.manual)
         delta = readouts(live, capture.metric, capture.settings.gaussian, units,
                          capture.reference, capture.overlay_mode).overlay
         ax.text(.018, .965, delta, transform=ax.transAxes, va='top', color='white',

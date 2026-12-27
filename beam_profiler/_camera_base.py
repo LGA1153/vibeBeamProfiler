@@ -298,7 +298,6 @@ class BaseCamera:
     can do something more efficient.
     """
 
-    supports_config_files = False
     controls = frozenset({'exposure', 'gain', 'roi', 'format', 'auto_exposure', 'readout'})
 
     # ---- shared frame-buffer infrastructure -------------------------
@@ -752,16 +751,6 @@ class BaseCamera:
 
     def software_trigger(self):
         """Issue a software trigger command."""
-        raise NotImplementedError
-
-    # ---- config save / load -----------------------------------------
-
-    def save_config(self, path: str) -> bool:
-        """Save camera parameters to file.  Returns True on success."""
-        raise NotImplementedError
-
-    def load_config(self, path: str) -> bool:
-        """Load camera parameters from file.  Returns True on success."""
         raise NotImplementedError
 
     # ---- network ----------------------------------------------------

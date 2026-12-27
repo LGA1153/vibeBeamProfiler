@@ -922,18 +922,6 @@ class PhotometricsCamera(BaseCamera):
             raise CameraError(f"sw_trigger failed: {exc}") from exc
 
     # ==================================================================
-    # Config save / load
-    # ==================================================================
-
-    def save_config(self, path: str) -> bool:
-        """PVCAM does not support feature save to file."""
-        return False
-
-    def load_config(self, path: str) -> bool:
-        """PVCAM does not support feature load from file."""
-        return False
-
-    # ==================================================================
     # Network
     # ==================================================================
 

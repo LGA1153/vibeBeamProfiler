@@ -28,7 +28,13 @@ PCIe sCMOS (PVCAM/PyVCAM) · Windows USB video cameras (DirectShow) · optional 
 2. Double-click **`VibeBeamProfiler.exe`**. The browser opens automatically and the terminal shows the server status. Python, uv and an internet connection are unnecessary on the receiving machine.
 3. To try synthetic data without a camera, open PowerShell in that folder and run `.\VibeBeamProfiler.exe --demo`. Install the appropriate vendor drivers for real hardware.
 
-If the browser closes, press **O** in the original terminal to reopen the running server.
+Only one instance of VibeBeamProfiler can run on a Windows computer at a time.
+Source launches, portable builds and `--demo` share this limit, even across different
+ports or installation folders. A second launch reports the conflict and exits before
+port selection or camera SDK initialization. The running instance stays active.
+`--help` and `--version` remain available.
+If the browser closes, press **O** in the original dashboard or open the URL in the
+original terminal. If a page already has control, the new page still requires **Take over**.
 Use **Quit** in the browser or **Q** in the dashboard and keep the terminal open until the app exits.
 
 ### From source
@@ -66,7 +72,7 @@ the driver reported success. This avoids repeated timeouts and retries.
 Before switching from automatic to manual exposure or gain, the app verifies
 that the corresponding camera auto mode switched off.
 Each configuration readback in the web app checks **TriggerMode**, **ExposureAuto**
-and **GainAuto**. If **Load** enables any of these, even during a partial load,
+and **GainAuto**. If any of these are enabled,
 the app names the setting and keeps acquisition stopped.
 Live acquisition temporarily switches a single-frame or finite-burst camera
 to **Continuous** and restores the previous mode on stop. If the app cannot
@@ -510,10 +516,12 @@ spots or a broad halo can escape the multiple-spot warning. If that light
 belongs in your measurement, compare with Full ROI and check the effect of
 analysis resolution on small spots.
 
-If a change in bit depth lowers the ADC maximum below **Thr**, the app warns
-and reduces both the displayed and applied threshold to the new maximum.
-For example, 1500 becomes 255 when switching from 12 to 8 bits. Values already
-in range stay unchanged.
+**Thr** is a nonnegative absolute count and may exceed the current full scale.
+Within a run, switching cameras, changing bit depth or restarting acquisition
+preserves the current value. For example, 1500 stays at 1500 after switching
+from 12 to 8 bits, excluding even saturated pixels. With Thr set to 255,
+pixels equal to 255 after background subtraction still pass. Thr leaves the
+raw image, Peak, Power and saturation checks unchanged.
 
 Click **Bg** to start a capture. `Bg: Capturing` appears while the app waits for
 10 distinct new frames. A timeout fails the capture. **Clr** immediately cancels
@@ -540,7 +548,7 @@ overlay, Alignment deltas, and Set Ref use the averaged measurements.
 
 The window resets after camera or measurement-setting changes, including
 exposure, gain, auto exposure, ROI, readout/pixel format, integration mode, background, threshold,
-Gaussian computation, and camera-config loading. Metric, unit, colormap, and
+and Gaussian computation. Metric, unit, colormap, and
 reference changes do not reset it. Averaging is for responsive relative
 comparison; it does not add calibration or metrology-grade accuracy.
 
@@ -650,7 +658,7 @@ opens a camera or starts acquisition.
 | **Disconnect** | Cancel retries and release the selected camera. Releasing the active camera leaves the others in standby. |
 | **Disconnect All** | Attempt every release and return to **Idle** when all succeed. You can connect again without restarting. |
 
-Exposure, gain, ROI, pixel format, readout and configuration controls apply
+Exposure, gain, ROI, pixel format and readout controls apply
 to the active camera. When none is streaming they apply to the selected
 standby device. **Auto Exp** and **Bg** need an active source. Releasing
 a standby device leaves live measurements and the average intact.
@@ -818,14 +826,9 @@ and fractional inputs retain the same bin boundaries. Raw frames and measurement
   the sampling window and system scheduling.
 
 **Settings panel** (toggle via header ⚙ button, 5 tabs):
-- **Camera** includes startup restore, pixel format, gain and exposure limits. PVCAM **Readout** lists the port, speed, gain and bit depth. **Save** and **Load** are specific to the MVS settings file `runtime/camera_config.cfg`. Acquisition pauses for SDK file operations. Hardware settings are read back even after a partial failure.
+- **Camera** includes startup restore, pixel format, gain and exposure limits. PVCAM **Readout** lists the port, speed, gain and bit depth.
   The readout menu shows numeric indices when labels are unavailable. It skips modes
   without valid port, speed and gain indices.
-  With the standard launcher, the installation path may include non-ASCII characters.
-  **Save** replaces the previous file only when the SDK reports success and the new file is nonempty.
-  **Load** rejects missing or empty files without interrupting acquisition.
-  If the app attempts a load but cannot verify the resulting settings, any
-  retained background still shows `Bg: ON (stale)` after reconnection.
 - **ROI** uses center coordinates CX/CY and dimensions in pixels, checked against
   the sensor bounds. MVS rounds each offset and dimension down to a valid step
   from its own minimum. Click **Full** to restore the largest frame available
@@ -842,8 +845,34 @@ and fractional inputs retain the same bin boundaries. Raw frames and measurement
   Change **Max px** and leave the field to set a preview width limit. Leaving the value
   unchanged keeps automatic sizing. Reload the page to restore automatic sizing after
   a change. This setting leaves the camera ROI, measurements and histogram unchanged.
-- **Analysis** includes Adaptive and Full ROI modes, metric selection, pixel size, delta font and averaging controls. **Analysis px** is editable only in Full ROI. Cropping or resetting the camera ROI and switching cameras preserve this limit. Narrower frames use their native width.
+  **Show ellipse**, **Show axes** and **Show centroid** independently control the outline,
+  crossed axes and center ring for both the live beam and the **Set Ref** reference.
+  All three default to on. **Show axes** draws the major and minor axes for D4σ and 1/e²
+  or the horizontal and vertical spans for FWHM. Hiding these marks leaves the cursor,
+  manual target crosshair and delta text visible.
+  **Show integration window** appears only in **Adaptive** mode and defaults to off.
+  A dashed blue box on the live image marks the last area integrated on the current frame,
+  even with averaging enabled. If the window fails to converge, the box shows the last
+  attempt. No box appears if integration never started. All four switches control the
+  live image and the Quick Save PNG without changing measurements. The app saves changes
+  to these switches automatically in `runtime/display.json` and restores them on startup.
+  All cameras and Demo share these settings. **Full ROI** hides the integration window
+  switch and keeps your choice for the next time you use **Adaptive**.
+- **Analysis** includes Adaptive and Full ROI modes, metric selection, pixel size, delta font and averaging controls. **Analysis px** is editable only in Full ROI. Cropping or resetting the ROI preserves that camera's limit. Narrower frames use their native width.
 - **Quick Save** selects readouts and plots for the PNG, with independent options for raw data and metadata.
+
+**Display and analysis preferences** survive restarts. The app saves them automatically
+in `runtime/display.json`. Numeric inputs commit when they lose focus.
+
+- All cameras and Demo share **Colormap**, **Overlay**, **Delta font**, the Results width metric
+  and the D4σ, FWHM and Gauss switches under **Compute**. Live Gauss and Quick Save fitting are independent.
+- Each camera remembers the Results unit, integration mode, **Analysis px**, **Average** and **Frames**.
+  Matching requires the same backend and a verified serial number or MAC address. Generic USB video
+  and unidentified cameras keep these choices for the current connection only. Demo has its own
+  choices. Analysis options set with no camera connected become defaults for new cameras.
+- Unknown or unequal pixel spacing keeps readings in px. Each launch starts with empty averaging
+  history and fresh defaults for **Thr**, background and reference. Changing these preferences
+  does not write to camera hardware.
 
 The active metric, threshold and analysis settings persist across refreshes
 and takeovers, including **1/e²**. At least one
@@ -884,6 +913,12 @@ The 1920×1080 PNG reproduces the current zoom, colormap, units and readouts
 in a layout without browser controls. If the displayed frame has expired or
 the source changed, the app asks you to retry to avoid saving a different frame.
 
+The PNG uses the ellipse, axes, centroid and integration window settings from the
+frame on screen when you click. Hiding the ellipse in **Display** still lets you
+save D4σ readouts. Turning off **Quick Save → Alignment** omits the reference beam,
+manual target and alignment deltas from the PNG. **Quick Save** controls the
+readouts, plots and companion files independently.
+
 **Settings → Quick Save** remembers your choices in `runtime/quick_save.json`.
 By default the PNG includes centroid, D4σ, angle, ellipticity, FWHM, peak,
 relative power, Gaussian 1/e² diameters, fit angle, R², fit center, amplitude,
@@ -913,14 +948,14 @@ the same frame under the same base name.
 1. Select a camera in **Available** and click **Connect** to start streaming. For an existing standby session, select the camera in **Connected** and click **Start**.
 2. Click **Auto Exp** — exposure targets 90% of ADC full scale and succeeds within 85–95%. A blocked/absent beam restores the previous exposure; an unreachable target or camera error is shown as a warning/error rather than success
 3. Block the laser, click **Bg** in Background to capture a background frame at the same exposure, then unblock. Background subtraction is now active
-4. If the window is unstable or D4σ is noisy, check background and exposure first. Adjust **Thr** in small steps and check how much the width changes. Excessive Thr can underestimate width. The threshold limit follows the bit depth (255 at 8-bit, 4095 at 12-bit, 65535 at 16-bit).
+4. If the window is unstable or D4σ is noisy, check background and exposure first. Adjust **Thr** in small steps and check how much the width changes. Excessive Thr can underestimate width. Check the current threshold after switching cameras or bit depth.
 5. A known pitch defaults to µm when both output spacings match. Use the dropdown next to Results to select available units. An unknown pitch keeps measurements in px.
 6. Read beam widths from the Results panel. Switch the **metric dropdown** (D4σ / FWHM / 1/e²) to compare different width measures. Enable Gaussian fit in Settings → Analysis to see 1/e² and R²
 7. For a steadier readout, enable **Average** in Settings → Analysis, choose the frame window, and watch `AVG n/N` fill. Use **Reset** before starting a new comparison.
 
 ### Beam alignment with the reference overlay
 
-Live and reference marks follow the metric selected in **Results**. D4σ and 1/e²
+Live and reference marks follow the metric selected in **Results**. By default, D4σ and 1/e²
 each show their own ellipse. A missing Gaussian fit leaves only the centroid
 for that mark. FWHM shows horizontal and vertical spans centered on the centroid,
 matching the width markers on the profiles. A manual target keeps its full crosshair.
@@ -948,7 +983,7 @@ Unicode paths are supported. The extension selects the encoder. Peaks above
 255 are scaled to 255. Negative and nonfinite values appear black. Use
 `camera.get_latest_frame()` for the acquired grayscale array. With no frame, no file is
 written. Encoding or writing failures raise an exception and preserve the
-previous file. **Save** in the browser saves camera settings.
+previous file.
 
 `camera.get_latest_frame()` can return the same frame repeatedly. With
 `timeout` in seconds, timed reads return each frame at most once and return
@@ -991,6 +1026,8 @@ beam_profiler/               # Core library
 ├── status_console.py        # Read-only status, Windows terminal and shortcuts
 ├── runtime_log.py           # Asynchronous rotating logs and recent events
 ├── application_state.py     # Per-camera state, readbacks and image snapshots
+├── display_preferences.py   # Display choices and per-source analysis settings
+├── single_instance.py       # Prevent simultaneous launches
 ├── preferences.py           # Startup selection and manual pixel pitches
 ├── camera_session.py        # Connections, source switching and release
 ├── camera_recovery.py       # Health policy and identity-checked retries

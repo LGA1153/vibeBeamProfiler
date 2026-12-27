@@ -327,39 +327,6 @@ class TestSingleCamera(SessionTest):
         self.assertIsNone(self.stream.analysis_job())
         self.assertEqual(s.phase, 'Readback failed')
 
-    async def test_config_load_with_failed_validation_cannot_revalidate_an_old_background(self):
-        self.controls.config_path.write_bytes(b'camera features')
-        for accepted in (True, False):
-            with self.subTest(accepted=accepted):
-                s = await self.cameras.connect(self.a, start=True)
-                await self.capture(s, 7)
-                known = s.config
-                camera = s.manager
-                camera.supports_config_files = True
-
-                def load(path):
-                    # The SDK can apply black level and other untracked settings
-                    # before either rejecting the file or breaking manual mode.
-                    camera.get_profiler_status = Mock(side_effect=CameraError('Unsafe trigger mode'))
-                    return accepted
-
-                camera.load_config = load
-                with self.assertRaisesRegex(CameraError, 'Unsafe trigger mode'):
-                    await self.controls.load_config(s)
-                self.assertIs(s.config, known)
-                self.assertEqual(s.phase, 'Readback failed')
-                self.assertIsNone(self.stream.analysis_job())
-                self.assertFalse(self.bus.streaming)
-                await self.cameras.reconnect(s)
-                self.assertEqual(s.phase, 'Standby')
-                self.assertEqual(s.dark_frame.mean(), 7)
-                reasons = s.image.stale_reasons
-                await self.cameras.start(s)
-                await self.capture(s, 8)
-                self.assertFalse(s.image.stale_reasons)
-                await self.cameras.disconnect(s)
-                self.assertIn('camera config load', reasons)
-
     async def test_conflicting_pvcam_depth_preserves_previous_config_and_stays_idle(self):
         s = await self.cameras.connect(self.a, start=True)
         known = s.config

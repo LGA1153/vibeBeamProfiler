@@ -5,7 +5,6 @@ Provides:
   - Complete parameter read/write (float, int, enum, bool, string, command)
   - Pixel format enumeration and selection
   - ROI management with sensor limits
-  - Config save/load (camera feature file)
   - Network status (GigE)
   - Dark frame capture
   - Thread-safe frame streaming → numpy float32 arrays
@@ -27,7 +26,6 @@ from ctypes import (
     sizeof,
 )
 from ipaddress import IPv4Address
-from pathlib import Path
 
 import numpy as np
 
@@ -112,13 +110,6 @@ _TRANSPORT_NAMES = {
 }
 
 
-def _feature_path(path: str) -> str:
-    # MVS 4.7 encodes file names as ASCII. The web entry point already sets
-    # the working directory to runtime, even in a non-ASCII installation path.
-    file = Path(path)
-    return file.name if file.parent == Path.cwd() else str(file)
-
-
 def _enumerate_mvs_descriptors() -> list:
     """Own descriptor copies because MVS can recycle the list on the next scan."""
     device_list = MV_CC_DEVICE_INFO_LIST()
@@ -175,7 +166,6 @@ def _mvs_device_info(index: int, info) -> DeviceInfo:
 class HikvisionCamera(BaseCamera):
     """Manages a single Hikvision camera for beam profiling."""
 
-    supports_config_files = True
     _grab_settings: GrabSettings | None = None
 
     def __init__(self):
@@ -519,7 +509,7 @@ class HikvisionCamera(BaseCamera):
         return self._read_status(profiling=False)
 
     def get_profiler_status(self) -> CameraStatus:
-        """Reject configuration files that undo the profiler's acquisition setup."""
+        """Verify the manual, free-running modes required by the profiler."""
         return self._read_status(profiling=True)
 
     def _read_status(self, *, profiling: bool) -> CameraStatus:
@@ -528,8 +518,7 @@ class HikvisionCamera(BaseCamera):
             return s
 
         if profiling:
-            # A feature file may partially apply even when the SDK reports a
-            # load failure. Check modes before accepting exposure and gain.
+            # Check modes before accepting exposure and gain.
             def manual_mode(name: str, off: int) -> dict | None:
                 node = self._read_control_mode(name)
                 if node and node['value'] != off:
@@ -966,22 +955,6 @@ class HikvisionCamera(BaseCamera):
         ret = self._cam.MV_CC_SetCommandValue("TriggerSoftware")
         if ret != 0:
             raise CameraError(f"TriggerSoftware failed: 0x{ret & 0xFFFFFFFF:08X}")
-
-    # ==================================================================
-    # Config save / load
-    # ==================================================================
-
-    def save_config(self, path: str) -> bool:
-        """Save all camera parameters to a feature file."""
-        if not self._cam:
-            return False
-        return self._cam.MV_CC_FeatureSave(_feature_path(path)) == 0
-
-    def load_config(self, path: str) -> bool:
-        """Load camera parameters from a feature file."""
-        if not self._cam:
-            return False
-        return self._cam.MV_CC_FeatureLoad(_feature_path(path)) == 0
 
     # ==================================================================
     # Network (GigE)

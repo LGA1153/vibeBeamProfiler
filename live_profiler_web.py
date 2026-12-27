@@ -11,6 +11,7 @@ import socket
 import sys
 
 from beam_profiler.runtime_log import RuntimeLog
+from beam_profiler.single_instance import InstanceError, single_instance
 from beam_profiler.status_console import StatusConsole, interactive
 
 
@@ -119,15 +120,22 @@ def main(argv=None, *, runtime_dir: Path | None = None):
     if args.gentl_cti is not None:
         args.gentl_cti = args.gentl_cti.resolve()
 
-    try:
-        server_port = _select_server_port(args.port, args.native, allow_lan=args.allow_lan)
-    except _PortSelectionError as exc:
-        parser.error(str(exc))
     if args.native and importlib.util.find_spec('webview') is None:
         parser.error('--native requires optional pywebview. Omit --native to use the browser.')
     runtime = (runtime_dir or _ROOT / 'runtime').resolve()
+    try:
+        with single_instance(runtime):
+            server_port = _select_server_port(args.port, args.native, allow_lan=args.allow_lan)
+            _serve(args, server_port, runtime, sys.argv[1:] if argv is None else argv)
+    except InstanceError as exc:
+        parser.exit(1, f'{exc}\n')
+    except _PortSelectionError as exc:
+        parser.error(str(exc))
+
+
+def _serve(args, server_port, runtime, argv):
     with RuntimeLog(runtime / 'logs', server_port) as journal:
-        flags = ' '.join(sys.argv[1:] if argv is None else argv)
+        flags = ' '.join(argv)
         log.info('VibeBeamProfiler %s | Python %s | %s', VERSION, sys.version.split()[0],
                  flags or 'Default startup')
         if not args.native and args.port is None and server_port != _DEFAULT_WEB_PORT:

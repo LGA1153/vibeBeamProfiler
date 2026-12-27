@@ -121,6 +121,7 @@ class TestPortCommandLine(unittest.TestCase):
     @patch('live_profiler_web._port_is_available', return_value=False)
     def test_explicit_conflict_exits_before_ui_or_camera_startup(self, available):
         with patch.object(sys, 'argv', ['live_profiler_web.py', '--port', '9000']), \
+                patch('live_profiler_web.single_instance', return_value=contextlib.nullcontext()), \
                 patch('nicegui.ui.run') as run_ui, \
                 patch('beam_profiler.camera_session.enumerate_all_devices_with_errors') as enumerate_devices, \
                 contextlib.redirect_stderr(io.StringIO()):

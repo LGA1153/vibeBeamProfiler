@@ -15,7 +15,7 @@ import numpy as np
 from ._camera_base import BaseCamera, DeviceInfo, CameraStatus
 from .beam_analysis import BeamResult
 from .measurement_statistics import DEFAULT_AVERAGE_WINDOW_SIZE
-from .preferences import StartupPreferences, valid_pixel_pitch
+from .preferences import StartupPreferences, SwitchSettings, valid_pixel_pitch
 
 PIXEL_SIZE_UM = {
     'MV-CS200-10UM': 2.4,
@@ -25,6 +25,8 @@ PIXEL_SIZE_UM = {
 }
 ROI = tuple[int, int, int, int]
 READOUT_INDICES = ('port', 'speed_index', 'gain_index')
+COLORMAPS = ['inferno', 'viridis', 'plasma', 'magma', 'gray', 'hot', 'jet']
+OVERLAY_MODES = {'position': 'ΔXY', 'size': 'ΔSize', 'theta': 'Δθ'}
 
 
 @dataclass(frozen=True)
@@ -176,6 +178,16 @@ class BackgroundSnapshot:
         return changes
 
 
+@dataclass(frozen=True)
+class AnalysisProfile:
+    """Choices for one source. No pixels, previous samples or absolute threshold."""
+
+    max_width: int = 512
+    average: bool = False
+    window_size: int = DEFAULT_AVERAGE_WINDOW_SIZE
+    adaptive: bool = True
+
+
 @dataclass
 class ImageState:
     """Mutable only on the event loop. Background pixels are never edited in place."""
@@ -188,6 +200,7 @@ class ImageState:
     background_version: int = 0
     stale_reasons: tuple[str, ...] = ()
     restored: bool = False
+    profile: AnalysisProfile = AnalysisProfile()
 
     @classmethod
     def for_model(cls, model: str) -> ImageState:
@@ -337,13 +350,17 @@ class CameraSession:
 
 
 @dataclass(frozen=True)
-class AnalysisOptions:
-    max_width: int = 512
+class AnalysisOptions(AnalysisProfile):
     threshold: float = 0.0
     gaussian: bool = False
-    average: bool = False
-    window_size: int = DEFAULT_AVERAGE_WINDOW_SIZE
-    adaptive: bool = True
+
+
+@dataclass(frozen=True)
+class BeamMarkers(SwitchSettings):
+    ellipse: bool = True
+    axes: bool = True
+    centroid: bool = True
+    integration_window: bool = False
 
 
 @dataclass
@@ -354,6 +371,7 @@ class DisplayOptions:
     cmap: str = 'inferno'
     delta_font: int = 84
     overlay_mode: str = 'position'
+    markers: BeamMarkers = BeamMarkers()
 
     def enabled_metrics(self, gaussian: bool) -> list[str]:
         return [metric for metric, enabled in (

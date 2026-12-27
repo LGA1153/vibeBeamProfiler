@@ -8,9 +8,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 import cv2
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.patches import Ellipse, Rectangle
 import numpy as np
 
+from beam_profiler.application_state import Reference
 from beam_profiler.quick_save import SaveOptions, save_capture
+from tests.test_beam_analysis import synthetic_gaussian
 from tests.fake_camera import Gate
 from tests.web_fixture import WebTest
 
@@ -31,6 +35,73 @@ class TestQuickSave(WebTest):
         shot = self.publish(value)
         await self.tick(self.browser)
         return shot
+
+    async def test_png_keeps_the_displayed_markers_when_switches_change_between_frames(self):
+        image = (200 * synthetic_gaussian(3, 2, 18, shape=(48, 64))).astype(np.float32)
+        self.session.manager._publish_frame(image, {})
+        self.assertTrue(self.stream.analysis.process_next())
+        await self.tick(self.browser)
+        await self.click(self.browser, 'Set Ref')
+        await self.tick(self.browser)
+        settings = self.view.settings
+        keys = [self.key]
+        for box in (settings.markers['axes'], settings.markers['centroid'],
+                    settings.markers['ellipse'], settings.show_integration_window):
+            box.value = not box.value
+            await self.tick(self.browser)
+            keys.append(self.key)
+        self.assertEqual(len(set(keys)), len(keys))
+        first, _, ellipse_only, hidden, window_only = keys
+        settings.show_integration_window.value = False
+        settings.markers['axes'].value = True
+        await self.tick(self.browser)
+        axes_only = self.key
+        await self.saver.configure(SaveOptions(gaussian=False, plots=False))
+
+        # Inspect the PNG artists before the renderer clears the figure.
+        drawn = []
+        print_png = FigureCanvasAgg.print_png
+
+        def record(canvas, *args, **kwargs):
+            fig = canvas.figure
+            ax = fig.axes[0]
+            drawn.append(dict(
+                windows=[p.get_bbox().bounds for p in ax.patches if isinstance(p, Rectangle)],
+                ellipses=sum(isinstance(p, Ellipse) for p in ax.patches),
+                centers=sum(line.get_marker() == 'o' for line in ax.lines),
+                axes=sum(line.get_linestyle() == '--' for line in ax.lines),
+                delta=any('ΔXY' in text.get_text() for text in ax.texts),
+                labels=[text.get_text() for text in fig.texts],
+            ))
+            return print_png(canvas, *args, **kwargs)
+
+        with patch.object(FigureCanvasAgg, 'print_png', record):
+            for key in (first, ellipse_only, hidden, window_only, axes_only):
+                await self.view.on('quick_save', dict(capture=key, x=.25, y=.25, zoom=2))()
+        self.assertEqual(len(drawn), 5)
+        self.assertEqual([row['ellipses'] for row in drawn], [2, 2, 0, 0, 0])
+        self.assertEqual([row['centers'] for row in drawn], [2, 0, 0, 0, 0])
+        self.assertEqual([row['axes'] for row in drawn], [4, 0, 0, 0, 4])
+        x, y, w, h = self.stream.latest_analysis().result.integration.box
+        self.assertEqual([row['windows'] for row in drawn], [[], [], [], [(x-.5, y-.5, w, h)], []])
+        for row in drawn:
+            self.assertTrue(row['delta'])
+            self.assertIn('Centroid  X, Y', row['labels'])
+            self.assertIn('D4σ  major × minor', row['labels'])
+
+    async def test_alignment_gates_manual_target_independently_of_beam_markers(self):
+        self.stream.configure(adaptive=False)
+        self.session.image.reference = Reference(30, 20)
+        for box in self.view.settings.markers.values():
+            box.value = False
+        await self.show(20)
+        capture = self.view.state.captures[self.key]
+        for alignment in (True, False):
+            options = SaveOptions(gaussian=False, plots=False, alignment=alignment)
+            path = await asyncio.to_thread(save_capture, self.saver.folder, capture, options, datetime.now())
+            image = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_COLOR)
+            magenta = cv2.inRange(image[:, :1200], (230, 0, 230), (255, 20, 255))
+            self.assertEqual(cv2.countNonZero(magenta) > 0, alignment)
 
     async def test_fit_on_demand_and_optional_files_use_decoded_frame(self):
         self.assertFalse(self.view.bar.quick.enabled)

@@ -7,10 +7,8 @@ from dataclasses import replace
 import logging
 import math
 from numbers import Integral
-from pathlib import Path
 
 from ._camera_base import BaseCamera, CameraError, CameraIdentityError, CameraStatus, DeviceInfo
-from ._file_output import staged_output
 from .application_state import (
     READOUT_INDICES, CameraConfiguration, CameraSession, ImageState, PixelPitch, SavedCamera,
     valid_pixel_pitch,
@@ -287,27 +285,3 @@ def apply_connection(session: CameraSession, config: CameraConfiguration,
     session.image.apply_pitch(detected_pitch)
     warnings.extend(apply_readback(session, config))
     return warnings
-
-
-def save_config(manager: BaseCamera, path: Path) -> Path:
-    """Replace a good snapshot only after the SDK has written a new one."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with staged_output(path, suffix=path.suffix) as staging:
-        if not manager.save_config(str(staging)):
-            raise CameraError('Camera SDK rejected the config save')
-        check_config_file(staging)
-    return path
-
-
-def check_config_file(path: Path) -> None:
-    if not path.is_file():
-        raise FileNotFoundError(f'Camera config not found: {path}')
-    if path.stat().st_size == 0:
-        raise CameraError(f'Camera config is empty: {path}')
-
-
-def load_config(manager: BaseCamera, path: Path) -> Path:
-    check_config_file(path)
-    if manager.load_config(str(path)) is False:
-        raise CameraError('Camera SDK rejected the config load')
-    return path

@@ -3,6 +3,7 @@
 import math
 import unittest
 from unittest.mock import patch
+from xml.etree import ElementTree
 
 import numpy as np
 
@@ -298,6 +299,62 @@ class TestAdaptivePage(WebTest):
         self.camera.manager._publish_frame(data, {})
         self.assertTrue(self.stream.analysis.process_next())
         return self.stream.latest_analysis()
+
+    async def test_window_toggle_uses_live_pixel_edges_without_resetting_measurements(self):
+        toggle = self.view.settings.show_integration_window
+        self.assertTrue(toggle.visible)
+        self.assertFalse(toggle.value)
+        self.view.state.width = 83  # Rounding gives different horizontal and vertical scales.
+        self.frame(self.beam)
+        current = self.frame(np.roll(self.beam, 6, axis=1))
+        await self.tick(self.browser)
+        original = self.live.image.content
+        self.assertNotIn('<rect', original)
+        toggle.value = True
+        await self.tick(self.browser)
+        root = ElementTree.fromstring(f'<svg>{self.live.image.content}</svg>')
+        rect = root.find("g[@class='beam-marks']/rect")
+        x, y, w, h = current.result.integration.box
+        self.assertEqual([float(rect.get(k)) for k in ('x', 'y', 'width', 'height')],
+                         [x * 83 / 64, y * 62 / 48, w * 83 / 64, h * 62 / 48])
+        self.assertEqual(rect.get('fill'), 'none')
+        self.assertTrue(rect.get('stroke-dasharray'))
+        toggle.value = False
+        await self.tick(self.browser)
+        self.assertEqual(self.live.image.content, original)
+        self.assertIs(self.stream.latest_analysis(), current)
+        self.assertEqual(self.live.average.text, 'AVG 2/10')
+
+    async def test_window_follows_attempts_mode_and_page_ownership(self):
+        settings = self.view.settings
+        settings.show_integration_window.value = True
+        failed = self.frame(self.beam + 1.5)
+        self.assertEqual(failed.result.integration.status, 'limit')
+        await self.tick(self.browser)
+        self.assertIn('<rect', self.live.image.content)
+        self.assertNotIn('<ellipse', self.live.image.content)
+        self.assertFalse(self.live.reference.enabled)
+        self.frame(np.zeros_like(self.beam))
+        await self.tick(self.browser)
+        self.assertNotIn('<rect', self.live.image.content)
+        settings.integration.value = 'full'
+        self.assertFalse(settings.show_integration_window.visible)
+        self.frame(self.beam)
+        await self.tick(self.browser)
+        self.assertNotIn('<rect', self.live.image.content)
+        settings.integration.value = 'adaptive'
+        self.assertTrue(settings.show_integration_window.visible)
+        self.frame(self.beam)
+        stale = self.view.on('markers')
+        other = self.build_page()
+        await self.click(other, 'Take over')
+        await self.tick(other)
+        self.assertTrue(other.view.settings.show_integration_window.value)
+        self.assertIn('<rect', other.view.live.image.content)
+        other.view.settings.show_integration_window.value = False
+        stale()
+        await self.tick(other)
+        self.assertNotIn('<rect', other.view.live.image.content)
 
     async def test_invalid_frame_cannot_replace_reference_or_enter_average(self):
         self.assertTrue(self.stream.options.adaptive)

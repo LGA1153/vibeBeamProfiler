@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 import logging
 from pathlib import Path
 from typing import Literal
@@ -14,7 +14,8 @@ from .camera import DeviceInfo, enumerate_all_devices_with_errors, get_camera_cl
 from ._camera_base import CameraError, CameraIdentityError, CameraNotAvailable, CameraStopError
 from ._gentl_discovery import producer_key
 from .application_state import (
-    CameraConfiguration, CameraSession, DisplayOptions, ImageState, PendingConnection, SavedCamera,
+    AnalysisProfile, CameraConfiguration, CameraSession, DisplayOptions, ImageState,
+    PendingConnection, SavedCamera,
 )
 from .camera_operations import (
     OpenSuperseded, apply_connection, apply_readback, camera_log, check_restoration,
@@ -24,6 +25,7 @@ from .camera_operations import (
 from .camera_recovery import CameraRecovery
 from .control import Control, Lease
 from .camera_controls import CameraControls
+from .display_preferences import DisplayPreferences
 from .measurements import Measurements
 from .preferences import StartupPreferences, matching_devices, startup_target
 
@@ -80,6 +82,8 @@ class CameraSessionController:
         self.measurements = Measurements(demo)
         self.display = DisplayOptions()
         self.demo_image = ImageState()
+        self.profiles: dict[str, AnalysisProfile] = {}
+        self.display_units: dict[str, str] = {}
         self.operation_lock = asyncio.Lock()
         self._waiting: list[_Request] = []
         self.drivers: dict[str, type] | None = None
@@ -207,7 +211,7 @@ class CameraSessionController:
 
     @asynccontextmanager
     async def paused_for_settings(self, session: CameraSession, *, roi_write=False,
-                                  config_loaded=False, readout: dict | None = None):
+                                  readout: dict | None = None):
         """Always verify a write before restarting, even if the SDK rejected it."""
         active = self.active is session
         session.busy = True
@@ -221,15 +225,8 @@ class CameraSessionController:
                 success = True
             finally:
                 # A rejected speed or gain write may have changed the port.
-                try:
-                    await self._refresh_configuration(
-                        session, translate_reference=success and roi_write, readout=readout)
-                finally:
-                    # Even a partial load may change settings outside the saved
-                    # snapshot. A failed readback must not erase that fact.
-                    if config_loaded and session.image.mark_background_stale('camera config load'):
-                        self.notify('Background may be stale after camera config load. Recapture Bg.',
-                                    'warning')
+                await self._refresh_configuration(
+                    session, translate_reference=success and roi_write, readout=readout)
         finally:
             try:
                 # A failed stop or readback detaches the source from analysis.
@@ -313,17 +310,71 @@ class CameraSessionController:
         async with self.operation('preference', None, lease):
             self._remember(replace(self.preferences, restore_last_camera=enabled))
 
+    def display_preferences(self) -> DisplayPreferences:
+        """Detach mutable event-loop state before sending it to an I/O worker."""
+        return DisplayPreferences(replace(self.display), self.measurements.options.gaussian,
+                                  self.profiles.copy(), self.display_units.copy())
+
+    def restore_display(self, settings: DisplayPreferences) -> None:
+        self.display = replace(settings.display)
+        self.profiles = settings.profiles.copy()
+        self.display_units = settings.units.copy()
+        self.measurements.configure(gaussian=settings.gaussian, **asdict(self.profile_for(None)))
+
+    def _source_key(self, session: CameraSession | None) -> str | None:
+        if session is None:
+            return 'demo' if self.demo else 'default'
+        if (session.unverified_handle or session.device.identity_hint
+                or session.device.backend == 'usb' or session.config is None):
+            return None
+        return session.identity
+
+    def profile_for(self, session: CameraSession | None) -> AnalysisProfile:
+        if session is not None:
+            return session.image.profile
+        return self.profiles.get(self._source_key(None), AnalysisProfile())
+
+    def set_profile(self, session: CameraSession | None, *, lease: Lease, **changes) -> None:
+        self._check(lease)
+        if self.active is not None and session is not self.active:
+            raise CameraError('Camera session has changed')
+        profile = replace(self.profile_for(session), **changes)
+        self.measurements.configure(**asdict(profile))
+        if session is not None:
+            session.image.profile = profile
+        key = self._source_key(session)
+        if key:
+            self.profiles[key] = profile
+
+    def set_unit(self, session: CameraSession | None, unit: str, *, lease: Lease) -> None:
+        self._check(lease)
+        if session is None and not self.demo:
+            return
+        image = session.image if session else self.demo_image
+        image.set_unit(unit)
+        key = self._source_key(session)
+        if key:
+            self.display_units[key] = unit
+
+    def _restore_unit(self, session: CameraSession | None) -> None:
+        image = session.image if session else self.demo_image
+        unit = self.display_units.get(self._source_key(session))
+        if unit and (unit == 'px' or image.pixel_size_um is not None):
+            image.set_unit(unit)
+
     async def set_pixel_pitch(self, session: CameraSession | None, value: float | None, *,
                               lease: Lease | None = None) -> None:
         """Apply a display edit immediately, without locking or writing to the camera."""
         self._check(lease)
         if self.demo:
             self.demo_image.set_pitch(value)
+            self._restore_unit(None)
             return
         if (session is None or self.sessions.get(session.number) is not session
                 or session.config is None or session.unverified_handle):
             raise CameraError('Camera session has changed')
         session.image.set_pitch(value)
+        self._restore_unit(session)
         identity = session.identity
         if identity and session.device.backend != 'usb' and not session.device.identity_hint:
             self._remember(self.preferences.with_pitch(identity, session.image.manual_pitch_um))
@@ -414,7 +465,9 @@ class CameraSessionController:
             pitches = self.preferences.manual_pitch_um
             cached = not initialize and mac in self._cache and device.stable_id not in self._cache
             manual = mac in pitches and device.stable_id not in pitches
-            use_mac_cache = (not original and (cached or manual)
+            display = any(mac in choices and device.stable_id not in choices
+                          for choices in (self.profiles, self.display_units))
+            use_mac_cache = (not original and (cached or manual or display)
                              and matching_devices(self.discovery_targets, mac) == [device])
             if original == mac or use_mac_cache:
                 selection = replace(device, serial='')
@@ -539,8 +592,15 @@ class CameraSessionController:
                 if manual is None:
                     manual = pitches[mac]
                 self._remember(self.preferences.with_pitch(mac, None).with_pitch(identity, manual))
+            if mac and mac != identity:
+                for choices in (self.profiles, self.display_units):
+                    if mac in choices:
+                        choices.setdefault(identity, choices.pop(mac))
         warnings = apply_connection(session, config, saved, issues, from_cache=pending.from_cache,
                                     detected_pitch=pending.detected_pitch, manual_pitch_um=manual)
+        if saved is None:
+            session.image.profile = self.profiles.get(self._source_key(session), self.profile_for(None))
+            self._restore_unit(session)
         session.pending_connection = None
         if actual.backend == 'photometrics' and identity:
             session.manager.remember_device_info(actual)
@@ -666,7 +726,10 @@ class CameraSessionController:
     def _activate(self, session: CameraSession) -> None:
         session.phase, session.desired_active = 'Active', True
         session.revision += 1
-        self.notify(self.measurements.select(session), 'warning')
+        if self.active is not session:
+            # The previous stream is stopped. Install the profile before waking analysis.
+            self.measurements.configure(**asdict(session.image.profile))
+        self.measurements.select(session)
         camera_log(f'Acquisition started on #{session.number} {session.device.model}')
 
     async def _stop_driver(self, session: CameraSession, *, temporary=False) -> None:

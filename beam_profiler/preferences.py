@@ -1,6 +1,6 @@
-"""Persist camera startup intent and manual pixel pitches, never SDK data."""
+"""Persist user preferences separately from camera SDK data."""
 
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 import json
 import math
 from numbers import Real
@@ -8,6 +8,36 @@ from pathlib import Path
 
 from ._camera_base import DeviceInfo, _stable_camera_id
 from ._file_output import staged_output
+
+
+def write_settings(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Windows readers can briefly deny replacement. Retry in the I/O worker.
+    with staged_output(path, retry_delays=(0.01, 0.025, 0.05, 0.1, 0.2)) as temp:
+        temp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+
+
+@dataclass(frozen=True)
+class SwitchSettings:
+    """A group of independent checkboxes with defaults for missing or invalid values."""
+
+    @classmethod
+    def read(cls, path: Path):
+        try:
+            data = json.loads(path.read_text(encoding='utf-8-sig'))
+        except FileNotFoundError:
+            return cls()
+        if not isinstance(data, dict):
+            raise ValueError(f'Invalid settings in {path.name}')
+        return cls.from_mapping(data)
+
+    @classmethod
+    def from_mapping(cls, data: dict):
+        return cls(**{f.name: data[f.name] for f in fields(cls)
+                      if isinstance(data.get(f.name), bool)})
+
+    def write(self, path: Path) -> None:
+        write_settings(path, asdict(self))
 
 
 def valid_pixel_pitch(value) -> bool:
@@ -83,11 +113,7 @@ class StartupPreferences:
             raise
 
     def write(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        # Windows readers can briefly deny replacement. Retry in the I/O worker.
-        with staged_output(path, retry_delays=(0.01, 0.025, 0.05, 0.1, 0.2)) as temp:
-            temp.write_text(json.dumps(asdict(self), indent=2, ensure_ascii=False) + '\n',
-                            encoding='utf-8')
+        write_settings(path, asdict(self))
 
     def opened(self, device: DeviceInfo, active: bool) -> 'StartupPreferences':
         last = LastCamera(device.backend, device.stable_id, active) if device.stable_id else None

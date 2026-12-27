@@ -1,7 +1,6 @@
 """Device selection must be checked before any acquisition settings are written."""
 
 import asyncio
-from contextlib import chdir
 import ctypes
 import tempfile
 from pathlib import Path
@@ -220,7 +219,7 @@ class TestHikvisionSelection(unittest.TestCase):
         with self.assertRaisesRegex(CameraError, 'closed'):
             self.camera.software_trigger()
 
-    def test_profile_readback_after_config_load_requires_free_running_manual_modes(self):
+    def test_profile_readback_requires_free_running_manual_modes(self):
         self.camera.open_selected(self.selected, exposure_us=5000, gain=0)
         self.camera.get_int_param = dict(WidthMax=640, HeightMax=480, Width=640, Height=480,
                                          OffsetX=0, OffsetY=0).get
@@ -231,21 +230,14 @@ class TestHikvisionSelection(unittest.TestCase):
         self.camera.get_enum_param = nodes.get
         self.handle.MV_CC_SetEnumValue.reset_mock()
         for node, mode in (('TriggerMode', 'On'), ('ExposureAuto', 'Continuous'), ('GainAuto', 'Once')):
-            for result in (0, 7):
-                with self.subTest(node=node, result=result):
-                    def load(path):
-                        # A failed load may have already applied some features.
-                        nodes[node] = dict(symbolic=mode, value=1)
-                        return result
-
-                    self.handle.MV_CC_FeatureLoad.side_effect = load
-                    self.assertEqual(self.camera.load_config('simulated.cfg'), result == 0)
-                    # Raw SDK users can still inspect trigger and auto settings.
-                    self.assertTrue(self.camera.get_status().is_connected)
-                    with self.assertRaisesRegex(CameraError, node):
-                        read_camera_configuration(self.camera)
-                    nodes[node] = dict(symbolic='Off', value=0)
-                    self.assertEqual(read_camera_configuration(self.camera).status.width, 640)
+            with self.subTest(node=node):
+                nodes[node] = dict(symbolic=mode, value=1)
+                # Raw SDK users can still inspect trigger and auto settings.
+                self.assertTrue(self.camera.get_status().is_connected)
+                with self.assertRaisesRegex(CameraError, node):
+                    read_camera_configuration(self.camera)
+                nodes[node] = dict(symbolic='Off', value=0)
+                self.assertEqual(read_camera_configuration(self.camera).status.width, 640)
         self.handle.MV_CC_SetEnumValue.assert_not_called()
 
     def test_status_requires_readable_offsets_exposure_and_gain(self):
@@ -404,22 +396,6 @@ class TestHikvisionSelection(unittest.TestCase):
         self.assertTrue(self.camera.set_pixel_format(name))
         self.handle.MV_CC_SetEnumValue.assert_called_with('PixelFormat', code)
         self.handle.MV_CC_SetEnumValueByString.assert_not_called()
-
-    def test_feature_files_in_non_ascii_runtime_use_the_same_ascii_filename(self):
-        self.camera.open_selected(self.selected, exposure_us=10000, gain=0)
-        self.handle.MV_CC_FeatureSave.return_value = self.handle.MV_CC_FeatureLoad.return_value = 0
-        with tempfile.TemporaryDirectory() as folder:
-            runtime = Path(folder) / '\u5149\u675f'
-            runtime.mkdir()
-            with chdir(runtime):
-                path = runtime / 'camera_config.cfg'
-                self.assertTrue(self.camera.save_config(str(path)))
-                self.assertTrue(self.camera.load_config(str(path)))
-                self.handle.MV_CC_FeatureSave.assert_called_once_with(path.name)
-                self.handle.MV_CC_FeatureLoad.assert_called_once_with(path.name)
-                other = Path(folder) / path.name
-                self.camera.load_config(str(other))
-                self.handle.MV_CC_FeatureLoad.assert_called_with(str(other))
 
     def test_frame_grabber_vendor_field_does_not_break_mixed_device_scans(self):
         details = SimpleNamespace(chModelName=b'Model', chSerialNumber=b'GRABBER',

@@ -10,11 +10,11 @@ import cv2
 from matplotlib import colormaps
 import numpy as np
 
-from .application_state import Reference
+from .application_state import COLORMAPS, BeamMarkers, Reference
 from .beam_analysis import BeamResult
 from .presentation import image_axis_angle_degrees, widths
 
-COLORMAPS = ['inferno', 'viridis', 'plasma', 'magma', 'gray', 'hot', 'jet']
+INTEGRATION_WINDOW_COLOR = '#52baff'
 MAX_ZOOM = 32
 
 
@@ -64,7 +64,8 @@ def frame_to_rgba(frame: np.ndarray, cmap_name: str = 'inferno',
 
 def make_svg_overlay(result, img_w: int, img_h: int,
                      cross='lime', ellipse_c='yellow', axis_c='cyan',
-                     width='1', *, metric: str | None = None) -> str:
+                     width='1', *, metric: str | None = None,
+                     markers: BeamMarkers = BeamMarkers()) -> str:
     """Draw measured widths or a manual target in display coordinates.
 
     Standalone callers without a metric retain the historical fit preference.
@@ -72,10 +73,11 @@ def make_svg_overlay(result, img_w: int, img_h: int,
     """
     cx = result.centroid_x
     cy = result.centroid_y
-    svg = (
-        f'<circle cx="{cx}" cy="{cy}" r="3" fill="none" stroke="{cross}" stroke-width="{width}"/>'
-    )
-    if getattr(result, 'manual', False):
+    manual = getattr(result, 'manual', False)
+    svg = ''
+    if manual or markers.centroid:
+        svg = f'<circle cx="{cx}" cy="{cy}" r="3" fill="none" stroke="{cross}" stroke-width="{width}"/>'
+    if manual:
         sw = float(width) + 0.5
         return svg + (
             f'<line x1="0" y1="{cy}" x2="{img_w}" y2="{cy}" '
@@ -87,7 +89,7 @@ def make_svg_overlay(result, img_w: int, img_h: int,
     if metric is None:
         metric = '1/e²' if result.gauss_r2 > 0 and result.gauss_wx > 0 else 'D4σ'
     shape = widths(result, metric)
-    if not shape.valid:
+    if not shape.valid or (metric == 'FWHM' and not markers.axes):
         return svg
     wm, wn = shape.x / 2, shape.y / 2
     if metric == 'FWHM':
@@ -100,12 +102,15 @@ def make_svg_overlay(result, img_w: int, img_h: int,
                     f'stroke="{axis_c}" stroke-width="{width}"/>')
     elif wm > 0 and wn > 0:
         theta = shape.theta
-        angle_deg = image_axis_angle_degrees(theta)
-        svg += (
-            f'<ellipse cx="{cx}" cy="{cy}" rx="{wm}" ry="{wn}" '
-            f'transform="rotate({angle_deg} {cx} {cy})" '
-            f'fill="none" stroke="{ellipse_c}" stroke-width="{width}"/>'
-        )
+        if markers.ellipse:
+            angle_deg = image_axis_angle_degrees(theta)
+            svg += (
+                f'<ellipse cx="{cx}" cy="{cy}" rx="{wm}" ry="{wn}" '
+                f'transform="rotate({angle_deg} {cx} {cy})" '
+                f'fill="none" stroke="{ellipse_c}" stroke-width="{width}"/>'
+            )
+        if not markers.axes:
+            return svg
         ct = math.cos(theta)
         st = math.sin(theta)
         # Major axis line
@@ -234,7 +239,7 @@ def overlay_font_size(requested: int, delta: str, width: int, height: int) -> in
 
 def render_overlay(result: BeamResult, geometry: tuple[int, int, int, int],
                    reference: Reference | None, delta: str, font_size: int,
-                   *, metric: str | None = None) -> str:
+                   *, metric: str | None = None, markers: BeamMarkers = BeamMarkers()) -> str:
     width, height, frame_width, frame_height = geometry
     sx, sy = width / frame_width, height / frame_height
 
@@ -245,18 +250,24 @@ def render_overlay(result: BeamResult, geometry: tuple[int, int, int, int],
                        d4sigma_wx=r.d4sigma_wx * sx, d4sigma_wy=r.d4sigma_wy * sy,
                        fwhm_x=r.fwhm_x * sx, fwhm_y=r.fwhm_y * sy)
 
-    live = (make_svg_overlay(scaled(Reference.measured(result)), width, height, metric=metric)
+    live = (make_svg_overlay(scaled(Reference.measured(result)), width, height, metric=metric, markers=markers)
             if result.integration.accepted else '')
     fixed = make_svg_overlay(scaled(reference), width, height, cross='magenta',
                              ellipse_c='magenta', axis_c='magenta', width='1.5',
-                             metric=metric) if reference else ''
-    if not (live or fixed):
-        return ''
+                             metric=metric, markers=markers) if reference else ''
+    window = ''
+    if markers.integration_window and result.integration.box is not None:
+        # The slice bounds are pixel edges. Even with averaging, this is the
+        # current frame's last integrated rectangle, including skipped attempts.
+        x, y, w, h = result.integration.box
+        window = (f'<rect x="{x * sx}" y="{y * sy}" width="{w * sx}" height="{h * sy}" '
+                  f'fill="none" stroke="{INTEGRATION_WINDOW_COLOR}" stroke-width="1.5" stroke-dasharray="7 5"/>')
+    shapes = window + fixed + live
     # A second, non-scaling stroke stays one screen pixel wider on each side.
     # A drop-shadow inside the transformed group would grow with magnification.
-    marks = (f'<g class="beam-marks"><g class="beam-outline">{fixed}{live}</g>'
-             f'{fixed}{live}</g>')
-    if not (live and fixed):
+    marks = f'<g class="beam-marks"><g class="beam-outline">{shapes}</g>{shapes}</g>' if shapes else ''
+    # Delta text depends on the measurement and reference, even if both are hidden.
+    if not (result.integration.accepted and reference and delta):
         return marks
     text = (f'<text x="12" y="{font_size * 1.2}" font-size="{font_size}" font-weight="bold" '
             f'fill="white" stroke="black" stroke-width="3" '

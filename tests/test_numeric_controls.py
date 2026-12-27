@@ -216,8 +216,7 @@ class TestNumericControls(WebTest):
             await self.blur(gain, float(gain.props['model-value']))
             self.assertEqual(self.bus.events, events)
 
-    async def test_readout_ports_are_distinct_and_unsupported_file_actions_disabled(self):
-        self.camera.supports_config_files = False
+    async def test_readout_ports_are_distinct(self):
         configs = tuple(dict(port=i, port_name=name, speed_index=0, speed_name='Fast',
                              gain_index=1, gain_name='Low', bit_depth=16)
                         for i, name in enumerate(('Port A', 'Port B')))
@@ -227,12 +226,17 @@ class TestNumericControls(WebTest):
         self.assertIn('Port A', self.settings.readout.options[0])
         self.assertIn('Port B', self.settings.readout.options[1])
         self.assertEqual(self.settings.readout.value, 1)
-        self.assertFalse(self.settings.save.enabled)
-        self.assertFalse(self.settings.load.enabled)
-        self.camera.supports_config_files = True
-        self.view.sync()
-        self.assertTrue(self.settings.save.enabled)
-        self.assertTrue(self.settings.load.enabled)
+
+    async def test_only_quick_save_remains_and_old_camera_commands_are_rejected(self):
+        buttons = self.buttons[self.browser.client.id]
+        self.assertIn('Quick Save', buttons)
+        before = self.bus.events.copy()
+        for name in ('Save', 'Load'):
+            self.assertNotIn(name, buttons)
+            with self.assertRaisesRegex(ValueError, 'Unknown action'):
+                self.view._dispatch(name.lower())
+        self.assertEqual(self.bus.events, before)
+        self.assertTrue(self.camera.is_streaming)
 
     async def test_readout_menu_falls_back_to_indices_and_excludes_unusable_modes(self):
         valid = dict(port=1, speed_index=2, gain_index=1)

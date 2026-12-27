@@ -10,14 +10,14 @@ from typing import TYPE_CHECKING, Callable, Literal
 from ._camera_base import BaseCamera, CameraError
 from .application_state import READOUT_INDICES, BackgroundSnapshot, CameraConfiguration, CameraSession
 from .auto_exposure import AutoExposureResult, AutoExposureStatus
-from .camera_operations import check_config_file, load_config, run_io, save_config, set_readout
+from .camera_operations import run_io, set_readout
 from .control import Lease
 
 if TYPE_CHECKING:
     from .camera_session import CameraSessionController
 
 
-_WriteKind = Literal['exposure', 'gain', 'format', 'readout', 'roi', 'auto_exposure', 'save', 'load']
+_WriteKind = Literal['exposure', 'gain', 'format', 'readout', 'roi', 'auto_exposure']
 
 
 def _auto_expose(manager: BaseCamera, *, cancel: threading.Event):
@@ -39,17 +39,12 @@ class CameraControls:
         async with cameras.operation('settings', session, lease):
             if revision != session.revision or not session.ready:
                 raise CameraError('Camera changed before the requested operation')
-            if kind in ('save', 'load') and not session.manager.supports_config_files:
-                raise CameraError('This camera does not support SDK configuration files')
-            if kind not in ('save', 'load') and kind not in session.manager.controls:
+            if kind not in session.manager.controls:
                 raise CameraError(f'This camera does not support changing {kind}')
-            if kind == 'load':
-                check_config_file(self.config_path)
             if kind == 'auto_exposure' and cameras.active is not session:
                 raise CameraError('Start the selected camera first')
             async with cameras.paused_for_settings(
-                    session, roi_write=kind == 'roi', config_loaded=kind == 'load',
-                    readout=readout) as manager:
+                    session, roi_write=kind == 'roi', readout=readout) as manager:
                 if kind == 'auto_exposure':
                     with session.capturing('auto_exposure') as cancel:
                         if cameras.superseded(session):
@@ -123,18 +118,6 @@ class CameraControls:
         for key in READOUT_INDICES:
             if config.get(key) is not None and actual.readout.get(key) != config[key]:
                 raise CameraError(f'Readout mismatch for {key}')
-
-    @property
-    def config_path(self):
-        return self.cameras.runtime_dir / 'camera_config.cfg'
-
-    async def save_config(self, session, *, lease=None):
-        result, _ = await self._write(session, save_config, self.config_path, kind='save', lease=lease)
-        return result
-
-    async def load_config(self, session, *, lease=None):
-        result, _ = await self._write(session, load_config, self.config_path, kind='load', lease=lease)
-        return result
 
     def clear_background(self, session: CameraSession, *, lease=None) -> None:
         cameras = self.cameras

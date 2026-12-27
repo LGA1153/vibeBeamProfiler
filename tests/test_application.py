@@ -7,6 +7,9 @@ from unittest.mock import Mock, patch
 
 from beam_profiler import _camera_base
 from beam_profiler.application import ProfilerApplication
+from beam_profiler.application_state import AnalysisProfile, BeamMarkers
+from beam_profiler.control import ControlLost
+from beam_profiler.display_preferences import DisplayPreferences
 from beam_profiler.preferences import StartupPreferences
 from live_profiler_web import _build_argument_parser
 from tests.fake_camera import FakeBus, Gate, device
@@ -54,6 +57,142 @@ class TestStartup(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bus.scans, 0)
         self.assertFalse(self.bus.events)
         self.assertEqual(self.path.read_bytes(), before)
+
+    async def test_display_preferences_survive_demo_and_camera_restarts_independently(self):
+        self.choice.with_pitch(self.choice.last_camera.identity, 2.4).write(self.path)
+        camera_data = self.path.read_bytes()
+        quick = self.folder / 'quick_save.json'
+        quick.write_text('{"centroid": true, "alignment": false}', encoding='utf-8')
+        quick_data = quick.read_bytes()
+        app = await self.start(demo=True)
+        self.assertFalse(app.display_path.exists())
+        selection = BeamMarkers(axes=False, centroid=False, integration_window=True)
+        app.set_markers(selection, lease=app.cameras.control.enter('demo'))
+        await app.shutdown()
+        self.assertEqual(self.path.read_bytes(), camera_data)
+        self.assertEqual(quick.read_bytes(), quick_data)
+        second = await self.start()
+        self.assertEqual(second.cameras.active.device.serial, 'B')
+        self.assertEqual(second.cameras.display.markers, selection)
+        self.assertTrue(second.quick_save.options.centroid)
+        self.assertFalse(second.quick_save.options.alignment)
+        changed = replace(selection, ellipse=False)
+        second.set_markers(changed, lease=second.cameras.control.enter('camera'))
+        await second.shutdown()
+        third = await self.start(demo=True)
+        self.assertEqual(third.cameras.display.markers, changed)
+        self.assertEqual(self.path.read_bytes(), camera_data)
+        self.assertEqual(quick.read_bytes(), quick_data)
+
+    async def test_display_preferences_validate_each_switch_and_isolate_damaged_json(self):
+        path = self.folder / 'display.json'
+        path.write_text('{"axes": false, "centroid": 0, "ellipse": "false", '
+                        '"integration_window": true, "other": true}', encoding='utf-8-sig')
+        app = await self.start(demo=True)
+        self.assertEqual(app.cameras.display.markers, BeamMarkers(axes=False, integration_window=True))
+        await app.shutdown()
+        path.write_text('{', encoding='utf-8')
+        self.choice.write(self.path)
+        app = await self.start()
+        self.assertEqual(app.cameras.active.device.serial, 'B')
+        self.assertEqual(app.cameras.display.markers, BeamMarkers())
+        self.assertTrue(any('display settings' in msg and kind == 'warning'
+                            for msg, kind in app.cameras.notifications))
+        await app.shutdown()
+        self.assertEqual(path.read_text(encoding='utf-8'), '{')
+
+    async def test_idle_defaults_anonymous_camera_and_demo_are_separate(self):
+        app = await self.start()
+        c = app.cameras
+        lease = c.control.enter('preferences')
+        c.set_profile(None, lease=lease, adaptive=False, max_width=768)
+        app.display_changed(lease=lease)
+        self.bus.devices = [device('')]
+        await c.refresh()
+        session = await c.connect(c.devices[0], start=True)
+        self.assertEqual(c.measurements.options.max_width, 768)
+        c.set_profile(session, lease=lease, max_width=1280, window_size=32)
+        await c.set_pixel_pitch(session, 2.4)
+        c.set_unit(session, 'mm', lease=lease)
+        app.display_changed(lease=lease)
+        self.assertEqual(c.measurements.options.max_width, 1280)
+        await app.shutdown()
+        settings = DisplayPreferences.read(app.display_path)
+        self.assertEqual(settings.profiles, {'default': AnalysisProfile(adaptive=False, max_width=768)})
+        self.assertFalse(settings.units)
+        demo = await self.start(demo=True)
+        c = demo.cameras
+        self.assertTrue(c.measurements.options.adaptive)
+        lease = c.control.enter('demo')
+        c.set_profile(None, lease=lease, average=True, window_size=55)
+        c.set_profile(None, lease=lease, average=False)
+        demo.display_changed(lease=lease)
+        await demo.shutdown()
+        self.bus.devices = [device('B')]
+        real = await self.start(camera=0)
+        self.assertEqual(real.cameras.active.image.profile, settings.profiles['default'])
+        await real.shutdown()
+        demo = await self.start(demo=True)
+        self.assertFalse(demo.cameras.measurements.options.average)
+        self.assertEqual(demo.cameras.measurements.options.window_size, 55)
+
+    async def test_verified_mac_choices_follow_new_serial_and_legacy_file_is_untouched(self):
+        original = device('', mac='A0-B1-C2-D3-E4-F5')
+        self.bus.devices = [replace(original, serial='A', model='MV-CS200-10UM')]
+        profile = AnalysisProfile(adaptive=False, average=True, window_size=25)
+        path = self.folder / 'display.json'
+        DisplayPreferences(profiles={original.mac_id: profile}, units={original.mac_id: 'mm'}).write(path)
+        legacy = self.folder / 'camera_config.cfg'
+        legacy.write_bytes(b'previous SDK file')
+        app = await self.start(camera=0)
+        camera = app.cameras.active
+        self.assertEqual(camera.image.display_unit, 'mm')
+        self.assertEqual(camera.image.profile, profile)
+        await app.shutdown()
+        settings = DisplayPreferences.read(path)
+        self.assertEqual(settings.profiles, {camera.identity: profile})
+        self.assertEqual(settings.units, {camera.identity: 'mm'})
+        self.assertEqual(legacy.read_bytes(), b'previous SDK file')
+
+    async def test_display_write_keeps_latest_choice_through_takeover_and_quit(self):
+        app = await self.start(demo=True)
+        first = app.cameras.control.enter('first')
+        gate = Gate()
+        write = DisplayPreferences.write
+
+        def slow_write(markers, path):
+            gate.wait()
+            write(markers, path)
+
+        with patch.object(DisplayPreferences, 'write', slow_write):
+            app.set_markers(BeamMarkers(axes=False), lease=first)
+            try:
+                self.assertTrue(await asyncio.to_thread(gate.entered.wait, 3))
+                owner = app.cameras.control.take_over('second')
+                app.set_markers(BeamMarkers(axes=False, centroid=False), lease=owner)
+                app.set_markers(BeamMarkers(), lease=owner)
+                with self.assertRaises(ControlLost):
+                    app.set_markers(BeamMarkers(ellipse=False), lease=first)
+                self.assertEqual(app.cameras.display.markers, BeamMarkers())
+                closing = asyncio.create_task(app.shutdown(lease=owner))
+                await asyncio.wait({closing}, timeout=.05)
+                self.assertFalse(closing.done())
+            finally:
+                gate.release.set()
+            self.assertTrue(await closing)
+        self.assertTrue(app.display_path.exists())
+        self.assertEqual(BeamMarkers.read(app.display_path), BeamMarkers())
+
+    async def test_failed_display_write_warns_keeps_live_choice_and_retries_on_exit(self):
+        app = await self.start(demo=True)
+        selection = BeamMarkers(centroid=False)
+        with patch.object(DisplayPreferences, 'write', side_effect=PermissionError('busy')):
+            app.set_markers(selection, lease=app.cameras.control.enter('test'))
+            await app._display_write
+        self.assertEqual(app.cameras.display.markers, selection)
+        self.assertEqual(app.cameras.notifications[-1][1], 'warning')
+        await app.shutdown()
+        self.assertEqual(BeamMarkers.read(app.display_path), selection)
 
     async def test_failed_sdk_is_never_scanned_opened_or_finalized(self):
         self.choice.write(self.path)

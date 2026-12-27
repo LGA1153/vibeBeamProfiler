@@ -11,7 +11,7 @@ import time
 from nicegui import app, context, ui
 
 from .application import ProfilerApplication
-from .application_state import CameraSession, ImageState, Reference, valid_pixel_pitch
+from .application_state import BeamMarkers, CameraSession, ImageState, Reference, valid_pixel_pitch
 from .camera_operations import camera_log
 from .camera_session import StartAfterConnectError
 from .control import ControlLost, Lease
@@ -24,7 +24,6 @@ from .presentation import (
 )
 from .analysis_service import frame_conversion_warning
 from .quick_save import Capture, SaveOptions
-from .utils import max_value_for_bit_depth
 from .web_widgets import LiveWidgets, Settings, Toolbar
 
 
@@ -186,9 +185,6 @@ class MainView:
                 errors = ', '.join(f'{k}: {v}' for k, v in self.cameras.scan_errors.items())
                 self.cameras.notify(errors or f'Found {count} camera(s)',
                                     'warning' if errors or not count else 'positive')
-            elif action in ('save', 'load'):
-                verb = 'saved to' if action == 'save' else 'loaded from'
-                self.cameras.notify(f'Config {verb} runtime/{result.name}', 'positive')
         except ControlLost:
             return
         except StartAfterConnectError as exc:
@@ -213,6 +209,10 @@ class MainView:
             return
         if action == 'restore':
             return cameras.set_restore(self.settings.restore.value, lease=lease)
+        if action == 'markers':
+            markers = BeamMarkers(**{k: box.value for k, box in self.settings.markers.items()},
+                                  integration_window=self.settings.show_integration_window.value)
+            return self.application.set_markers(markers, lease=lease)
         if action == 'save_options':
             options = SaveOptions(**{k: box.value for k, box in self.settings.capture_options.items()})
             return self._save(options=options)
@@ -242,7 +242,7 @@ class MainView:
             if self.state.seen.pop('pitch', None) != value:
                 return cameras.set_pixel_pitch(s, value, lease=lease)
             return
-        if action in ('exposure', 'gain', 'auto', 'set_roi', 'reset_roi', 'save', 'load',
+        if action in ('exposure', 'gain', 'auto', 'set_roi', 'reset_roi',
                       'readout', 'pixel_format', 'capture', 'clear_bg'):
             if s is None:
                 return
@@ -276,7 +276,6 @@ class MainView:
                     return controls.set_readout(s, s.config.readout_configs[index], lease=lease)
                 return
             command = {'reset_roi': controls.reset_roi, 'auto': controls.auto_expose,
-                       'save': controls.save_config, 'load': controls.load_config,
                        'capture': controls.capture_background}[action]
             return command(s, lease=lease)
         self._display_action(action, *args)
@@ -325,9 +324,9 @@ class MainView:
             if display.metric not in enabled:
                 display.metric = enabled[0]
         elif action == 'integration':
-            self.stream.configure(adaptive=settings.integration.value == 'adaptive')
+            self.cameras.set_profile(self.bound, lease=self.lease, adaptive=settings.integration.value == 'adaptive')
         elif action == 'average':
-            self.stream.configure(average=settings.average.value)
+            self.cameras.set_profile(self.bound, lease=self.lease, average=settings.average.value)
         elif action == 'reset_average':
             self.stream.invalidate()
         elif action in ('analysis_width', 'window', 'font', 'threshold'):
@@ -340,13 +339,14 @@ class MainView:
                 if action == 'font':
                     display.delta_font = min(200, max(12, int(value)))
                 elif action == 'window':
-                    self.stream.configure(window_size=int(value))
+                    self.cameras.set_profile(self.bound, lease=self.lease, window_size=int(value))
                 elif action == 'analysis_width':
-                    self.stream.configure(max_width=min(2048, max(128, int(value))))
+                    self.cameras.set_profile(self.bound, lease=self.lease, max_width=min(2048, max(128, int(value))))
                 else:
-                    self.cameras.notify(self.stream.configure(threshold=float(value)), 'warning')
+                    self.stream.configure(threshold=float(value))
         elif action == 'unit':
-            self.image.set_unit('um' if live.unit.value == 'µm' else live.unit.value)
+            unit = 'um' if live.unit.value == 'µm' else live.unit.value
+            self.cameras.set_unit(self.bound, unit, lease=self.lease)
         elif action == 'cmap':
             display.cmap = settings.cmap.value
         elif action == 'display_width':
@@ -381,6 +381,9 @@ class MainView:
                 live.reference.props('color=primary')
         else:
             raise ValueError(f'Unknown action {action}')
+        if action in ('metric', 'compute', 'integration', 'average', 'window', 'analysis_width',
+                      'font', 'unit', 'cmap', 'overlay_mode'):
+            self.application.display_changed(lease=self.lease)
 
     def _sync_devices(self, prefer=None):
         cameras, bar, seen = self.cameras, self.bar, self.state.seen
@@ -441,9 +444,6 @@ class MainView:
         panel.readout.set_enabled('readout' in controls)
         live.exposure.set_enabled('exposure' in controls)
         panel.gain.set_enabled('gain' in controls)
-        files = ready and target.manager.supports_config_files
-        panel.save.set_enabled(files)
-        panel.load.set_enabled(files)
         panel.format.set_enabled('format' in controls and target.device.backend != 'photometrics')
         live.auto.set_enabled('auto_exposure' in controls and self.stream.active is target)
         live.capture.set_enabled(ready and self.stream.active is target)
@@ -521,29 +521,25 @@ class MainView:
             if panel.pitch.label != self.image.pitch_source:
                 panel.pitch.set_label(self.image.pitch_source)
             options, display = self.stream.options, self.cameras.display
+            profile = options if active or self.cameras.demo else self.cameras.profile_for(self.bound)
             panel.restore.value = self.cameras.preferences.restore_last_camera
-            panel.integration.value = 'adaptive' if options.adaptive else 'full'
-            panel.analysis_width.set_enabled(not options.adaptive)
-            panel.average.value = options.average
+            panel.integration.value = 'adaptive' if profile.adaptive else 'full'
+            panel.analysis_width.set_enabled(not profile.adaptive)
+            panel.show_integration_window.set_visibility(profile.adaptive)
+            panel.show_integration_window.value = display.markers.integration_window
+            for key, field in panel.markers.items():
+                field.value = getattr(display.markers, key)
+            panel.average.value = profile.average
             for key, field in panel.metrics.items():
                 field.value = options.gaussian if key == 'gaussian' else getattr(display, key)
             metrics = display.enabled_metrics(options.gaussian)
             if metrics != live.metric.options or live.metric.value != display.metric:
                 live.metric.set_options(metrics, value=display.metric)
-            if self.bound and self.bound.config:
-                maximum = max_value_for_bit_depth(self.bound.config.bit_depth)
-                if not self.stream.active and options.threshold > maximum:
-                    maximum = None
-            else:
-                maximum = max_value_for_bit_depth(self.stream.bit_depth) if self.cameras.demo else None
-            if live.threshold.props.get('max') != maximum:
-                live.threshold.max = maximum
-                seen.pop('threshold', None)
             for key, field, value in (
                 ('pitch', panel.pitch, self.image.pixel_size_um),
-                ('analysis_width', panel.analysis_width, options.max_width),
+                ('analysis_width', panel.analysis_width, profile.max_width),
                 ('threshold', live.threshold, options.threshold),
-                ('window', panel.window, options.window_size),
+                ('window', panel.window, profile.window_size),
                 ('font', panel.font, display.delta_font),
             ):
                 if key not in seen or seen[key] != value:
@@ -713,19 +709,23 @@ class MainView:
         frame = publication.frame_snapshot.frame if publication else None
         for label, value in zip(live.cursor, self.units.cursor(frame, self.state.cursor)):
             label.set_text(value)
+        markers = display.markers
+        if not options.adaptive and markers.integration_window:
+            markers = replace(markers, integration_window=False)
         svg = ''
         if result:
             geometry = self.state.geometry
             font = overlay_font_size(display.delta_font, fields.overlay, *geometry[:2])
-            svg = render_overlay(result, geometry, self.image.reference, fields.overlay, font,
-                                 metric=display.metric)
+            svg = render_overlay(
+                result, geometry, self.image.reference, fields.overlay, font, metric=display.metric,
+                markers=markers)
         state = self.state
-        key = self._remember_capture(publication)
+        key = self._remember_capture(publication, markers)
         self.bar.quick.set_enabled(key is not None and not self.application.quick_save.busy)
         live.image.present(state.image, svg, state.scene, state.view_revision, state.viewport,
                            labels, reference, key)
 
-    def _remember_capture(self, publication):
+    def _remember_capture(self, publication, markers: BeamMarkers):
         state = self.state
         if publication is None:
             state.captures.clear()
@@ -734,7 +734,7 @@ class MainView:
         units, reference, background = self.units, self.image.reference, background_status(camera)
         # A cursor/status update during a long exposure must not cause a new
         # JPEG decode or evict the image the user can still see.
-        view = (state.image_key, units, reference, display.metric, display.overlay_mode, background)
+        view = (state.image_key, units, reference, display.metric, display.overlay_mode, background, markers)
         if state.captures and state.seen.get('capture') == view:
             return str(state.capture_id)
         job = self.stream.analysis_job()
@@ -745,7 +745,8 @@ class MainView:
         key = str(state.capture_id)
         state.captures[key] = Capture(
             publication, job[2], camera.config if camera else None, camera.identity if camera else None,
-            units, reference, state.viewport, display.cmap, display.metric, display.overlay_mode, background)
+            units, reference, state.viewport, display.cmap, display.metric, display.overlay_mode, background,
+            markers=markers)
         # Keep only a short decode backlog. Frames are shared, never copied.
         limit = min(8, max(2, 128 * 1024**2 // publication.frame_snapshot.frame.nbytes))
         while len(state.captures) > limit:

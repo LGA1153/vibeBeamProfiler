@@ -2,7 +2,8 @@
 
 from nicegui import ui
 
-from .image_rendering import COLORMAPS, MAX_ZOOM, DisplayImage, Viewport
+from .application_state import COLORMAPS, OVERLAY_MODES
+from .image_rendering import MAX_ZOOM, DisplayImage, Viewport
 from .measurement_statistics import MAX_AVERAGE_WINDOW_SIZE, MIN_AVERAGE_WINDOW_SIZE
 
 
@@ -30,9 +31,9 @@ def workspace_styles():
         .beam-view canvas {cursor: crosshair; touch-action: none}
         .beam-view > svg {pointer-events: none; overflow: hidden}
         .beam-marks {transform: var(--beam-transform)}
-        .beam-marks :is(line, ellipse, circle) {vector-effect: non-scaling-stroke}
+        .beam-marks :is(line, ellipse, circle, rect) {vector-effect: non-scaling-stroke}
         .beam-outline > * {stroke: black; stroke-width: 3px}
-        .beam-outline [stroke="magenta"] {stroke-width: 3.5px}
+        .beam-outline [stroke="magenta"], .beam-outline rect {stroke-width: 3.5px}
         .beam-marks circle {r: var(--beam-radius)}
         .beam-nav {position: absolute; bottom: 10px; right: 10px; padding: 4px 6px;
                    background: #101823e6; border: 1px solid #ffffff65; border-radius: 6px;
@@ -136,8 +137,6 @@ class Settings:
                     self.gain = ui.number('Gain', format='%.1f').classes('w-28')
                     self.gain.on('blur', on('gain'))
                     self.exposure_range = ui.label('').classes('text-grey text-caption')
-                    self.save = ui.button('Save', icon='save', on_click=on('save')).props('flat dense')
-                    self.load = ui.button('Load', icon='folder_open', on_click=on('load')).props('flat dense')
                     self.restore = ui.checkbox('Restore last camera at startup',
                                                value=cameras.preferences.restore_last_camera)
                     self.restore.set_enabled(not cameras.demo)
@@ -157,6 +156,20 @@ class Settings:
                     self.width = ui.number(value=view.state.width, min=200, max=4000,
                                            format='%d').classes('w-18')
                     self.width.on('blur', on('display_width'))
+                    self.markers = {}
+                    for key, label, tip in (
+                            ('ellipse', 'Show ellipse', 'D4σ or 1/e² outline for the live beam and Set Ref.'),
+                            ('axes', 'Show axes', 'Major and minor axes or FWHM X/Y spans for both beams.'),
+                            ('centroid', 'Show centroid', 'Center ring for the live beam and Set Ref.')):
+                        box = ui.checkbox(label, value=getattr(display.markers, key))
+                        box.tooltip(tip)
+                        box.on_value_change(on('markers'))
+                        self.markers[key] = box
+                    self.show_integration_window = ui.checkbox('Show integration window',
+                                                               value=display.markers.integration_window)
+                    self.show_integration_window.on_value_change(on('markers'))
+                    self.show_integration_window.tooltip(
+                        'A dashed blue box marks the last area integrated on this frame, even with Average on.')
                 with ui.tab_panel(analysis_tab):
                     with ui.row().classes('items-center gap-3'):
                         self.integration = ui.toggle(
@@ -331,7 +344,7 @@ class LiveWidgets:
                                                  "?.dataset.reference ?? null)")
                     self.clear = ui.button('Clear', icon='clear', on_click=on('clear_ref')).props('flat dense')
                     ui.label('Overlay:').classes('text-caption text-grey')
-                    self.mode = ui.select({'position': 'ΔXY', 'size': 'ΔSize', 'theta': 'Δθ'},
+                    self.mode = ui.select(OVERLAY_MODES,
                                           value=display.overlay_mode).classes('w-24').props('dense options-dense')
                     self.mode.on_value_change(on('overlay_mode'))
                     ui.label('Target:').classes('text-caption text-grey')

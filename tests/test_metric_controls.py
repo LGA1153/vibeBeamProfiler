@@ -1,10 +1,14 @@
 """Analysis and display settings survive page changes, drafts do not."""
 
+import json
 from unittest.mock import AsyncMock, patch
 
 import numpy as np
 from nicegui import ui
 
+from beam_profiler.application import ProfilerApplication
+from beam_profiler.application_state import AnalysisProfile
+from beam_profiler.display_preferences import DisplayPreferences
 from tests.web_fixture import WebTest
 
 
@@ -16,6 +20,116 @@ class TestMetricControls(WebTest):
         self.view = self.first.view
         self.settings = self.view.settings
         self.display = self.cameras.display
+
+    async def restart(self, **kwargs):
+        app = ProfilerApplication(runtime_dir=self.cameras.runtime_dir, **kwargs)
+        self.addAsyncCleanup(app.shutdown)
+        with patch.object(app.cameras.measurements.analysis, 'start'):
+            await app.startup()
+        return app
+
+    async def test_committed_user_choices_survive_restart_without_experiment_data(self):
+        self.settings.cmap.value = 'gray'
+        self.view.live.mode.value = 'size'
+        await self.blur(self.settings.font, 115)
+        self.settings.metrics['gaussian'].value = True
+        self.view.live.metric.value = '1/e²'
+        self.settings.metrics['d4sigma'].value = False
+        self.settings.metrics['fwhm'].value = False
+        await self.blur(self.settings.pitch, 2.4)
+        self.view.live.unit.value = 'mm'
+        self.settings.integration.value = 'full'
+        await self.blur(self.settings.analysis_width, 1024)
+        self.settings.average.value = True
+        await self.blur(self.settings.window, 25)
+        await self.blur(self.view.live.threshold, 1500)
+        self.assertEqual(self.publish().statistics.sample_count, 1)
+        self.settings.window.value = 75  # No blur. A draft must not reach disk.
+        await self.application._display_write
+        saved = DisplayPreferences.read(self.application.display_path)
+        self.assertEqual(saved.units, {self.session.identity: 'mm'})
+        self.assertEqual(saved.profiles[self.session.identity], AnalysisProfile(1024, True, 25, False))
+        await self.application.shutdown()
+        self.assertNotIn('threshold', self.application.display_path.read_text(encoding='utf-8'))
+
+        restarted = await self.restart()
+        c = restarted.cameras
+        self.assertEqual(c.active.image.display_unit, 'mm')
+        self.assertEqual(c.active.image.pixel_size_um, 2.4)
+        self.assertIsNone(c.active.image.reference)
+        self.assertIsNone(c.active.dark_frame)
+        self.assertEqual((c.display.cmap, c.display.overlay_mode, c.display.delta_font), ('gray', 'size', 115))
+        self.assertEqual(c.display.metric, '1/e²')
+        self.assertEqual(c.display.enabled_metrics(c.measurements.options.gaussian), ['1/e²'])
+        options = c.measurements.options
+        self.assertTrue(options.gaussian and options.average)
+        self.assertEqual((options.window_size, options.adaptive, options.max_width), (25, False, 1024))
+        self.assertEqual(options.threshold, 0)
+        self.assertIsNone(c.measurements.statistics.snapshot())
+        c.active.manager.publish(51)
+        self.assertTrue(c.measurements.analysis.process_next())
+        self.assertEqual(c.measurements.latest_analysis().statistics.sample_count, 1)
+        await restarted.shutdown()
+
+        demo = await self.restart(demo=True)
+        self.assertEqual(demo.cameras.display.cmap, 'gray')
+        self.assertEqual(demo.cameras.profile_for(None), AnalysisProfile())
+        self.assertEqual(demo.cameras.demo_image.display_unit, 'px')
+        self.assertEqual(demo.cameras.measurements.options.threshold, 12)
+
+    async def test_standby_edits_apply_to_selected_source_before_first_frame(self):
+        await self.blur(self.settings.pitch, 2.4)
+        self.view.live.unit.value = 'mm'
+        self.settings.average.value = True
+        await self.blur(self.settings.window, 23)
+        await self.cameras.stop(self.session)
+        other = await self.cameras.connect(self.b)
+        self.view.sync()
+        self.view.bar.connected.value = other.number
+        self.view.sync()
+        self.assertFalse(self.settings.average.value)
+        self.settings.integration.value = 'full'
+        await self.blur(self.settings.analysis_width, 768)
+        await self.blur(self.settings.pitch, 4.8)
+        self.view.live.unit.value = 'µm'
+        self.view.live.unit.value = 'px'
+        self.assertIsNone(self.stream.analysis_job())
+        await self.application.shutdown()
+        restarted = await self.restart()
+        c = restarted.cameras
+        b, = c.sessions.values()
+        self.assertIsNone(c.active)
+        self.assertEqual(b.image.display_unit, 'px')
+        self.assertEqual(b.image.profile, AnalysisProfile(max_width=768, adaptive=False))
+        await c.start(b)
+        stream = c.measurements
+        self.assertEqual(stream.analysis_job()[2].max_width, 768)
+        self.assertFalse(stream.analysis_job()[2].adaptive)
+        a = await c.connect(c.devices[0], start=True)
+        self.assertEqual(a.image.display_unit, 'mm')
+        self.assertEqual(a.image.profile, AnalysisProfile(average=True, window_size=23))
+        self.assertTrue(stream.options.average and stream.options.adaptive)
+        await c.start(b)
+        self.assertFalse(stream.options.average or stream.options.adaptive)
+
+    async def test_malformed_preferences_recover_each_field_and_keep_one_metric(self):
+        await self.application.shutdown()
+        path = self.application.display_path
+        data = dict(axes=False, cmap='bad', overlay_mode=[], delta_font=201, metric='1/e²',
+                    d4sigma=False, fwhm=False, gaussian=False, units={self.a.stable_id: 'mm'},
+                    profiles={self.a.stable_id: dict(max_width=True, adaptive=False, average=1,
+                                                    window_size=-2), 'demo': 'bad'})
+        path.write_text(json.dumps(data), encoding='utf-8')
+        c = (await self.restart()).cameras
+        self.assertEqual(c.display.enabled_metrics(c.measurements.options.gaussian), ['D4σ'])
+        self.assertEqual(c.display.metric, 'D4σ')
+        self.assertFalse(c.display.markers.axes)
+        self.assertEqual((c.display.cmap, c.display.overlay_mode, c.display.delta_font),
+                         ('inferno', 'position', 84))
+        self.assertEqual(c.active.image.profile, AnalysisProfile(adaptive=False))
+        self.assertEqual(c.active.image.display_unit, 'px')
+        await c.set_pixel_pitch(c.active, 2.4)
+        self.assertEqual(c.active.image.display_unit, 'mm')
 
     async def test_refresh_preserves_gaussian_and_disabled_options(self):
         self.settings.metrics['gaussian'].value = True
@@ -67,7 +181,7 @@ class TestMetricControls(WebTest):
             self.assertEqual(state.width, 850)
             self.assertTrue(state.manual_size)
 
-    async def test_cropped_roi_does_not_lower_analysis_limit_for_the_next_camera(self):
+    async def test_cropped_roi_preserves_analysis_limit_independently_for_each_camera(self):
         self.settings.integration.value = 'full'
         await self.blur(self.settings.analysis_width, 1024)
         other = await self.cameras.connect(self.b)
@@ -79,10 +193,12 @@ class TestMetricControls(WebTest):
         self.assertTrue(self.stream.analysis.process_next())
         self.assertEqual(self.stream.latest_analysis().result.frame.shape, (24, 32))
         await self.cameras.start(other)
-        self.assertEqual(self.stream.analysis_job()[2].max_width, 1024)
+        self.assertEqual(self.stream.analysis_job()[2].max_width, 512)
+        self.assertTrue(self.stream.analysis_job()[2].adaptive)
         await self.cameras.start(self.session)
         await self.controls.reset_roi(self.session)
         self.assertEqual(self.stream.analysis_job()[2].max_width, 1024)
+        self.assertFalse(self.stream.analysis_job()[2].adaptive)
 
     async def test_max_display_width_and_settings_panel_remain_page_local(self):
         await self.click(self.first, 'settings')
@@ -154,7 +270,7 @@ class TestMetricControls(WebTest):
         await self.controls.set_pixel_format(self.session, f'Mono{depth}')
         self.view.sync()
 
-    async def test_lower_bit_depth_clamps_worker_and_ui_with_one_warning(self):
+    async def test_lower_bit_depth_keeps_absolute_threshold_in_worker_and_ui(self):
         self.settings.integration.value = 'full'
         self.settings.average.value = True
         threshold = self.view.live.threshold
@@ -166,28 +282,58 @@ class TestMetricControls(WebTest):
         self.assertEqual(self.stream.analysis_job()[2].threshold, 1500)
         self.publish(2000)
         await self.set_depth(8)
-        await self.set_depth(8)
         self.assertIsNone(self.stream.latest_analysis())
         self.assertIsNone(self.stream.statistics.snapshot())
-        self.assertEqual(self.stream.analysis_job()[2].threshold, 255)
-        [(message, kind)] = self.cameras.notifications
-        self.assertEqual(kind, 'warning')
-        self.assertIn('1500', message)
-        self.assertIn('255', message)
-        self.assertEqual((threshold.max, threshold.value), (255, 255))
+        self.assertEqual(self.stream.analysis_job()[2].threshold, 1500)
+        self.assertFalse(self.cameras.notifications)
+        self.assertNotIn('max', threshold.props)
+        self.assertEqual(threshold.value, 1500)
         frame = np.zeros((48, 64), dtype=np.float32)
         frame[2:4, 5:7] = 255
-        self.session.manager._publish_frame(frame, {})
-        self.assertTrue(self.stream.analysis.process_next())
-        result = self.stream.latest_analysis().result
+
+        def measure():
+            self.session.manager._publish_frame(frame, {})
+            self.assertTrue(self.stream.analysis.process_next())
+            return self.stream.latest_analysis().result
+
+        result = measure()
+        self.assertEqual(result.d4sigma_wx, 0)
+        self.assertEqual((result.peak_fluence, result.total_power, result.saturated_pixel_count),
+                         (255, 4 * 255, 4))
+        await self.blur(threshold, 255)
+        result = measure()
         self.assertEqual((result.centroid_x, result.centroid_y), (5.5, 2.5))
+        await self.blur(threshold, 1500)
+        self.assertEqual(measure().d4sigma_wx, 0)
+        await self.set_depth(12)
+        frame[2:4, 5:7] = 1500
+        self.assertEqual(measure().centroid_x, 5.5)
+        self.assertEqual(threshold.value, 1500)
+
+    async def test_above_range_threshold_survives_camera_switch_and_takeover(self):
+        await self.set_depth(12)
+        await self.blur(self.view.live.threshold, 1500)
+        other = await self.cameras.connect(self.b, start=True)
+        self.assertEqual(other.config.bit_depth, 8)
+        self.view.sync()
+        self.assertEqual(self.view.live.threshold.value, 1500)
+        self.assertEqual(self.publish(255).result.integration.status, 'empty')
+        page = self.build_page()
+        await self.click(page, 'Take over')
+        self.assertEqual(page.view.live.threshold.value, 1500)
+        await self.cameras.start(self.session)
+        page.view.sync()
+        self.assertEqual(self.stream.analysis_job()[2].threshold, 1500)
+        self.assertEqual(page.view.live.threshold.value, 1500)
+        self.assertFalse(self.cameras.notifications)
 
     async def test_threshold_stays_absolute_when_in_range_and_on_empty_edit(self):
         threshold = self.view.live.threshold
         await self.blur(threshold, 42.5)
         for depth in (16, 8, 12):
             await self.set_depth(depth)
-            self.assertEqual((threshold.max, threshold.value), (2**depth - 1, 42.5))
+            self.assertNotIn('max', threshold.props)
+            self.assertEqual(threshold.value, 42.5)
         await self.blur(threshold, None)
         self.assertEqual(threshold.value, 42.5)
         self.assertEqual(self.stream.options.threshold, 42.5)
@@ -198,7 +344,7 @@ class TestMetricControls(WebTest):
         await self.blur(self.view.live.threshold, 1500)
         await self.cameras.stop(self.session)
         self.view.sync()
-        self.assertEqual(self.view.live.threshold.max, 4095)
+        self.assertNotIn('max', self.view.live.threshold.props)
         self.settings.average.value = True
         await self.cameras.start(self.session)
         self.assertEqual(self.stream.options.threshold, 1500)

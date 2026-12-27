@@ -100,9 +100,12 @@ class TestMultiCamera(SessionTest):
         self.assertEqual(self.stream.latest_analysis().statistics.sample_count, 2)
 
     async def test_delayed_old_results_cannot_cross_identical_frame_numbers_or_return_switch(self):
-        a = await self.cameras.connect(self.a, start=True)
+        a = await self.cameras.connect(self.a)
         b = await self.cameras.connect(self.b)
-        self.stream.configure(average=True, adaptive=False)  # Uniform fake frames
+        lease = self.cameras.control.enter('test')
+        for session in (a, b):
+            self.cameras.set_profile(session, lease=lease, average=True, adaptive=False)
+        await self.cameras.start(a)
         a.manager.publish(2)
         self.stream.analysis.process_next()
         old = self.stream.latest_analysis()

@@ -6,10 +6,12 @@ import asyncio
 import logging
 from pathlib import Path
 
+from .application_state import BeamMarkers
 from .camera import available_backends, get_camera_class
 from .camera_operations import camera_log, run_io
 from .control import Lease
 from .camera_session import CameraSessionController
+from .display_preferences import DisplayPreferences
 from .quick_save import QuickSave, SaveOptions
 
 
@@ -23,6 +25,9 @@ class ProfilerApplication:
         self.gentl_cti = gentl_cti
         self.cameras = CameraSessionController(runtime_dir or RUNTIME_DIR, demo=demo)
         self.quick_save = QuickSave(self.cameras.runtime_dir)
+        self.display_path = self.cameras.runtime_dir / 'display.json'
+        self._saved_display = self.cameras.display_preferences()
+        self._display_write: asyncio.Task | None = None
         self.drivers: dict[str, type] = {}
         self._monitor: asyncio.Task | None = None
         self._stop = asyncio.Event()
@@ -36,6 +41,11 @@ class ProfilerApplication:
             if self._started or self.cameras.shutting_down:
                 return
             self._started = True
+            try:
+                self._saved_display = await run_io(DisplayPreferences.read, self.display_path)
+                self.cameras.restore_display(self._saved_display)
+            except (OSError, ValueError, RecursionError) as exc:
+                self.cameras.notify(f'Cannot read display settings. {exc}', 'warning')
             try:
                 self.quick_save.options = await run_io(SaveOptions.read, self.quick_save.path)
             except (OSError, ValueError, RecursionError) as exc:
@@ -64,6 +74,30 @@ class ProfilerApplication:
             self.cameras.measurements.analysis.start()
             if not self.cameras.demo:
                 self._monitor = asyncio.create_task(self._monitor_health(), name='camera-health')
+
+    def set_markers(self, markers: BeamMarkers, *, lease: Lease) -> None:
+        """Apply immediately. The application owns the write even if the page leaves."""
+        self.cameras._check(lease)
+        self.cameras.display.markers = markers
+        self.display_changed(lease=lease)
+
+    def display_changed(self, *, lease: Lease) -> None:
+        self.cameras._check(lease)
+        if self._display_write is None or self._display_write.done():
+            self._display_write = asyncio.create_task(self._save_display(), name='display-settings')
+
+    async def _save_display(self) -> None:
+        # Coalesce rapid edits, including toggling back while a write is in flight.
+        while (settings := self.cameras.display_preferences()) != self._saved_display:
+            try:
+                await run_io(settings.write, self.display_path)
+            except OSError as exc:
+                camera_log(f'Cannot save display settings: {exc}')
+                self.cameras.notify('Could not save display settings. See terminal.', 'warning')
+                if settings == self.cameras.display_preferences():
+                    return
+            else:
+                self._saved_display = settings
 
     async def _monitor_health(self) -> None:
         while not self._stop.is_set():
@@ -103,6 +137,9 @@ class ProfilerApplication:
                         cameras.shutting_down = False
                     return False
             await cameras.flush_preferences()
+            if self._display_write is not None:
+                await self._display_write
+            await self._save_display()  # Retry failed writes and finish verified identity changes.
             await self.quick_save.finish()
             self._stop.set()
             if self._monitor:

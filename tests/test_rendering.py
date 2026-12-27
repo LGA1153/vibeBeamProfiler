@@ -3,6 +3,7 @@
 import asyncio
 import base64
 from dataclasses import replace
+from itertools import product
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -12,7 +13,7 @@ import cv2
 from matplotlib import colormaps
 import numpy as np
 
-from beam_profiler.application_state import Reference
+from beam_profiler.application_state import BeamMarkers, Reference
 from beam_profiler.image_rendering import (
     COLORMAPS, DisplayImage, Viewport, _preview_bgr, encode_display_image, frame_to_rgba, overlay_font_size,
     resize_frame,
@@ -262,6 +263,72 @@ class TestRenderUpdates(WebTest):
                   float(el.get('y2')) - float(el.get('y1'))) for el in marks.findall('line')]
         self.assertEqual(spans, [(128, 0), (0, 96), (44, 0), (0, 16)])
         self.encode.assert_called()
+
+    async def test_marker_controls_are_independent_of_measurements_and_delta_text(self):
+        self.stream.configure(gaussian=True, adaptive=False, average=True)
+        sample = replace(beam_result_for_overlay(gaussian=True), fwhm_x=22, fwhm_y=8)
+        with patch.object(self.stream.analysis, 'analyzer', return_value=sample):
+            current = self.publish()
+        await self.render()
+        await self.click(self.browser, 'Set Ref')
+        reference = self.session.image.reference
+        boxes = self.view.settings.markers
+        self.assertTrue(all(box.value for box in boxes.values()))
+        for metric in ('D4σ', '1/e²', 'FWHM'):
+            self.view.live.metric.value = metric
+            for ellipse, axes, centroid in product((True, False), repeat=3):
+                with self.subTest(metric=metric, ellipse=ellipse, axes=axes, centroid=centroid):
+                    boxes['ellipse'].value = ellipse
+                    boxes['axes'].value = axes
+                    boxes['centroid'].value = centroid
+                    await self.render()
+                    svg = ElementTree.fromstring(f'<svg>{self.view.live.image.content}</svg>')
+                    self.assertEqual(len(svg.findall('g/ellipse')), 2 if ellipse and metric != 'FWHM' else 0)
+                    self.assertEqual(len(svg.findall('g/line')), 4 if axes else 0)
+                    self.assertEqual(len(svg.findall('g/circle')), 2 if centroid else 0)
+                    self.assertIn('ΔXY', svg.findtext('text'))
+        self.assertIs(self.session.image.reference, reference)
+        self.assertIs(self.stream.latest_analysis(), current)
+        self.assertEqual(self.view.live.average.text, 'AVG 1/10')
+        self.assertEqual((self.encode.call_count, self.draw.call_count), (1, 1))
+
+    async def test_hidden_markers_keep_manual_target_and_survive_takeover(self):
+        self.stream.configure(adaptive=False)
+        self.publish()
+        for box in self.view.settings.markers.values():
+            box.value = False
+        await self.render()
+        self.assertEqual(self.view.live.image.content, '')
+        self.assertTrue(self.view.live.reference.enabled)
+        self.session.image.reference = Reference(15, 25)
+        stale = self.view.on('markers')
+        other = self.build_page()
+        await self.click(other, 'Take over')
+        await self.tick(other)
+        self.assertFalse(any(box.value for box in other.view.settings.markers.values()))
+        svg = ElementTree.fromstring(f'<svg>{other.view.live.image.content}</svg>')
+        self.assertEqual(len(svg.findall('g/line')), 2)
+        self.assertEqual(svg.find('g/circle').get('stroke'), 'magenta')
+        self.assertIn('ΔXY', svg.findtext('text'))
+        other.view.settings.markers['axes'].value = True
+        stale()
+        await self.tick(other)
+        self.assertTrue(other.view.settings.markers['axes'].value)
+
+    async def test_hidden_integration_window_retains_its_preference_when_saving_other_markers(self):
+        settings = self.view.settings
+        settings.show_integration_window.value = True
+        settings.integration.value = 'full'
+        settings.markers['axes'].value = False
+        settings.markers['centroid'].value = False
+        self.publish()
+        await self.render()
+        frame = self.view.live.image.props['frame']
+        capture = self.view.state.captures[frame['capture']]
+        self.assertEqual(capture.markers, BeamMarkers(axes=False, centroid=False))
+        await self.application._display_write
+        self.assertEqual(BeamMarkers.read(self.application.display_path),
+                         BeamMarkers(axes=False, centroid=False, integration_window=True))
 
     async def test_reference_cannot_use_an_unpresented_configuration(self):
         self.stream.configure(adaptive=False)

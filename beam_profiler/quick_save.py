@@ -15,10 +15,11 @@ import numpy as np
 
 from ._file_output import staged_output
 from .analysis_service import AnalysisSettings, AnalysisSnapshot, analyze_snapshot
-from .application_state import CameraConfiguration, Reference
+from .application_state import BeamMarkers, CameraConfiguration, Reference
 from .beam_analysis import BeamResult
 from .camera_operations import run_io
 from .image_rendering import Viewport
+from .preferences import SwitchSettings
 from .presentation import Units
 
 
@@ -30,7 +31,7 @@ def valid_fit(result: BeamResult) -> bool:
 
 
 @dataclass(frozen=True)
-class SaveOptions:
+class SaveOptions(SwitchSettings):
     centroid: bool = True
     d4sigma: bool = True
     fwhm: bool = True
@@ -40,22 +41,6 @@ class SaveOptions:
     plots: bool = True
     raw: bool = False
     metadata: bool = False
-
-    @classmethod
-    def read(cls, path: Path) -> SaveOptions:
-        try:
-            data = json.loads(path.read_text(encoding='utf-8-sig'))
-        except FileNotFoundError:
-            return cls()
-        if not isinstance(data, dict):
-            raise ValueError('Invalid Quick Save settings')
-        return cls(**{f.name: data[f.name] for f in fields(cls)
-                      if isinstance(data.get(f.name), bool)})
-
-    def write(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with staged_output(path) as temp:
-            temp.write_text(json.dumps(asdict(self), indent=2) + '\n', encoding='utf-8')
 
 
 @dataclass(frozen=True)
@@ -71,6 +56,7 @@ class Capture:
     metric: str
     overlay_mode: str
     background: str
+    markers: BeamMarkers = BeamMarkers()
 
     def measurements(self, options: SaveOptions) -> BeamResult:
         # Reuse a live fit. Otherwise fit only this frame, without changing

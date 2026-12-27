@@ -9,7 +9,6 @@ import time
 from .analysis_service import DEMO_THRESHOLD, AnalysisService, AnalysisSettings, AnalysisSnapshot
 from .application_state import AnalysisOptions, CameraSession
 from .measurement_statistics import RollingBeamStatistics
-from .utils import max_value_for_bit_depth
 
 
 class Measurements:
@@ -54,48 +53,38 @@ class Measurements:
             self._snapshot = None
             self.error = ''
 
-    def select(self, source: CameraSession | None) -> str:
+    def select(self, source: CameraSession | None) -> None:
         """Change source only at confirmed stream boundaries."""
         with self._condition:
             self._ready = False
             self._acquisition += 1
             self.active = source
             self.invalidate()
-            if source is None:
-                return ''
-            return self.resume()
+            if source is not None:
+                self.resume()
 
     def pause(self) -> None:
         with self._condition:
             self._ready = False
             self.invalidate()
 
-    def resume(self) -> str:
+    def resume(self) -> None:
         with self._condition:
-            warning = self.configure(threshold=self.options.threshold)
             self._ready = True
             self._condition.notify_all()
-            return warning
 
-    def configure(self, **changes) -> str:
+    def configure(self, **changes) -> None:
         with self._condition:
             options = replace(self.options, **changes)
             if not math.isfinite(options.threshold) or options.max_width < 1:
                 raise ValueError('Invalid analysis settings')
-            warning = ''
-            # A stopped or disconnected camera supplies no ADC range. Keep the
-            # absolute threshold until the next active source is known.
-            maximum = (max_value_for_bit_depth(self.bit_depth)
-                       if self.demo or self.active else math.inf)
-            if options.threshold > maximum:
-                warning = (f'Threshold reduced from {options.threshold:g} to {maximum} ADC '
-                           f'({self.bit_depth}-bit maximum).')
-            options = replace(options, threshold=min(max(options.threshold, 0), maximum))
+            # Thr is an absolute count. Above full scale it excludes even saturated pixels.
+            if options.threshold < 0:
+                options = replace(options, threshold=0.0)
             if options != self.options:
                 self.statistics.set_window_size(options.window_size)
                 self.options = options
                 self.invalidate()
-            return warning
 
     def analysis_job(self):
         with self._condition:
