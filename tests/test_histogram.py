@@ -53,6 +53,7 @@ class TestRawPlots(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 pixels = np.full((6, 8), invalid, dtype=np.float32)
                 counts, edges = histogram(pixels)
+                self.assertEqual(counts.sum(), 0)
                 self.assertGreater(edges[-1], 0)
                 self.assertTrue(np.isfinite(counts).all())
                 profiles, chart = panels(analyze(pixels))
@@ -60,6 +61,15 @@ class TestRawPlots(unittest.TestCase):
                 for polyline in profiles.findall('{*}g/{*}polyline'):
                     coordinates = np.array([p.split(',') for p in polyline.get('points').split()], float)
                     self.assertTrue(np.isfinite(coordinates).all())
+
+    def test_black_frame_fast_path_excludes_nonfinite_pixels(self):
+        for invalid in (np.inf, -np.inf, np.nan):
+            with self.subTest(invalid=invalid):
+                frame = np.zeros((10, 10), np.float32)
+                frame[0, 0] = invalid
+                counts, _ = histogram(frame, peak=0)
+                self.assertEqual(counts[0], 99)
+                self.assertEqual(counts.sum(), 99)
 
     def check_bins(self, pixels, limit):
         expected, edges = np.histogram(pixels, bins=64, range=(0, limit))

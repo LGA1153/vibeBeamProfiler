@@ -23,6 +23,7 @@ class TestPortAvailability(unittest.TestCase):
             listener.listen()
             port = listener.getsockname()[1]
             self.assertFalse(_port_is_available('0.0.0.0', port))
+            self.assertFalse(_port_is_available('127.0.0.1', port))
 
     def test_loopback_listener_blocks_wildcard_probe(self):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
@@ -36,7 +37,12 @@ class TestPortSelection(unittest.TestCase):
     @patch('live_profiler_web._port_is_available', return_value=True)
     def test_default_browser_port_remains_8080_when_available(self, available):
         self.assertEqual(_select_server_port(None, native=False), _DEFAULT_WEB_PORT)
-        available.assert_called_once_with('0.0.0.0', _DEFAULT_WEB_PORT)
+        available.assert_called_once_with('127.0.0.1', _DEFAULT_WEB_PORT)
+
+    @patch('live_profiler_web._port_is_available', return_value=True)
+    def test_explicit_lan_access_checks_all_interfaces(self, available):
+        self.assertEqual(_select_server_port(9000, native=False, allow_lan=True), 9000)
+        available.assert_called_once_with('0.0.0.0', 9000)
 
     @patch('live_profiler_web._port_is_available')
     def test_default_browser_mode_uses_first_following_free_port(self, available):
@@ -48,7 +54,7 @@ class TestPortSelection(unittest.TestCase):
     def test_explicit_occupied_port_is_rejected(self, available):
         with self.assertRaisesRegex(_PortSelectionError, 'already in use'):
             _select_server_port(9000, native=False)
-        available.assert_called_once_with('0.0.0.0', 9000)
+        available.assert_called_once_with('127.0.0.1', 9000)
 
     @patch('live_profiler_web._port_is_available', return_value=False)
     def test_exhausted_default_range_is_rejected(self, available):
@@ -71,12 +77,19 @@ class TestPortCommandLine(unittest.TestCase):
     def test_automatic_start_and_independent_console_flags(self):
         parser = _build_argument_parser()
         defaults = parser.parse_args([])
-        self.assertFalse(defaults.no_browser or defaults.no_tui or defaults.native)
+        self.assertFalse(defaults.no_browser or defaults.no_tui or defaults.native or defaults.allow_lan)
         self.assertIsNone(defaults.port)
         args = parser.parse_args(['--no-tui', '--no-browser', '--demo',
                                   '--port', '8140', '--camera', '0'])
         self.assertTrue(args.no_browser and args.no_tui and args.demo)
         self.assertEqual((args.port, args.camera), (8140, 0))
+
+    def test_remote_control_requires_explicit_browser_mode_opt_in(self):
+        parser = _build_argument_parser()
+        self.assertTrue(parser.parse_args(['--allow-lan']).allow_lan)
+        self.assertFalse(parser.parse_args(['--no-browser']).allow_lan)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parser.parse_args(['--allow-lan', '--native'])
 
     def test_help_and_version_do_not_start_the_app(self):
         for arg in ('--help', '--version'):

@@ -1,14 +1,16 @@
 import asyncio
+from dataclasses import replace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import numpy as np
 
 from beam_profiler._camera_base import BaseCamera, CameraError, FrameSnapshot
 from beam_profiler.analysis_service import frame_conversion_warning
-from beam_profiler.application_state import BackgroundSnapshot, ImageState
+from beam_profiler.application_state import BackgroundSnapshot, ImageState, Reference
 from beam_profiler.camera_hikvision import HikvisionCamera
 from beam_profiler.camera_operations import run_io
+from beam_profiler.presentation import Units
 from tests.fake_camera import Gate, device
 from tests.test_camera_commands import SessionTest
 
@@ -47,6 +49,99 @@ class TestBackgroundGeometry(unittest.TestCase):
 
 
 class TestSessionOperations(SessionTest):
+    async def test_reversed_roi_keeps_sdk_settings_but_crops_in_output_coordinates(self):
+        status = self.driver.get_status
+        pixels = np.arange(48 * 64).reshape(48, 64)
+        for reverse, x, y in (((False, False), 4, 6), ((True, False), 36, 6),
+                              ((False, True), 4, 26), ((True, True), 36, 26)):
+            with self.subTest(reverse=reverse), patch.object(
+                    self.driver, 'get_status', lambda cam: replace(status(cam), reverse=reverse)):
+                session = await self.cameras.connect(self.a, start=True)
+                session.manager.capture_dark_frame = Mock(return_value=pixels)
+                self.assertTrue(await self.controls.capture_background(session))
+                original = Reference(x + 3.25, y + 4.5, manual=False)
+                session.image.reference = original
+                requested = await self.controls.set_roi(session, 16, 14, 24, 16)
+                self.assertEqual(requested, (4, 6, 24, 16))
+                self.assertEqual(session.manager.roi, requested)
+                np.testing.assert_array_equal(session.dark_frame, pixels[y:y+16, x:x+24])
+                self.assertEqual(session.image.reference, Reference(3.25, 4.5, manual=False))
+                self.assertEqual(session.config.output_roi, (x, y, 24, 16))
+                await self.controls.reset_roi(session)
+                self.assertEqual(session.image.reference, original)
+                np.testing.assert_array_equal(session.dark_frame, pixels)
+                await self.cameras.disconnect(session)
+
+    async def test_reversed_subregion_background_survives_switch_and_cache_restore(self):
+        status = self.driver.get_status
+        with patch.object(self.driver, 'get_status', lambda cam: replace(
+                status(cam), reverse=(True, True) if cam.device == self.a else (False, False))):
+            session = await self.cameras.connect(self.a, start=True)
+            await self.controls.set_roi(session, 24, 18, 40, 32)
+            pixels = np.arange(40 * 32).reshape(32, 40)
+            session.manager.capture_dark_frame = Mock(return_value=pixels)
+            self.assertTrue(await self.controls.capture_background(session))
+            session.image.reference = Reference(24, 22)
+            await self.controls.set_roi(session, 16, 10, 16, 12)
+            # Parent output origin (20, 14), child origin (40, 32).
+            expected = pixels[18:30, 20:36]
+            other = await self.cameras.connect(self.b)
+            await self.cameras.start(other)
+            self.assertIsNone(other.dark_frame)
+            await self.cameras.start(session)
+            await self.cameras.reconnect(session)
+            await self.cameras.disconnect(session)
+            restored = await self.cameras.connect(self.a)
+            self.assertTrue(restored.image.restored)
+            self.assertEqual(restored.config.roi, (8, 4, 16, 12))
+            np.testing.assert_array_equal(restored.dark_frame, expected)
+            self.assertEqual(restored.image.reference, Reference(4, 4))
+            await self.controls.reset_roi(restored)
+            self.assertIsNone(restored.dark_frame)
+            self.assertEqual(restored.image.reference, Reference(44, 36))
+
+    async def test_reversed_axis_requires_a_verified_full_image_extent(self):
+        session = await self.cameras.connect(self.a, start=True)
+        status = session.manager.get_status
+        session.manager.get_status = lambda: replace(status(), reverse=(True, False), sensor_height=0)
+        await self.controls.set_gain(session, 1)
+        self.assertEqual(session.phase, 'Active')
+        confirmed = session.config
+        session.manager.get_status = lambda: replace(status(), reverse=(True, False), sensor_width=0)
+        with self.assertRaisesRegex(CameraError, 'reversed'):
+            await self.controls.set_gain(session, 2)
+        self.assertIs(session.config, confirmed)
+        self.assertEqual(session.phase, 'Readback failed')
+        self.assertFalse(self.bus.streaming)
+
+    async def test_full_extent_change_invalidates_a_reversed_image_origin(self):
+        status = self.driver.get_status
+        full_width = 64
+        with patch.object(self.driver, 'get_status', lambda cam: replace(
+                status(cam), reverse=(True, False), sensor_width=full_width)):
+            session = await self.cameras.connect(self.a, start=True)
+            await self.controls.set_roi(session, 18, 14, 32, 16)
+            await self.capture(session)
+            session.image.reference = Reference(4, 4)
+            original = session.config.roi
+            full_width = 72
+            await self.controls.set_exposure(session, 5000)
+            self.assertEqual(session.config.roi, original)
+            self.assertEqual(session.config.output_roi, (38, 6, 32, 16))
+            self.assertIsNone(session.image.background)
+            self.assertIsNone(session.image.reference)
+
+    async def test_background_wait_uses_the_stream_timing_without_live_sdk_reads(self):
+        session = await self.cameras.connect(self.a)
+        session.config.status.frame_rate = 0.5
+        camera = session.manager
+        await self.cameras.start(session)
+        camera.get_exposure = Mock(return_value=None)
+        camera.get_frame_snapshot = Mock(return_value=None)
+        self.assertFalse(await self.controls.capture_background(session))
+        self.assertEqual(camera.get_frame_snapshot.call_args.kwargs['timeout'], 5.0)
+        camera.get_exposure.assert_not_called()
+
     async def test_invalid_background_never_replaces_previous_capture(self):
         session = await self.cameras.connect(self.a, start=True)
         await self.capture(session)
@@ -142,6 +237,18 @@ class TestSessionOperations(SessionTest):
         self.assertIsNone(session.image.background)
         self.assertFalse(session.image.stale_reasons)
 
+    async def test_missing_readout_labels_do_not_mark_an_unchanged_background_stale(self):
+        session = await self.cameras.connect(self.a, start=True)
+        session.manager.readout.update(port=0, speed_index=1, gain_index=1,
+                                       port_name='Normal', speed_name='Fast', pixel_time_ns=20)
+        await self.controls.set_exposure(session, 5000)
+        await self.capture(session)
+        session.manager.readout = dict(port=0, speed_index=1, gain_index=1)
+        await self.controls.set_exposure(session, 5000)
+        self.assertFalse(session.image.stale_reasons)
+        await self.controls.set_readout(session, {'port': 0, 'speed_index': 2, 'gain_index': 1})
+        self.assertEqual(session.image.stale_reasons, ('readout change',))
+
     async def test_manual_pitch_is_cached_by_stable_identity(self):
         first = await self.cameras.connect(self.a)
         first.image.set_pitch(3.45)
@@ -151,7 +258,56 @@ class TestSessionOperations(SessionTest):
         restored = await self.cameras.connect(self.a)
         self.assertEqual(restored.image.pixel_size_um, 3.45)
 
+    async def test_reopen_after_horizontal_flip_drops_background_and_alignment_only(self):
+        old = await self.cameras.connect(self.a, start=True)
+        old.image.set_pitch(3.45)
+        old.image.reference = Reference(12, 7)
+        await self.capture(old, 7)
+        await self.cameras.disconnect(old)
+        status = self.driver.get_status
+        with patch.object(self.driver, 'get_status', lambda cam: replace(status(cam), reverse=(True, False))):
+            current = await self.cameras.connect(self.a)
+        self.assertEqual(current.config.roi, old.config.roi)
+        self.assertIsNone(current.image.reference)
+        self.assertIsNone(current.dark_frame)
+        self.assertEqual(current.image.pixel_size_um, 3.45)
+        self.assertTrue(any('orientation' in text for text, level in self.cameras.notifications
+                            if level == 'warning'))
+
+    async def test_cached_manual_pitch_survives_compatible_reopen_without_multiplying_twice(self):
+        status = self.driver.get_status
+        changes = dict(binning=(2, 2))
+        with patch.object(self.driver, 'get_status', lambda cam: replace(status(cam), **changes)):
+            first = await self.cameras.connect(self.a, start=True)
+            first.image.set_pitch(3.45)
+            first.image.set_unit('um')
+            await self.capture(first, 7)
+            first.image.reference = Reference(12, 7)
+            await self.cameras.disconnect(first)
+            second = await self.cameras.connect(self.a, start=True)
+            self.assertEqual(second.image.reference, Reference(12, 7))
+            self.assertEqual(second.dark_frame.mean(), 7)
+            self.assertAlmostEqual(Units.for_camera(second.image, second.config).convert(50), 345)
+            await self.cameras.reconnect(second)
+            self.assertAlmostEqual(Units.for_camera(second.image, second.config).convert(50), 345)
+            # Equal overall spacing with a different readout can have a different dark signal.
+            changes = dict(decimation=(2, 2))
+            await self.cameras.reconnect(second)
+            self.assertIsNone(second.image.reference)
+            self.assertIsNone(second.dark_frame)
+            self.assertEqual(second.image.pixel_size_um, 3.45)
+            self.assertAlmostEqual(Units.for_camera(second.image, second.config).convert(50), 345)
+            changes = {}
+            await self.cameras.reconnect(second)
+            self.assertAlmostEqual(Units.for_camera(second.image, second.config).convert(50), 172.5)
+
     async def test_cached_mac_only_image_state_follows_a_newly_visible_serial(self):
+        await self._check_mac_cache(serial_on_refresh=True)
+
+    async def test_cached_mac_only_image_state_follows_serial_first_seen_on_open(self):
+        await self._check_mac_cache(serial_on_refresh=False)
+
+    async def _check_mac_cache(self, *, serial_on_refresh):
         before = device('', mac='A0-B1-C2-D3-E4-F5')
         self.bus.devices = [before]
         await self.cameras.refresh()
@@ -162,8 +318,10 @@ class TestSessionOperations(SessionTest):
         await self.cameras.disconnect(previous)
         current = device('A', mac='a0:b1:c2:d3:e4:f5')
         self.bus.devices = [current]
-        await self.cameras.refresh()
-        restored = await self.cameras.connect(current)
+        if serial_on_refresh:
+            await self.cameras.refresh()
+        restored = await self.cameras.connect(self.cameras.devices[0])
+        self.assertEqual(restored.identity, current.stable_id)
         self.assertEqual(restored.config.status.exposure_us, 7700)
         self.assertEqual(restored.image.pixel_size_um, 4.5)
         self.assertEqual(restored.dark_frame.mean(), 23)
@@ -203,6 +361,21 @@ class TestRoiWrites(unittest.TestCase):
             camera.set_roi(0, 0, 4, 480)
         camera.set_int_param.assert_not_called()
 
+    def test_binned_roi_uses_the_current_mvs_pixel_grid_even_from_a_small_crop(self):
+        camera = self.make_camera()
+        del camera.get_sensor_size
+        limits = dict(SensorWidth=5472, SensorHeight=3648, WidthMax=2736, HeightMax=1824)
+        camera.get_int_param = limits.get
+        with self.assertRaisesRegex(CameraError, 'bounds'):
+            camera.set_roi(0, 0, 2740, 1824)
+        camera.set_int_param.assert_not_called()
+        camera.get_roi.return_value = dict(offset_x=0, offset_y=0, width=2736, height=1824)
+        self.assertEqual(camera.reset_roi(), (0, 0, 2736, 1824))
+        self.assertIn(call('Width', 2736), camera.set_int_param.call_args_list)
+        self.assertIn(call('Height', 1824), camera.set_int_param.call_args_list)
+        del limits['WidthMax'], limits['HeightMax']
+        self.assertEqual(camera.get_sensor_size(), (5472, 3648))
+
     def test_partial_write_rejection_does_not_claim_success(self):
         camera = self.make_camera()
         camera.set_int_param.side_effect = [True, True, False]
@@ -213,6 +386,27 @@ class TestRoiWrites(unittest.TestCase):
         camera = self.make_camera()
         self.assertEqual(camera.set_roi(5, 3, 131, 65), (4, 2, 128, 64))
         self.assertTrue(camera._roi_aligned)
+
+    def test_wrong_offset_or_size_is_not_hardware_step_alignment(self):
+        for changed in (dict(offset_x=0), dict(offset_y=6), dict(width=64), dict(height=60)):
+            with self.subTest(changed=changed):
+                camera = self.make_camera()
+                camera.get_roi.return_value.update(changed)
+                with self.assertRaisesRegex(CameraError, 'ROI readback mismatch'):
+                    camera.set_roi(5, 3, 131, 65)
+
+    def test_roi_steps_start_at_each_node_minimum(self):
+        camera = self.make_camera()
+        camera.get_int_param_range.side_effect = {
+            'OffsetX': dict(min=2, inc=4), 'OffsetY': dict(min=1, inc=2),
+            'Width': dict(min=14, inc=8), 'Height': dict(min=5, inc=2),
+        }.get
+        camera.get_roi.return_value = dict(offset_x=6, offset_y=3, width=30, height=13)
+        self.assertEqual(camera.set_roi(7, 4, 35, 14), (6, 3, 30, 13))
+        self.assertEqual(camera.set_int_param.call_args_list, [
+            call('OffsetX', 2), call('OffsetY', 1), call('Width', 30),
+            call('Height', 13), call('OffsetX', 6), call('OffsetY', 3),
+        ])
 
     def test_reset_requires_sensor_dimensions_and_full_frame_readback(self):
         camera = self.make_camera()

@@ -43,7 +43,7 @@ def histogram(frame: np.ndarray, peak: float | None = None) -> tuple[np.ndarray,
         return cv2.calcHist([indices], [0], None, [_BINS], [0, _BINS]).ravel()
 
     parts = math.ceil(frame.size / _BLOCK_PIXELS)
-    if peak == 0 and frame.min() >= 0:
+    if peak == 0 and not np.any(frame):
         counts = np.zeros(_BINS, dtype=np.int64)
         counts[0] = frame.size
     elif parts == 1:

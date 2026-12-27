@@ -4,12 +4,95 @@ from unittest.mock import Mock
 
 import numpy as np
 
-from beam_profiler._camera_base import BaseCamera, CameraError, CameraStopError
+from beam_profiler._camera_base import BaseCamera, CameraError, CameraStatus, CameraStopError
 from beam_profiler.camera_hikvision import HikvisionCamera
 from beam_profiler.camera_photometrics import PhotometricsCamera
+from tests.fake_camera import FakeBus
+
+
+class TestAutomaticExposureRestart(unittest.TestCase):
+    def setUp(self):
+        self.camera = camera = FakeBus('A').install(self)()
+        camera.open()
+        self.addCleanup(camera.close)
+        self.addCleanup(camera.stop_streaming)
+        camera.expect_frame_format(64, 48, 17, exposure_us=camera.exposure)
+        camera.start_streaming()
+        camera._get_auto_exposure_max_value = Mock(return_value=255)
+        camera._grab_single_frame = Mock(side_effect=[
+            np.full((48, 64), value, dtype=np.float32) for value in (115, 230)])
+
+    def test_restart_uses_new_exposure_when_frame_validation_is_enabled(self):
+        result = self.camera.auto_exposure()
+        self.assertTrue(result.converged)
+        self.assertTrue(self.camera.is_streaming)
+        self.assertGreater(self.camera.exposure, 9000)
+        self.assertEqual(self.camera._expected_exposure_us, self.camera.exposure)
+        self.assertEqual(self.camera._expected_pixel_type, 17)
+
+    def test_unverified_exposure_does_not_restart_a_validated_stream(self):
+        self.camera.get_exposure = Mock(side_effect=[5000, None])
+        with self.assertRaisesRegex(CameraError, 'exposure'):
+            self.camera.auto_exposure()
+        self.assertFalse(self.camera.is_streaming)
+
+    def test_auto_exposure_while_stopped_updates_a_prepared_stream(self):
+        self.camera.stop_streaming()
+        result = self.camera.auto_exposure()
+        self.assertTrue(result.converged)
+        self.assertFalse(self.camera.is_streaming)
+        self.assertEqual(self.camera._expected_exposure_us, self.camera.exposure)
+
+
+class TestCameraSummary(unittest.TestCase):
+    def test_cooling_and_gain_do_not_depend_on_positive_numbers(self):
+        mvs = CameraStatus(backend='hikvision', is_connected=True, gain_db=0.0)
+        self.assertIn('0.00 dB', mvs.summary())
+        self.assertNotIn('Temp:', mvs.summary())
+        for temp in (-70.5, 0.0, 18.5):
+            status = CameraStatus(backend='photometrics', is_connected=True,
+                                  gain_index=3, temperature_c=temp)
+            summary = status.summary()
+            self.assertIn(f'{temp:.1f} C', summary)
+            self.assertIn('Gain index: 3', summary)
+            self.assertNotIn(' dB', summary)
 
 
 class TestFrameSnapshots(unittest.TestCase):
+    def test_timed_read_never_repeats_an_old_frame_after_timeout(self):
+        for cls in (BaseCamera, HikvisionCamera, PhotometricsCamera):
+            with self.subTest(backend=cls.__name__):
+                camera = cls.__new__(cls)
+                BaseCamera.__init__(camera)
+                camera._publish_frame(np.ones((2, 3)), {'frame_num': 1})
+                original = camera.get_latest_frame(timeout=.01)
+                original[:] = -1
+                self.assertIsNone(camera.get_latest_frame(timeout=.01))
+                self.assertIsNone(camera.get_latest_frame(timeout=0))
+                np.testing.assert_array_equal(camera.get_latest_frame(), np.ones((2, 3)))
+                camera._publish_frame(np.full((2, 3), 2), {'frame_num': 1})
+                self.assertTrue(np.all(camera.get_latest_frame(timeout=0) == 2))
+                self.assertIsNone(camera.get_latest_frame(timeout=0))
+
+    def test_new_handle_forgets_frame_metadata_and_old_format_constraints(self):
+        camera = BaseCamera()
+        camera.expect_frame_format(3, 2, 17, exposure_us=5, frame_rate=1)
+        camera._mark_stream_started()
+        camera._publish_frame(np.ones((2, 3)), {'frame_num': 1})
+        old = camera.get_frame_snapshot(copy=False)
+        camera._reset_frame_source()
+        self.assertIsNone(camera.get_latest_frame())
+        self.assertIsNone(camera.get_latest_frame_info())
+        self.assertIsNone(camera.frame_progress[-1])
+        self.assertEqual(camera.frame_count, 0)
+        self.assertEqual(camera._expected_pixel_type, 0)
+        self.assertIsNone(camera._expected_exposure_us)
+        self.assertIsNone(camera._expected_frame_rate)
+        camera._mark_stream_started()
+        camera._publish_frame(np.full((4, 3), 2), {'frame_num': 1})
+        self.assertEqual(camera.get_frame_snapshot(old.token).frame.shape, (4, 3))
+        self.assertTrue(np.all(old.frame == 1))
+
     def test_read_only_snapshot_shares_only_the_published_frame(self):
         camera = BaseCamera()
         pixels = np.ones((4, 6), dtype=np.float32)

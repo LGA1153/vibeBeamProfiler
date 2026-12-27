@@ -416,6 +416,67 @@ class TestMultiCamera(SessionTest):
         self.assertTrue(a.manager.is_open)
         self.assertEqual(self.bus.events.count(('A', 'start')), 1)
 
+    async def test_disconnect_while_reconnect_is_closing_skips_the_next_open(self):
+        a = await self.cameras.connect(self.a, start=True)
+        closing = self.bus.gates['A', 'close'] = Gate()
+        scans = self.bus.scans
+        reconnect = asyncio.create_task(self.cameras.reconnect(a))
+        try:
+            self.assertTrue(await asyncio.to_thread(closing.entered.wait, 3))
+            release = asyncio.create_task(self.cameras.disconnect(a))
+            await asyncio.sleep(0)
+        finally:
+            closing.release.set()
+        await asyncio.gather(reconnect, release)
+        self.assertEqual(self.bus.events.count(('A', 'open')), 1)
+        self.assertEqual(self.bus.events.count(('A', 'close')), 1)
+        self.assertEqual(self.bus.scans, scans)
+        self.assertFalse(self.cameras.sessions or self.bus.opened)
+        self.assertIsNone(self.cameras.preferences.last_camera)
+
+    async def test_disconnect_all_during_manual_reopen_skips_restoration_writes(self):
+        a = await self.cameras.connect(self.a, start=True)
+        opening = self.bus.gates['A', 'open'] = Gate()
+        reconnect = asyncio.create_task(self.cameras.reconnect(a))
+        try:
+            self.assertTrue(await asyncio.to_thread(opening.entered.wait, 3))
+            release = asyncio.create_task(self.cameras.disconnect_all())
+            await asyncio.sleep(0)
+        finally:
+            opening.release.set()
+        await asyncio.gather(reconnect, release)
+        self.assertFalse(self.cameras.sessions or self.bus.opened)
+        self.assertEqual(self.bus.events.count(('A', 'close')), 2)
+        self.assertEqual(self.bus.events.count(('A', 'start')), 1)
+        self.assertNotIn(('A', 'format'), self.bus.events)
+        self.assertNotIn(('A', 'exposure'), self.bus.events)
+
+    async def test_takeover_invalidates_release_during_manual_reconnect_cleanup(self):
+        a = await self.cameras.connect(self.a, start=True)
+        old = self.cameras.control.enter('first')
+        opening = self.bus.gates['A', 'open'] = Gate()
+        closing = Gate()
+        reconnect = asyncio.create_task(self.cameras.reconnect(a, lease=old))
+        try:
+            self.assertTrue(await asyncio.to_thread(opening.entered.wait, 3))
+            self.bus.gates['A', 'close'] = closing
+            release = asyncio.create_task(self.cameras.disconnect(a, lease=old))
+            await asyncio.sleep(0)
+            opening.release.set()
+            self.assertTrue(await asyncio.to_thread(closing.entered.wait, 3))
+            self.cameras.control.take_over('second')
+        finally:
+            opening.release.set()
+            closing.release.set()
+        with self.assertRaises(ControlLost):
+            await release
+        await reconnect
+        self.assertIs(self.cameras.active, a)
+        self.assertEqual(self.bus.streaming, {a.manager})
+        self.assertEqual(self.bus.peak_handles, 1)
+        self.assertEqual(self.bus.events.count(('A', 'exposure')), 1)
+        self.assertTrue(self.cameras.preferences.last_camera.active)
+
     async def test_disconnect_all_discards_late_and_queued_opens(self):
         gate = self.bus.gates['A', 'open'] = Gate()
         opening = asyncio.create_task(self.cameras.connect(self.a))

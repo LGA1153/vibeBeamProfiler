@@ -1,3 +1,4 @@
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -154,3 +155,47 @@ class TestRuntimeCameraConfig(SessionTest):
         await self.controls.load_config(self.session)
         self.assertFalse(self.camera.is_streaming)
         self.assertEqual(self.bus.events.count(('A', 'start')), 1)
+
+    async def test_same_roi_cannot_reuse_background_or_reference_after_sensor_remapping(self):
+        self.controls.config_path.write_bytes(b'camera features')
+        await self.cameras.start(self.session)
+        original = self.camera.get_status
+        current = {}
+        self.camera.get_status = lambda: replace(original(), **current)
+        for key, value, success in (('reverse', (True, False), True),
+                                    ('reverse', (True, True), False),
+                                    ('binning', (2, 1), True),
+                                    ('decimation', (1, 2), False)):
+            with self.subTest(key=key, value=value):
+                await self.capture(self.session, 7)
+                self.session.image.reference = Reference(12, 7)
+
+                def load(path):
+                    current[key] = value
+                    return success
+
+                self.camera.load_config = load
+                if success:
+                    await self.controls.load_config(self.session)
+                else:
+                    with self.assertRaisesRegex(CameraError, 'rejected'):
+                        await self.controls.load_config(self.session)
+                self.assertEqual(self.session.config.roi, (0, 0, 64, 48))
+                self.assertTrue(self.camera.is_streaming)
+                self.assertIsNone(self.session.image.background)
+                self.assertIsNone(self.session.image.reference)
+                self.assertFalse(self.session.image.stale_reasons)
+                self.camera.publish(18)
+                self.assertTrue(self.stream.analysis.process_next())
+                self.assertEqual(self.stream.latest_analysis().result.peak_fluence, 18)
+
+    async def test_unchanged_orientation_preserves_compatible_data_on_load(self):
+        self.controls.config_path.write_bytes(b'camera features')
+        await self.cameras.start(self.session)
+        await self.capture(self.session, 7)
+        self.session.image.reference = Reference(12, 7)
+        self.camera.load_config = Mock(return_value=True)
+        await self.controls.load_config(self.session)
+        self.assertEqual(self.session.dark_frame.mean(), 7)
+        self.assertEqual(self.session.image.reference, Reference(12, 7))
+        self.assertIn('camera config load', self.session.image.stale_reasons)

@@ -12,7 +12,7 @@ import numpy as np
 
 from .application_state import Reference
 from .beam_analysis import BeamResult
-from .presentation import image_axis_angle_degrees
+from .presentation import image_axis_angle_degrees, widths
 
 COLORMAPS = ['inferno', 'viridis', 'plasma', 'magma', 'gray', 'hot', 'jet']
 MAX_ZOOM = 32
@@ -64,42 +64,43 @@ def frame_to_rgba(frame: np.ndarray, cmap_name: str = 'inferno',
 
 def make_svg_overlay(result, img_w: int, img_h: int,
                      cross='lime', ellipse_c='yellow', axis_c='cyan',
-                     width='1') -> str:
-    """Build SVG overlay: crosshair + ellipse + major/minor axis lines.
+                     width='1', *, metric: str | None = None) -> str:
+    """Draw measured widths or a manual target in display coordinates.
 
-    Coordinates are in the display image space (after downscaling).
+    Standalone callers without a metric retain the historical fit preference.
+    The live page always supplies the selected Results metric for both marks.
     """
     cx = result.centroid_x
     cy = result.centroid_y
-    # Use Gaussian widths if available, otherwise D4σ
-    if result.gauss_r2 > 0 and result.gauss_wx > 0:
-        # Gaussian widths are internal 1/e² radii (2σ).
-        wm = result.gauss_wx
-        wn = result.gauss_wy
-        theta = result.gauss_theta
-    else:
-        wm = result.d4sigma_wx / 2.0
-        wn = result.d4sigma_wy / 2.0
-        theta = result.d4sigma_theta
-    angle_deg = image_axis_angle_degrees(theta)
-
-    # Centroid marker
     svg = (
         f'<circle cx="{cx}" cy="{cy}" r="3" fill="none" stroke="{cross}" stroke-width="{width}"/>'
     )
-
-    # If no beam shape data (manual reference): draw full-screen crosshair
-    if wm <= 0 or wn <= 0:
+    if getattr(result, 'manual', False):
         sw = float(width) + 0.5
-        svg += (
+        return svg + (
             f'<line x1="0" y1="{cy}" x2="{img_w}" y2="{cy}" '
             f'stroke="{cross}" stroke-width="{sw}"/>'
             f'<line x1="{cx}" y1="0" x2="{cx}" y2="{img_h}" '
             f'stroke="{cross}" stroke-width="{sw}"/>'
         )
 
-    # Ellipse and axis lines (whenever we have valid widths)
-    else:
+    if metric is None:
+        metric = '1/e²' if result.gauss_r2 > 0 and result.gauss_wx > 0 else 'D4σ'
+    shape = widths(result, metric)
+    if not shape.valid:
+        return svg
+    wm, wn = shape.x / 2, shape.y / 2
+    if metric == 'FWHM':
+        # Match the horizontal and vertical spans shown on the raw profiles.
+        if wm > 0:
+            svg += (f'<line x1="{cx - wm}" y1="{cy}" x2="{cx + wm}" y2="{cy}" '
+                    f'stroke="{axis_c}" stroke-width="{width}"/>')
+        if wn > 0:
+            svg += (f'<line x1="{cx}" y1="{cy - wn}" x2="{cx}" y2="{cy + wn}" '
+                    f'stroke="{axis_c}" stroke-width="{width}"/>')
+    elif wm > 0 and wn > 0:
+        theta = shape.theta
+        angle_deg = image_axis_angle_degrees(theta)
         svg += (
             f'<ellipse cx="{cx}" cy="{cy}" rx="{wm}" ry="{wn}" '
             f'transform="rotate({angle_deg} {cx} {cy})" '
@@ -232,7 +233,8 @@ def overlay_font_size(requested: int, delta: str, width: int, height: int) -> in
 
 
 def render_overlay(result: BeamResult, geometry: tuple[int, int, int, int],
-                   reference: Reference | None, delta: str, font_size: int) -> str:
+                   reference: Reference | None, delta: str, font_size: int,
+                   *, metric: str | None = None) -> str:
     width, height, frame_width, frame_height = geometry
     sx, sy = width / frame_width, height / frame_height
 
@@ -240,12 +242,14 @@ def render_overlay(result: BeamResult, geometry: tuple[int, int, int, int],
         # Integer coordinates name pixel centers, SVG coordinates name edges.
         return replace(r, centroid_x=(r.centroid_x + .5) * sx, centroid_y=(r.centroid_y + .5) * sy,
                        gauss_wx=r.gauss_wx * sx, gauss_wy=r.gauss_wy * sy,
-                       d4sigma_wx=r.d4sigma_wx * sx, d4sigma_wy=r.d4sigma_wy * sy)
+                       d4sigma_wx=r.d4sigma_wx * sx, d4sigma_wy=r.d4sigma_wy * sy,
+                       fwhm_x=r.fwhm_x * sx, fwhm_y=r.fwhm_y * sy)
 
-    live = (make_svg_overlay(scaled(Reference.measured(result)), width, height)
+    live = (make_svg_overlay(scaled(Reference.measured(result)), width, height, metric=metric)
             if result.integration.accepted else '')
     fixed = make_svg_overlay(scaled(reference), width, height, cross='magenta',
-                             ellipse_c='magenta', axis_c='magenta', width='1.5') if reference else ''
+                             ellipse_c='magenta', axis_c='magenta', width='1.5',
+                             metric=metric) if reference else ''
     if not (live or fixed):
         return ''
     # A second, non-scaling stroke stays one screen pixel wider on each side.

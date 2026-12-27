@@ -2,9 +2,8 @@
 
 Native-pixel moments use OpenCV. No camera SDK dependency.
 
-The primary width method is 2D elliptical Gaussian fitting, which directly
-yields major/minor axis 1/e² widths and rotation angle.
-D4σ (ISO 11146) is provided as a secondary estimate.
+The live application uses D4σ moments and slice FWHM by default. The optional
+2D elliptical Gaussian fit provides major/minor 1/e² radii and rotation angle.
 
 Background subtraction: provide a dark frame (same exposure/gain as the
 beam image, but with the laser blocked).  If dark_frame is None, no
@@ -151,7 +150,7 @@ def _find_clipped_edges(
     return tuple(
         edge_name
         for edge_name, edge_values in edge_arrays
-        if bool(np.any(edge_values >= edge_threshold))
+        if float(edge_values.max()) >= edge_threshold
     )
 
 
@@ -263,15 +262,17 @@ def fwhm_slice(frame: np.ndarray,
         v = vec.astype(np.float64)
         half = (v.max() + v.min()) / 2.0
         above = np.where(v >= half)[0]
-        if len(above) < 2:
+        if not len(above):
             return 0.0
+        # A single sample above half height can have a crossing on each side.
+        # Each outside neighbour is strictly below half height.
         left = float(above[0])
         right = float(above[-1])
         if left > 0:
-            frac = (half - v[int(left) - 1]) / (v[int(left)] - v[int(left) - 1] + 1e-15)
+            frac = (half - v[int(left) - 1]) / (v[int(left)] - v[int(left) - 1])
             left = left - 1.0 + frac
         if right < len(v) - 1:
-            frac = (half - v[int(right)]) / (v[int(right) + 1] - v[int(right)] + 1e-15)
+            frac = (half - v[int(right)]) / (v[int(right) + 1] - v[int(right)])
             right = right + frac
         return float(right - left)
 

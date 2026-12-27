@@ -1,6 +1,7 @@
 import ctypes
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -32,6 +33,35 @@ class TestPackedPixels(unittest.TestCase):
             with self.subTest(fmt=fmt), self.assertRaises(ValueError):
                 self.decode(fmt, bytes(12), 3, 2)
 
+    def test_short_ctypes_array_is_rejected_before_pointer_cast(self):
+        for fmt, length in ((utils.PIXEL_TYPE_MONO8, 1), (utils.PIXEL_TYPE_MONO12, 3),
+                            (utils.PIXEL_TYPE_MONO12_PACKED, 2)):
+            with self.subTest(fmt=fmt), patch.object(ctypes, 'cast', side_effect=AssertionError):
+                with self.assertRaisesRegex(ValueError, 'buffer'):
+                    self.decode(fmt, bytes(length), 2, 1)
+
+    def test_raw_utility_does_not_interpret_compressed_bytes_as_mono8(self):
+        with self.assertRaisesRegex(ValueError, 'format'):
+            self.decode(utils.HB_MONO12, b'\x01\x02', 2, 1)
+
+    def test_signed_mono_cannot_report_negative_counts_as_saturation(self):
+        values = (ctypes.c_int8 * 5)(-128, -1, 0, 1, 127)
+        with self.assertRaisesRegex(ValueError, 'Mono8_Signed'):
+            utils.buffer_to_numpy(values, 5, 1, utils.PIXEL_TYPE_MONO8_SIGNED)
+        with self.assertRaisesRegex(ValueError, 'Mono8_Signed'):
+            utils.max_for_pixel_format(utils.PIXEL_TYPE_MONO8_SIGNED)
+
+    def test_packed_storage_is_three_bytes_per_pair(self):
+        for fmt in (utils.PIXEL_TYPE_MONO10_PACKED, utils.PIXEL_TYPE_MONO12_PACKED):
+            self.assertEqual(2 * utils.pixel_bytes_per_pixel(fmt), 3)
+        self.assertEqual(utils.pixel_bytes_per_pixel(utils.PIXEL_TYPE_MONO8), 1)
+        self.assertEqual(utils.pixel_bytes_per_pixel(utils.PIXEL_TYPE_MONO12), 2)
+
+    def test_bayer_pattern_names_follow_mvs_storage_codes(self):
+        for base in (0x01080008, 0x0110000C, 0x01100010, 0x010C0026, 0x010C002A, 0x0110002E):
+            self.assertEqual([utils.BAYER_PATTERNS.get(base + i) for i in range(4)],
+                             ['GR', 'RG', 'GB', 'BG'])
+
     def test_every_native_count_survives_in_both_positions_across_rows(self):
         for fmt, depth in ((utils.PIXEL_TYPE_MONO10_PACKED, 10),
                            (utils.PIXEL_TYPE_MONO12_PACKED, 12)):
@@ -58,4 +88,6 @@ class TestPackedPixels(unittest.TestCase):
             info = SimpleNamespace(nWidth=2, nHeight=2, nFrameLen=required - 1, enPixelType=fmt)
             frame = SimpleNamespace(stFrameInfo=info, pBufAddr=(ctypes.c_ubyte * required)())
             with self.subTest(fmt=fmt):
+                self.assertIsNone(HikvisionCamera._convert_frame_to_numpy(None, frame))
+                info.nFrameLen, info.nFrameLenEx = required, required - 1
                 self.assertIsNone(HikvisionCamera._convert_frame_to_numpy(None, frame))

@@ -8,8 +8,9 @@ rollback, and result semantics.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
+from threading import Event
 from typing import Callable
 
 import numpy as np
@@ -19,6 +20,7 @@ class AutoExposureStatus(str, Enum):
     """Terminal state of one automatic-exposure operation."""
 
     CONVERGED = "converged"
+    CANCELLED = "cancelled"
     NO_SIGNAL = "no_signal"
     TOO_BRIGHT_AT_MINIMUM = "too_bright_at_minimum"
     TOO_DIM_AT_MAXIMUM = "too_dim_at_maximum"
@@ -50,12 +52,6 @@ class AutoExposureResult:
         return self.status is AutoExposureStatus.CONVERGED
 
 
-@dataclass(frozen=True)
-class _MeasuredExposure:
-    exposure_us: float
-    peak_value: float
-
-
 CaptureFrame = Callable[[float, int], np.ndarray]
 ApplyExposure = Callable[[float], float]
 
@@ -75,10 +71,13 @@ def _capture_with_retries(
     capture_frame: CaptureFrame,
     exposure_us: float,
     capture_attempts: int,
+    cancel: Event | None = None,
 ) -> tuple[np.ndarray | None, str]:
     timeout_ms = auto_exposure_timeout_ms(exposure_us)
     errors: list[str] = []
     for attempt in range(1, capture_attempts + 1):
+        if cancel is not None and cancel.is_set():
+            break
         try:
             frame = capture_frame(exposure_us, timeout_ms)
             if frame is None:
@@ -103,75 +102,162 @@ def _readback(value: float, minimum: float = 0.0, maximum: float = math.inf) -> 
     return actual
 
 
-def _next_tick(requested: float, step: float, minimum: float, maximum: float,
-               measured: dict[float, _MeasuredExposure], upper_peak: float) -> float | None:
-    """Choose an untried tick between the observed dim and bright settings."""
-    low, high = math.ceil(minimum / step), math.floor(maximum / step)
-    for sample in measured.values():
-        tick = round(sample.exposure_us / step)
-        if sample.peak_value > upper_peak:
-            high = min(high, tick - 1)
+@dataclass(frozen=True)
+class _ExposureRequest:
+    requested_us: float
+    ceiling_us: float
+    increasing: bool
+
+
+class _AdjustmentCancelled(Exception):
+    """Interrupt follow-up writes while retaining the last verified exposure."""
+
+    def __init__(self, exposure_us: float):
+        self.exposure_us = exposure_us
+
+
+@dataclass(frozen=True)
+class _ExposurePolicy:
+    """Plan exposures from raw ADC peaks without calling a camera driver."""
+
+    minimum_us: float
+    maximum_us: float
+    step_us: float | None
+    target_peak: float
+    low_peak: float
+    high_peak: float
+    saturation_peak: float
+
+    def same_exposure(self, a: float, b: float, *, rel_tol: float = 1e-6) -> bool:
+        """Allow readback noise without merging distinct hardware ticks."""
+        if self.step_us is not None and abs(a - b) >= self.step_us / 2:
+            return False
+        return math.isclose(a, b, rel_tol=rel_tol, abs_tol=1e-6)
+
+    def plan(self, current: float, peaks: dict[float, float]) -> _ExposureRequest | None:
+        """Use the latest peak at each setting. Assume steady illumination."""
+        peak = peaks[current]
+        if peak >= self.saturation_peak:
+            requested = current * 0.25
         else:
-            # In-band samples already ended the search.
-            low = max(low, tick + 1)
-    if low > high:
-        return None
-    return min(high, max(low, round(requested / step))) * step
+            requested = min(current * self.target_peak / max(peak, 1.0), current * 50.0)
+
+        ceiling = self.maximum_us
+        if peak < self.low_peak:
+            # At low counts ADC quantization can hide almost one count.
+            # Never round up into a setting already measured as too bright.
+            ceiling = min(ceiling, current * self.high_peak / max(peak, 1.0),
+                          current * self.saturation_peak / max(peak + 1.0, 1.0))
+            for exposure, observed in peaks.items():
+                if exposure > current and observed > self.high_peak:
+                    ceiling = min(ceiling, math.nextafter(exposure, 0.0))
+
+        requested = max(self.minimum_us, min(ceiling, requested))
+        if self.step_us is not None:
+            tick = self._next_tick(requested, ceiling, self.step_us, peaks)
+            if tick is None and peak > self.high_peak:
+                # After an unexpected overshoot, recheck the previous lower
+                # setting instead of assuming its earlier peak is still valid.
+                tick = max((t for t, p in peaks.items() if t < current and p <= self.high_peak),
+                           default=None)
+            if tick is None:
+                return None
+            requested = tick
+        return _ExposureRequest(requested, ceiling, peak < self.low_peak)
+
+    def _next_tick(self, requested: float, ceiling: float, step: float,
+                   peaks: dict[float, float]) -> float | None:
+        """Choose an untried tick between measured dim and bright settings."""
+        low = math.ceil(self.minimum_us / step)
+        high = math.floor(ceiling / step)
+        for exposure, peak in peaks.items():
+            tick = round(exposure / step)
+            if peak > self.high_peak:
+                high = min(high, tick - 1)
+            else:
+                low = max(low, tick + 1)
+        if low > high:
+            return None
+        return min(high, max(low, round(requested / step))) * step
 
 
-def _restore_original_exposure(
-    apply_exposure: ApplyExposure,
-    original_exposure_us: float,
-    current_exposure_us: float,
-    *,
-    force: bool = False,
-) -> tuple[float, str]:
-    if not force and math.isclose(
-        current_exposure_us,
-        original_exposure_us,
-        rel_tol=1e-9,
-        abs_tol=1e-6,
-    ):
-        return current_exposure_us, ""
+def _apply_candidate(apply: ApplyExposure, policy: _ExposurePolicy, current: float,
+                     plan: _ExposureRequest, cancel: Event | None) -> tuple[float, str]:
+    """Return the verified setting and any resolution warning before capture."""
+    def write(value: float) -> float:
+        actual = _readback(apply(value), policy.minimum_us, policy.maximum_us)
+        if cancel is not None and cancel.is_set():
+            raise _AdjustmentCancelled(actual)
+        return actual
+
+    requested, ceiling = plan.requested_us, plan.ceiling_us
+    actual = write(requested)
+    if policy.step_us is None and actual == current:
+        # A driver may round to a tick without reporting the step size.
+        if plan.increasing and requested < ceiling:
+            actual = write(ceiling)
+        elif not plan.increasing:
+            actual = write(max(policy.minimum_us, current * 0.5))
+
+    if plan.increasing and actual > ceiling:
+        if policy.step_us is None:
+            actual = write((current + requested) / 2)
+        if not current < actual <= ceiling:
+            if actual != current:
+                actual = write(current)
+            if not policy.same_exposure(actual, current):
+                raise ValueError("could not restore the measured lower exposure")
+            return actual, "rounded exposure would exceed the estimated peak limit"
+
+    if (actual < current < requested) or (requested < current < actual):
+        raise ValueError("exposure readback moved in the opposite direction")
+    if (plan.increasing and policy.step_us is None
+            and policy.same_exposure(actual, current, rel_tol=1e-9)):
+        # Rolling back an unchanged, valid readback can restore a clipped start.
+        return current, "no finer exposure adjustment available within the peak limit"
+    return actual, ""
+
+
+def _rollback(apply: ApplyExposure, policy: _ExposurePolicy, original: float,
+              outcome: AutoExposureResult) -> AutoExposureResult:
+    """Restore and verify after cancellation, no signal or failure."""
+    actual = outcome.exposure_us
+    # A failed readback may follow a successful write, even on the first change.
+    if (outcome.status is not AutoExposureStatus.EXPOSURE_WRITE_FAILED
+            and policy.same_exposure(actual, original, rel_tol=1e-9)):
+        return outcome
     try:
-        restored = _readback(apply_exposure(original_exposure_us))
-        if not math.isclose(restored, original_exposure_us, rel_tol=1e-6, abs_tol=1e-6):
-            return restored, (f"restore failed: requested {original_exposure_us:g} us, "
-                              f"read back {restored:g} us")
-        return restored, ""
+        actual = _readback(apply(original))
+        if not policy.same_exposure(actual, original):
+            raise ValueError(f"requested {original:g} us, read back {actual:g} us")
     except Exception as exc:
-        message = str(exc).strip() or exc.__class__.__name__
-        return current_exposure_us, f"restore failed: {message}"
+        if outcome.status in (AutoExposureStatus.NO_SIGNAL, AutoExposureStatus.CANCELLED):
+            detail = "no signal detected" if outcome.status is AutoExposureStatus.NO_SIGNAL else outcome.detail
+            outcome = replace(outcome, status=AutoExposureStatus.EXPOSURE_WRITE_FAILED, detail=detail)
+        message = str(exc).strip() or type(exc).__name__
+        outcome = replace(outcome, detail=f"{outcome.detail}; restore failed: {message}")
+    # A trial peak cannot verify a setting after a failed write or restore.
+    peak = None if outcome.status is AutoExposureStatus.EXPOSURE_WRITE_FAILED else outcome.peak_value
+    return replace(outcome, exposure_us=actual, peak_value=peak)
 
 
-def _write_failure_result(
-    *,
-    apply_exposure: ApplyExposure,
-    original_exposure_us: float,
-    current_exposure_us: float,
-    max_value: float,
-    iterations: int,
-    peak_value: float | None,
-    detail: str,
-) -> AutoExposureResult:
-    # A failed readback can follow a successful write. The last verified
-    # exposure may still equal the original even though the camera changed.
-    final_exposure, restore_error = _restore_original_exposure(
-        apply_exposure,
-        original_exposure_us,
-        current_exposure_us,
-        force=True,
-    )
-    if restore_error:
-        detail = f"{detail}; {restore_error}"
-    return AutoExposureResult(
-        status=AutoExposureStatus.EXPOSURE_WRITE_FAILED,
-        exposure_us=final_exposure,
-        peak_value=peak_value,
-        max_value=max_value,
-        iterations=iterations,
-        detail=detail,
-    )
+def _iteration_limit(apply: ApplyExposure, policy: _ExposurePolicy, current: float,
+                     peaks: dict[float, float], full_scale: float, iterations: int) -> AutoExposureResult:
+    """Prefer a measured lower exposure over a numerically closer clipped peak."""
+    best = min(peaks, key=lambda t: (
+        peaks[t] > policy.high_peak, abs(peaks[t] - policy.target_peak), t))
+    if not policy.same_exposure(current, best, rel_tol=1e-9):
+        try:
+            current = _readback(apply(best))
+            if not policy.same_exposure(current, best):
+                raise ValueError(f"requested {best:g} us, read back {current:g} us")
+        except Exception as exc:
+            message = str(exc).strip() or type(exc).__name__
+            return AutoExposureResult(
+                AutoExposureStatus.EXPOSURE_WRITE_FAILED, current, None, full_scale,
+                iterations, f"failed to restore best measured exposure: {message}")
+    return AutoExposureResult(AutoExposureStatus.ITERATION_LIMIT, current, peaks[best],
+                              full_scale, iterations, "automatic exposure reached the iteration limit")
 
 
 def run_auto_exposure(
@@ -188,6 +274,7 @@ def run_auto_exposure(
     max_iterations: int = 16,
     capture_attempts: int = 2,
     exposure_step_us: float | None = None,
+    cancel: Event | None = None,
 ) -> AutoExposureResult:
     """Run automatic exposure using verified raw-frame peak measurements."""
 
@@ -205,266 +292,89 @@ def run_auto_exposure(
         raise ValueError("exposure step must be finite and positive")
 
     exp_min, exp_max = sorted(_readback(value) for value in exposure_limits)
-    original_exposure = _readback(initial_exposure_us, exp_min, exp_max)
-    current_exposure = original_exposure
-    target_value = target_fraction * max_value
-    success_min_value = success_min_fraction * max_value
-    success_max_value = success_max_fraction * max_value
-    saturation_value = saturation_fraction * max_value
-    measured: dict[float, _MeasuredExposure] = {}
+    original = _readback(initial_exposure_us, exp_min, exp_max)
+    policy = _ExposurePolicy(
+        minimum_us=exp_min, maximum_us=exp_max, step_us=exposure_step_us,
+        target_peak=target_fraction * max_value, low_peak=success_min_fraction * max_value,
+        high_peak=success_max_fraction * max_value, saturation_peak=saturation_fraction * max_value,
+    )
+    outcome = _run_trials(policy, original, max_value, capture_frame, apply_exposure,
+                          max_iterations, capture_attempts, cancel)
+    # Stop can also arrive while evaluating the last frame or writing the best
+    # measured setting. A failed write still requires an unconditional restore.
+    if (cancel is not None and cancel.is_set()
+            and outcome.status is not AutoExposureStatus.EXPOSURE_WRITE_FAILED):
+        outcome = _cancelled(outcome.exposure_us, max_value, outcome.iterations)
+    if outcome.status in (AutoExposureStatus.CANCELLED, AutoExposureStatus.NO_SIGNAL,
+                          AutoExposureStatus.CAPTURE_FAILED, AutoExposureStatus.EXPOSURE_WRITE_FAILED):
+        return _rollback(apply_exposure, policy, original, outcome)
+    return outcome
 
-    def write_checked(requested: float) -> float:
-        return _readback(apply_exposure(requested), exp_min, exp_max)
+
+def _cancelled(exposure: float, full_scale: float, iterations: int) -> AutoExposureResult:
+    return AutoExposureResult(AutoExposureStatus.CANCELLED, exposure, None, full_scale,
+                              iterations, "automatic exposure cancelled")
+
+
+def _run_trials(policy: _ExposurePolicy, current: float, max_value: float,
+                capture_frame: CaptureFrame, apply_exposure: ApplyExposure,
+                max_iterations: int, capture_attempts: int, cancel: Event | None) -> AutoExposureResult:
+    """Return the last verified trial state. The caller owns rollback."""
+    peaks: dict[float, float] = {}
 
     for iteration in range(1, max_iterations + 1):
-        frame, capture_error = _capture_with_retries(
-            capture_frame,
-            current_exposure,
-            capture_attempts,
-        )
-        if frame is None:
-            final_exposure, restore_error = _restore_original_exposure(
-                apply_exposure,
-                original_exposure,
-                current_exposure,
-            )
-            detail = capture_error
-            if restore_error:
-                detail = f"{detail}; {restore_error}"
+        if cancel is not None and cancel.is_set():
+            return _cancelled(current, max_value, iteration - 1)
+        frame, error = _capture_with_retries(capture_frame, current, capture_attempts, cancel)
+        peak = float(np.max(frame)) if frame is not None else None
+        if cancel is not None and cancel.is_set():
+            return _cancelled(current, max_value, iteration)
+        if peak is None:
             return AutoExposureResult(
-                status=AutoExposureStatus.CAPTURE_FAILED,
-                exposure_us=final_exposure,
-                peak_value=None,
-                max_value=max_value,
-                iterations=iteration,
-                detail=detail,
-            )
+                AutoExposureStatus.CAPTURE_FAILED, current, None, max_value, iteration, error)
 
-        peak_value = float(np.max(frame))
-        measured[current_exposure] = _MeasuredExposure(current_exposure, peak_value)
-
-        if success_min_value <= peak_value <= success_max_value:
+        peaks[current] = peak
+        if policy.low_peak <= peak <= policy.high_peak:
+            return AutoExposureResult(AutoExposureStatus.CONVERGED, current, peak,
+                                      max_value, iteration)
+        if peak > policy.high_peak and policy.same_exposure(current, policy.minimum_us):
             return AutoExposureResult(
-                status=AutoExposureStatus.CONVERGED,
-                exposure_us=current_exposure,
-                peak_value=peak_value,
-                max_value=max_value,
-                iterations=iteration,
-            )
-
-        at_minimum = math.isclose(
-            current_exposure,
-            exp_min,
-            rel_tol=1e-6,
-            abs_tol=1e-6,
-        )
-        at_maximum = math.isclose(
-            current_exposure,
-            exp_max,
-            rel_tol=1e-6,
-            abs_tol=1e-6,
-        )
-
-        if at_minimum and peak_value > success_max_value:
-            return AutoExposureResult(
-                status=AutoExposureStatus.TOO_BRIGHT_AT_MINIMUM,
-                exposure_us=current_exposure,
-                peak_value=peak_value,
-                max_value=max_value,
-                iterations=iteration,
-                detail="raw peak remains above 95% at minimum exposure",
-            )
-
-        if at_maximum and peak_value < success_min_value:
-            median_value = float(np.median(frame))
-            no_signal_threshold = (20.0 / 255.0) * max_value
-            no_signal = (
-                peak_value < no_signal_threshold
-                or peak_value < 3.0 * median_value
-            )
-            if no_signal:
-                final_exposure, restore_error = _restore_original_exposure(
-                    apply_exposure,
-                    original_exposure,
-                    current_exposure,
-                )
-                if restore_error:
-                    return AutoExposureResult(
-                        status=AutoExposureStatus.EXPOSURE_WRITE_FAILED,
-                        exposure_us=final_exposure,
-                        peak_value=peak_value,
-                        max_value=max_value,
-                        iterations=iteration,
-                        detail=f"no signal detected; {restore_error}",
-                    )
+                AutoExposureStatus.TOO_BRIGHT_AT_MINIMUM, current, peak, max_value, iteration,
+                "raw peak remains above 95% at minimum exposure")
+        if peak < policy.low_peak and policy.same_exposure(current, policy.maximum_us):
+            if peak < (20.0 / 255.0) * max_value or peak < 3.0 * float(np.median(frame)):
                 return AutoExposureResult(
-                    status=AutoExposureStatus.NO_SIGNAL,
-                    exposure_us=final_exposure,
-                    peak_value=peak_value,
-                    max_value=max_value,
-                    iterations=iteration,
-                    detail="no meaningful signal at maximum exposure",
-                )
+                    AutoExposureStatus.NO_SIGNAL, current, peak, max_value, iteration,
+                    "no meaningful signal at maximum exposure")
             return AutoExposureResult(
-                status=AutoExposureStatus.TOO_DIM_AT_MAXIMUM,
-                exposure_us=current_exposure,
-                peak_value=peak_value,
-                max_value=max_value,
-                iterations=iteration,
-                detail="raw peak remains below 85% at maximum exposure",
-            )
+                AutoExposureStatus.TOO_DIM_AT_MAXIMUM, current, peak, max_value, iteration,
+                "raw peak remains below 85% at maximum exposure")
 
         if iteration == max_iterations:
             break
+        plan = policy.plan(current, peaks)
+        if plan is None:
+            return AutoExposureResult(
+                AutoExposureStatus.RESOLUTION_LIMIT, current, peak, max_value, iteration,
+                "no remaining exposure tick within the estimated target band")
 
-        if peak_value >= saturation_value:
-            requested_exposure = current_exposure * 0.25
+        try:
+            actual, warning = _apply_candidate(apply_exposure, policy, current, plan, cancel)
+        except _AdjustmentCancelled as exc:
+            return _cancelled(exc.exposure_us, max_value, iteration)
+        except Exception as exc:
+            message = str(exc).strip() or type(exc).__name__
+            error = f"exposure write failed: {message}"
         else:
-            peak_safe = max(peak_value, 1.0)
-            requested_exposure = current_exposure * target_value / peak_safe
-            requested_exposure = min(
-                requested_exposure,
-                current_exposure * 50.0,
-            )
-        ceiling = exp_max
-        if peak_value < success_min_value:
-            # Cap both the continuous request and any rounded-up tick. A small
-            # integer ADC peak can underestimate the signal by almost one count.
-            ceiling = min(exp_max, current_exposure * success_max_value / max(peak_value, 1.0),
-                          current_exposure * saturation_value / max(peak_value + 1.0, 1.0))
-            for sample in measured.values():
-                if sample.exposure_us > current_exposure and sample.peak_value > success_max_value:
-                    ceiling = min(ceiling, math.nextafter(sample.exposure_us, 0.0))
-        requested_exposure = max(exp_min, min(ceiling, requested_exposure))
-        if exposure_step_us is not None:
-            requested_exposure = _next_tick(requested_exposure, exposure_step_us,
-                                            exp_min, ceiling, measured, success_max_value)
-            if requested_exposure is None and peak_value > success_max_value:
-                # Recheck the lower tick after an overshoot. If illumination
-                # changed, its earlier reading may no longer be safe to use.
-                requested_exposure = max(
-                    (value for value, sample in measured.items()
-                     if value < current_exposure and sample.peak_value <= success_max_value),
-                    default=None)
-            if requested_exposure is None:
-                return AutoExposureResult(
-                    status=AutoExposureStatus.RESOLUTION_LIMIT,
-                    exposure_us=current_exposure,
-                    peak_value=peak_value,
-                    max_value=max_value,
-                    iterations=iteration,
-                    detail="no remaining exposure tick within the estimated target band",
-                )
+            if warning:
+                return AutoExposureResult(AutoExposureStatus.RESOLUTION_LIMIT, actual, peak,
+                                          max_value, iteration, warning)
+            if not policy.same_exposure(actual, current, rel_tol=1e-9):
+                current = actual
+                continue
+            error = (f"exposure write made no progress: requested {plan.requested_us:.6g} us, "
+                     f"read back {actual:.6g} us")
+        return AutoExposureResult(
+            AutoExposureStatus.EXPOSURE_WRITE_FAILED, current, peak, max_value, iteration, error)
 
-        try:
-            applied_exposure = write_checked(requested_exposure)
-            if exposure_step_us is None and applied_exposure == current_exposure:
-                # The requested change may be smaller than a hardware tick.
-                if peak_value < success_min_value and requested_exposure < ceiling:
-                    applied_exposure = write_checked(ceiling)
-                elif peak_value > success_max_value:
-                    applied_exposure = write_checked(max(exp_min, current_exposure * 0.5))
-            if peak_value < success_min_value and applied_exposure > ceiling:
-                # Some drivers quantize the requested time without publishing
-                # a step. Try one lower request before exposing another frame.
-                if exposure_step_us is None:
-                    applied_exposure = write_checked((current_exposure + requested_exposure) / 2)
-                if not current_exposure < applied_exposure <= ceiling:
-                    if applied_exposure != current_exposure:
-                        applied_exposure = write_checked(current_exposure)
-                    if not math.isclose(applied_exposure, current_exposure, rel_tol=1e-6):
-                        raise ValueError("could not restore the measured lower exposure")
-                    return AutoExposureResult(
-                        status=AutoExposureStatus.RESOLUTION_LIMIT,
-                        exposure_us=applied_exposure,
-                        peak_value=peak_value,
-                        max_value=max_value,
-                        iterations=iteration,
-                        detail="rounded exposure would exceed the estimated peak limit",
-                    )
-            if (applied_exposure - current_exposure) * (requested_exposure - current_exposure) < 0:
-                raise ValueError("exposure readback moved in the opposite direction")
-        except Exception as exc:
-            message = str(exc).strip() or exc.__class__.__name__
-            return _write_failure_result(
-                apply_exposure=apply_exposure,
-                original_exposure_us=original_exposure,
-                current_exposure_us=current_exposure,
-                max_value=max_value,
-                iterations=iteration,
-                peak_value=peak_value,
-                detail=f"exposure write failed: {message}",
-            )
-
-        if math.isclose(
-            applied_exposure,
-            current_exposure,
-            rel_tol=1e-9,
-            abs_tol=1e-6,
-        ):
-            if exposure_step_us is None and peak_value < success_min_value:
-                # A valid but unchanged readback is not a rejected write.
-                # Rolling back here can restore an initially clipped setting.
-                return AutoExposureResult(
-                    status=AutoExposureStatus.RESOLUTION_LIMIT,
-                    exposure_us=current_exposure,
-                    peak_value=peak_value,
-                    max_value=max_value,
-                    iterations=iteration,
-                    detail="no finer exposure adjustment available within the peak limit",
-                )
-            return _write_failure_result(
-                apply_exposure=apply_exposure,
-                original_exposure_us=original_exposure,
-                current_exposure_us=current_exposure,
-                max_value=max_value,
-                iterations=iteration,
-                peak_value=peak_value,
-                detail=(
-                    "exposure write made no progress: "
-                    f"requested {requested_exposure:.6g} us, "
-                    f"read back {applied_exposure:.6g} us"
-                ),
-            )
-        current_exposure = applied_exposure
-
-    # Keep the latest evidence for each exposure. A clipped peak can be
-    # numerically closer to 90% than a useful, unsaturated lower setting.
-    best = min(
-        measured.values(),
-        key=lambda sample: (
-            sample.peak_value > success_max_value,
-            abs(sample.peak_value / max_value - target_fraction),
-            sample.exposure_us,
-        ),
-    )
-    if not math.isclose(
-        current_exposure,
-        best.exposure_us,
-        rel_tol=1e-9,
-        abs_tol=1e-6,
-    ):
-        try:
-            current_exposure = _readback(apply_exposure(best.exposure_us))
-            if not math.isclose(current_exposure, best.exposure_us, rel_tol=1e-6, abs_tol=1e-6):
-                raise ValueError(f"requested {best.exposure_us:g} us, read back {current_exposure:g} us")
-        except Exception as exc:
-            message = str(exc).strip() or exc.__class__.__name__
-            return _write_failure_result(
-                apply_exposure=apply_exposure,
-                original_exposure_us=original_exposure,
-                current_exposure_us=current_exposure,
-                max_value=max_value,
-                iterations=iteration,
-                peak_value=best.peak_value,
-                detail=f"failed to restore best measured exposure: {message}",
-            )
-
-    return AutoExposureResult(
-        status=AutoExposureStatus.ITERATION_LIMIT,
-        exposure_us=current_exposure,
-        peak_value=best.peak_value,
-        max_value=max_value,
-        iterations=iteration,
-        detail="automatic exposure reached the iteration limit",
-    )
+    return _iteration_limit(apply_exposure, policy, current, peaks, max_value, max_iterations)

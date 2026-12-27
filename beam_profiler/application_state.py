@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from dataclasses import dataclass, field, fields, replace
 import math
+from numbers import Integral
 import threading
 from typing import Literal
 
@@ -13,15 +15,17 @@ import numpy as np
 from ._camera_base import BaseCamera, DeviceInfo, CameraStatus
 from .beam_analysis import BeamResult
 from .measurement_statistics import DEFAULT_AVERAGE_WINDOW_SIZE
+from .preferences import StartupPreferences
 
 PIXEL_SIZE_UM = {'MV-CS200-10UM': 2.4, 'Prime 95B': 11.0, 'Prime BSI': 6.5}
 ROI = tuple[int, int, int, int]
+READOUT_INDICES = ('port', 'speed_index', 'gain_index')
 
 
 def valid_pixel_pitch(value) -> bool:
     try:
         return value is not None and math.isfinite(float(value)) and float(value) > 0
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False
 
 
@@ -38,13 +42,41 @@ class CameraConfiguration:
 
     @property
     def roi(self) -> ROI:
+        """SDK coordinates for editing and restoring camera settings."""
         st = self.status
         return st.offset_x, st.offset_y, st.width, st.height
+
+    @property
+    def output_roi(self) -> ROI:
+        """Position of this frame within a full image at the same orientation."""
+        x, y, width, height = self.roi
+        reverse_x, reverse_y = self.status.reverse
+        if reverse_x:
+            x = self.status.sensor_width - x - width
+        if reverse_y:
+            y = self.status.sensor_height - y - height
+        return x, y, width, height
 
     @property
     def sensor_size(self) -> tuple[int, int]:
         st = self.status
         return st.sensor_width or st.width, st.sensor_height or st.height
+
+    @property
+    def sensor_mapping(self) -> tuple[tuple[int, int], tuple[int, int], tuple[bool, bool], tuple[int, int]]:
+        st = self.status
+        # A changed full-frame extent can move the origin of a reversed axis.
+        return st.binning, st.decimation, st.reverse, (st.sensor_width, st.sensor_height)
+
+    @property
+    def sampling_factor(self) -> int | None:
+        """Native sensor steps per output pixel, if one scale fits both axes."""
+        (bx, by), (dx, dy) = self.status.binning, self.status.decimation
+        if not all(isinstance(v, Integral) and not isinstance(v, bool) and v > 0
+                   for v in (bx, by, dx, dy)):
+            return None
+        x, y = int(bx) * int(dx), int(by) * int(dy)
+        return x if x == y else None
 
     @property
     def bit_depth(self) -> int:
@@ -83,6 +115,8 @@ class Reference:
 
 @dataclass(frozen=True, eq=False)
 class BackgroundSnapshot:
+    """Pixels and their ROI in the full-frame output coordinate system."""
+
     frame: np.ndarray
     camera_identity: str | None
     roi: ROI
@@ -101,7 +135,7 @@ class BackgroundSnapshot:
         mean = float(frame.mean(dtype=np.float64))
         if not math.isfinite(mean):
             raise ValueError('Background contains non-finite pixels')
-        return cls(frame, identity, config.roi, status.pixel_format, status.exposure_us,
+        return cls(frame, identity, config.output_roi, status.pixel_format, status.exposure_us,
                    status.gain_value, config.readout.copy(), mean)
 
     def for_roi(self, camera_identity: str | None, roi: ROI) -> np.ndarray | None:
@@ -117,12 +151,18 @@ class BackgroundSnapshot:
 
     def changes(self, config: CameraConfiguration) -> list[str]:
         status = config.status
-        return [name for name, previous, current in (
+        changes = [name for name, previous, current in (
             ('exposure change', self.exposure_us, status.exposure_us),
             ('gain change', self.gain, status.gain_value),
             ('pixel format change', self.pixel_format, status.pixel_format),
-            ('readout change', self.readout, config.readout),
         ) if previous != current]
+        # Labels can disappear temporarily without any hardware change.
+        keys = (*READOUT_INDICES, 'bit_depth')
+        if all(mode.get('pixel_time_ns') is not None for mode in (self.readout, config.readout)):
+            keys += ('pixel_time_ns',)
+        if any(self.readout.get(key) != config.readout.get(key) for key in keys):
+            changes.append('readout change')
+        return changes
 
 
 @dataclass
@@ -162,6 +202,15 @@ class ImageState:
         self.stale_reasons = ()
         self.restored = False
 
+    def mark_background_stale(self, *reasons: str) -> bool:
+        """Keep reasons until recapture. Return True only on the first warning."""
+        if self.background is None or not reasons:
+            return False
+        first = not self.stale_reasons
+        self.stale_reasons = tuple(dict.fromkeys((*self.stale_reasons, *reasons)))
+        self.restored = False
+        return first
+
 
 @dataclass(frozen=True)
 class SavedCamera:
@@ -169,8 +218,28 @@ class SavedCamera:
     image: ImageState
 
 
+@dataclass(frozen=True)
+class PendingConnection:
+    """Verified handle whose image state still awaits a successful start or stop."""
+
+    selected: DeviceInfo
+    verified_mac: str | None
+    saved: SavedCamera | None
+    from_cache: bool
+    failures: dict[str, str]
+    confirmed_readout: dict
+    previous_choice: StartupPreferences | None
+
+
 Phase = Literal['Opening', 'Standby', 'Starting', 'Active', 'Stopping', 'Recovering',
                 'Disconnected', 'Stop failed', 'Release failed', 'Readback failed']
+CaptureKind = Literal['background', 'auto_exposure']
+
+
+@dataclass(frozen=True)
+class CaptureWait:
+    kind: CaptureKind
+    cancel: threading.Event = field(default_factory=threading.Event)
 
 
 @dataclass(eq=False)
@@ -185,8 +254,9 @@ class CameraSession:
     desired_active: bool = False
     stop_required: bool = False
     unverified_handle: bool = False
+    pending_connection: PendingConnection | None = None
     busy: bool = False
-    background_cancel: threading.Event | None = None
+    _capture: CaptureWait | None = None
     revision: int = 0
     recovery: asyncio.Task | None = None
     cancel_recovery: asyncio.Event = field(default_factory=asyncio.Event)
@@ -203,16 +273,36 @@ class CameraSession:
     def dark_frame(self) -> np.ndarray | None:
         if self.image.background is None or self.config is None:
             return None
-        return self.image.background.for_roi(self.identity, self.config.roi)
+        return self.image.background.for_roi(self.identity, self.config.output_roi)
 
     def cancel(self) -> None:
         self.desired_active = False
         self.cancel_recovery.set()
 
-    def cancel_background(self) -> None:
+    @contextmanager
+    def capturing(self, kind: CaptureKind):
+        """Register a fresh cancellation event under the camera operation lock."""
+        wait = self._capture = CaptureWait(kind)
+        try:
+            yield wait.cancel
+        finally:
+            self._capture = None
+
+    @property
+    def background_cancel(self) -> threading.Event | None:
+        if self._capture and self._capture.kind == 'background':
+            return self._capture.cancel
+        return None
+
+    def cancel_capture(self, *, background_only: bool = False) -> None:
+        """Signal the worker without stopping a driver from a second thread."""
         if self.background_cancel is not None:
             self.manager.cancel_frame_wait(self.background_cancel)
-            self.background_cancel = None
+        elif self._capture and not background_only:
+            self._capture.cancel.set()
+        else:
+            return
+        self._capture = None
 
 
 @dataclass(frozen=True)

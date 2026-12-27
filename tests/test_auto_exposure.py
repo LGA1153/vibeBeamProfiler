@@ -1,5 +1,6 @@
 import unittest
 from ctypes import POINTER, Structure, c_float, c_ubyte, cast
+from threading import Event
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -83,6 +84,79 @@ def run_simulated(
 
 
 class TestAutoExposureController(unittest.TestCase):
+    def test_stop_during_full_frame_signal_check_restores_initial_exposure(self):
+        cancel = Event()
+        system = SimulatedExposureSystem(1000, lambda _: frame_with_peak(100))
+
+        def median(frame):
+            cancel.set()
+            return 1.0
+
+        with patch('beam_profiler.auto_exposure.np.median', side_effect=median):
+            result = run_auto_exposure(
+                initial_exposure_us=1000, exposure_limits=(100, 1800), max_value=255,
+                capture_frame=system.capture, apply_exposure=system.apply, cancel=cancel)
+        self.assertEqual(result.status, AutoExposureStatus.CANCELLED)
+        self.assertEqual(result.exposure_us, 1000)
+        self.assertEqual(system.write_calls, [1800, 1000])
+
+    def test_stop_during_best_exposure_write_restores_initial_exposure(self):
+        cancel = Event()
+        peaks = iter((100, 210, 255))
+        system = SimulatedExposureSystem(1000, lambda _: frame_with_peak(next(peaks)))
+
+        def apply(request):
+            actual = system.apply(request)
+            if len(system.write_calls) == 3:
+                cancel.set()
+            return actual
+
+        result = run_auto_exposure(
+            initial_exposure_us=1000, exposure_limits=(100, 50000), max_value=255,
+            capture_frame=system.capture, apply_exposure=apply, max_iterations=3, cancel=cancel)
+        self.assertEqual(result.status, AutoExposureStatus.CANCELLED)
+        self.assertEqual(result.exposure_us, 1000)
+        self.assertEqual(system.write_calls[-2:], [2295, 1000])
+        self.assertEqual(len(system.capture_calls), 3)
+
+    def test_stop_during_write_skips_further_rounding_attempts(self):
+        for actual in (2000, 3000, 4000):
+            with self.subTest(actual=actual):
+                cancel = Event()
+                writes = []
+
+                def apply(request):
+                    writes.append(request)
+                    cancel.set()
+                    return actual if len(writes) == 1 else request
+
+                result = run_auto_exposure(
+                    initial_exposure_us=2000, exposure_limits=(1000, 8000),
+                    max_value=255, capture_frame=lambda *_: frame_with_peak(160),
+                    apply_exposure=apply, cancel=cancel)
+                self.assertEqual(result.status, AutoExposureStatus.CANCELLED)
+                self.assertEqual(result.exposure_us, 2000)
+                self.assertEqual(writes[1:], [] if actual == 2000 else [2000])
+
+    def test_cancelled_second_trial_reports_a_failed_restore(self):
+        cancel = Event()
+
+        def capture(exposure):
+            if exposure != 5000:
+                cancel.set()
+                system.reject_writes = True
+            return frame_with_peak(100)
+
+        system = SimulatedExposureSystem(5000, capture)
+        result = run_auto_exposure(initial_exposure_us=5000, exposure_limits=(44, 830000),
+                                   max_value=255, capture_frame=system.capture,
+                                   apply_exposure=system.apply, cancel=cancel)
+        self.assertEqual(result.status, AutoExposureStatus.EXPOSURE_WRITE_FAILED)
+        self.assertIn('cancelled', result.detail)
+        self.assertIn('restore failed', result.detail)
+        self.assertEqual(result.exposure_us, system.exposure_us)
+        self.assertNotEqual(result.exposure_us, 5000)
+
     def test_nonfinite_samples_never_drive_an_exposure_write(self):
         for invalid in (np.nan, np.inf, -np.inf):
             with self.subTest(invalid=invalid):
@@ -158,6 +232,23 @@ class TestAutoExposureController(unittest.TestCase):
         self.assertIn('restore failed', result.detail)
         self.assertEqual(result.exposure_us, system.exposure_us)
         self.assertEqual(result.exposure_us, 830000)
+        self.assertIsNone(result.peak_value)
+
+    def test_failed_second_write_does_not_attach_a_trial_peak_to_the_original_setting(self):
+        system = SimulatedExposureSystem(1000, lambda t: frame_with_peak(min(t // 100, 180)))
+        apply = system.apply
+
+        def write(exposure):
+            if system.write_calls and exposure != 1000:
+                raise CameraError('second write failed')
+            return apply(exposure)
+
+        system.apply = write
+        result = run_simulated(system)
+        self.assertEqual(result.status, AutoExposureStatus.EXPOSURE_WRITE_FAILED)
+        self.assertEqual(result.exposure_us, 1000)
+        self.assertEqual(len(system.capture_calls), 2)
+        self.assertIsNone(result.peak_value)
 
     def test_unverified_best_exposure_cannot_reuse_an_earlier_peak(self):
         peaks = iter((244.0, 255.0))
@@ -167,6 +258,42 @@ class TestAutoExposureController(unittest.TestCase):
         self.assertEqual(result.status, AutoExposureStatus.EXPOSURE_WRITE_FAILED)
         self.assertIn('best measured exposure', result.detail)
         self.assertEqual(result.exposure_us, system.exposure_us)
+        self.assertIsNone(result.peak_value)
+
+    def test_one_microsecond_from_a_limit_is_still_a_distinct_tick(self):
+        for initial, expected, count in (
+            (1_000_000, 1_000_001, 217),
+            (1_000_001, 1_000_000, 243),
+        ):
+            with self.subTest(initial=initial):
+                system = SimulatedExposureSystem(
+                    initial, lambda t: frame_with_peak(int(t) * count // 1_000_001))
+                result = run_auto_exposure(
+                    initial_exposure_us=initial, exposure_limits=(1_000_000, 1_000_001),
+                    exposure_step_us=1, max_value=255, capture_frame=system.capture,
+                    apply_exposure=system.apply)
+                self.assertEqual(result.status, AutoExposureStatus.CONVERGED)
+                self.assertEqual(result.exposure_us, expected)
+                self.assertEqual([t for t, _ in system.capture_calls], [initial, expected])
+
+    def test_cancel_restore_one_tick_off_cannot_report_a_successful_rollback(self):
+        cancel = Event()
+
+        def capture(t):
+            if t != 1_000_000:
+                cancel.set()
+            return frame_with_peak(100)
+
+        system = SimulatedExposureSystem(
+            1_000_000, capture,
+            quantize=lambda t: 1_000_001 if t == 1_000_000 else t)
+        result = run_auto_exposure(
+            initial_exposure_us=system.exposure_us, exposure_limits=(1, 5_000_000),
+            exposure_step_us=1, max_value=255, capture_frame=system.capture,
+            apply_exposure=system.apply, cancel=cancel)
+        self.assertEqual(result.status, AutoExposureStatus.EXPOSURE_WRITE_FAILED)
+        self.assertIn("restore failed", result.detail)
+        self.assertEqual(result.exposure_us, 1_000_001)
 
     def test_success_band_includes_85_90_and_95_percent(self):
         for peak in (0.85 * 255.0, 0.90 * 255.0, 0.95 * 255.0):
@@ -222,6 +349,7 @@ class TestAutoExposureController(unittest.TestCase):
         )
         result = run_simulated(system)
         self.assertEqual(result.status, AutoExposureStatus.NO_SIGNAL)
+        self.assertEqual(result.peak_value, 0)
         self.assertEqual(result.exposure_us, 100.0)
         self.assertEqual(system.exposure_us, 100.0)
         measured_exposures = [
@@ -450,6 +578,8 @@ class TestSharedBackendController(unittest.TestCase):
                 self,
                 timeout_ms,
                 expected_exposure_us=None,
+                *,
+                cancel=None,
             ):
                 return frame_with_peak(230.0)
 
@@ -539,6 +669,7 @@ class TestHikvisionExposureAdapter(unittest.TestCase):
         camera._cam = sdk
         camera._opened = True
         camera._exposure_us = 1000.0
+        camera.get_enum_param = Mock(return_value=None)
         camera._disable_auto_feature = Mock()
         camera.get_float_param = Mock(
             side_effect=lambda name: (
@@ -602,6 +733,36 @@ class TestHikvisionExposureAdapter(unittest.TestCase):
             )
         self.assertEqual(sdk.free_calls, 1)
         self.assertEqual(sdk.stop_calls, 1)
+
+    def test_cancellable_grab_keeps_the_same_buffer_wait_budget(self):
+        sdk = FakeHikvisionGrabSdk(get_result=mvs.MV_E_NODATA)
+        camera = self.make_camera(sdk)
+        with self.assertRaisesRegex(CameraError, '2830 ms'):
+            camera._grab_single_frame(2830, cancel=Event())
+        self.assertEqual(sum(sdk.get_timeouts), 2830)
+        self.assertLessEqual(max(sdk.get_timeouts), 250)
+        self.assertEqual((sdk.start_calls, sdk.stop_calls, sdk.free_calls), (1, 1, 0))
+
+    def test_cancelled_mvs_grab_frees_a_received_buffer_before_stop(self):
+        for code in (mvs.MV_E_NODATA, 0):
+            with self.subTest(code=code):
+                cancel = Event()
+                sdk = FakeHikvisionGrabSdk(get_result=code)
+                camera = self.make_camera(sdk)
+                original = sdk.MV_CC_GetImageBuffer
+
+                def receive(frame, timeout):
+                    cancel.set()
+                    return original(frame, timeout)
+
+                sdk.MV_CC_GetImageBuffer = receive
+                camera._convert_frame_to_numpy = Mock()
+                with self.assertRaisesRegex(CameraError, 'cancelled'):
+                    camera._grab_single_frame(2830, cancel=cancel)
+                camera._convert_frame_to_numpy.assert_not_called()
+                self.assertEqual(sdk.get_timeouts, [250])
+                self.assertEqual(sdk.free_calls, int(code == 0))
+                self.assertEqual((sdk.start_calls, sdk.stop_calls), (1, 1))
 
 
 if __name__ == "__main__":

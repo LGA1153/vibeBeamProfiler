@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from pathlib import Path
 
 from .camera import available_backends, get_camera_class
@@ -72,7 +73,7 @@ class ProfilerApplication:
             if lease is None and not console:
                 cameras.shutting_down = True
                 if cameras.active:
-                    cameras.active.cancel_background()
+                    cameras.active.cancel_capture()
                 operation = cameras.operation_lock
             else:
                 # Register a pending Quit so a blocked recovery cannot restart
@@ -94,11 +95,11 @@ class ProfilerApplication:
                 await self._monitor
             await cameras.recovery.finish()
             await run_io(cameras.measurements.analysis.stop, timeout=None)
-            for driver in self.drivers.values():
+            for backend, driver in self.drivers.items():
                 try:
                     await run_io(driver.finalize_sdk)
                 except Exception as exc:
-                    camera_log(f'SDK finalization failed: {exc}')
+                    logging.getLogger(__name__).warning('%s SDK finalization failed: %s', backend, exc)
             self.drivers.clear()
             self.closed = True
             return True

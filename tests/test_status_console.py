@@ -98,6 +98,25 @@ class TestStatusConsole(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.bus.events)
             self.assertEqual(self.bus.scans, 0)
 
+    async def test_fast_reconnect_to_same_session_resets_both_rates(self):
+        stream = self.cameras.measurements
+        with patch.object(stream.analysis, 'start'):
+            await self.app.startup()
+        session = await self.cameras.connect(self.cameras.devices[0], start=True)
+        session.manager.publish()
+        self.assertTrue(stream.analysis.process_next())
+        previous = sample(self.app)
+        old = session.manager
+        await self.cameras.reconnect(session)
+        self.assertIsNot(old, session.manager)
+        self.assertEqual(old.frame_progress[0], session.manager.frame_progress[0])
+        session.manager.publish()
+        self.assertTrue(stream.analysis.process_next())
+        new = sample(self.app, replace(previous, sampled=time.monotonic() - 1))
+        self.assertNotEqual(new.source, previous.source)
+        self.assertIsNone(new.capture.fps)
+        self.assertIsNone(new.analysis.fps)
+
     async def test_shortcuts_reuse_url_and_log_directory(self):
         with patch('beam_profiler.status_console.webbrowser.open') as browser, \
                 patch('beam_profiler.status_console.os.startfile', create=True) as folder:

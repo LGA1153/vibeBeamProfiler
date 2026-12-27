@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 import logging
+import math
+from numbers import Integral
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 from ._camera_base import BaseCamera, CameraError, CameraIdentityError, DeviceInfo
-from .application_state import CameraConfiguration, CameraSession, ImageState, SavedCamera
+from ._file_output import staged_output
+from .application_state import READOUT_INDICES, CameraConfiguration, CameraSession, ImageState, SavedCamera
 
 
 class OpenSuperseded(CameraError):
@@ -37,14 +39,70 @@ def camera_log(message: str) -> None:
     logging.getLogger('beam_profiler.camera').info(message)
 
 
-def read_camera_configuration(manager: BaseCamera) -> CameraConfiguration:
-    status = manager.get_status()
-    if not status.width or not status.height or status.pixel_format in ('', None, 'Unknown'):
+def _integer(value) -> bool:
+    return isinstance(value, Integral) and not isinstance(value, bool)
+
+
+def _valid_readout_index(key: str, value) -> bool:
+    minimum = 1 if key == 'gain_index' else 0
+    return _integer(value) and value >= minimum
+
+
+def read_camera_configuration(manager: BaseCamera, *,
+                              required_readout: dict | None = None) -> CameraConfiguration:
+    """Reject incomplete measurements before they can replace a good snapshot."""
+    status = manager.get_profiler_status()
+    dimensions = ('width', 'height', 'offset_x', 'offset_y', 'sensor_width', 'sensor_height')
+    if not all(_integer(getattr(status, key)) for key in dimensions):
+        raise CameraError('Invalid ROI readback')
+    # Native-width integers can wrap in offset + width or when translating
+    # a reference to a smaller offset. Use Python integers for all geometry.
+    status = replace(status, **{key: int(getattr(status, key)) for key in dimensions})
+    if (not isinstance(status.reverse, tuple) or len(status.reverse) != 2
+            or not all(isinstance(flag, bool) for flag in status.reverse)):
+        raise CameraError('Invalid orientation readback')
+    if ((status.reverse[0] and not status.sensor_width)
+            or (status.reverse[1] and not status.sensor_height)):
+        raise CameraError('Missing full image extent for a reversed axis in ROI readback')
+    if (min(status.width, status.height) <= 0 or min(status.offset_x, status.offset_y) < 0
+            or (status.sensor_width and status.offset_x + status.width > status.sensor_width)
+            or (status.sensor_height and status.offset_y + status.height > status.sensor_height)
+            or not _integer(status.pixel_format_value)
+            or status.pixel_format in ('', None, 'Unknown')):
         raise CameraError('Camera configuration readback is incomplete')
+    if status.exposure_us is None or not math.isfinite(status.exposure_us) or status.exposure_us <= 0:
+        raise CameraError('Invalid exposure readback')
+    if status.gain_value is None or not math.isfinite(status.gain_value):
+        raise CameraError('Invalid gain readback')
+    readout = manager.get_readout_config() or {}
+    # Only complete hardware selections can be offered in the mode menu.
+    modes = tuple(mode for mode in manager.get_supported_readout_configs()
+                  if all(_valid_readout_index(key, mode.get(key)) for key in READOUT_INDICES))
+    # Port and speed names are optional. A previously known or requested
+    # index cannot disappear silently after a write or while reconnecting.
+    for key in READOUT_INDICES:
+        value = readout.get(key)
+        required = bool(modes) or (required_readout or {}).get(key) is not None
+        if required and value is None:
+            raise CameraError(f'Missing readout index: {key}')
+        if value is not None and not _valid_readout_index(key, value):
+            raise CameraError(f'Invalid readout index: {key}')
+    depth = status.bit_depth or readout.get('bit_depth')
+    if not _integer(depth) or depth <= 0:
+        raise CameraError('Invalid bit depth readback')
+    gain_info = manager.get_gain_info()
+    if status.backend == 'photometrics':
+        # These are separate live reads of the same host depth and gain. The
+        # optional mode table can describe sensor depth instead of host depth.
+        if readout.get('bit_depth') not in (None, depth):
+            raise CameraError('Inconsistent PVCAM bit depth readback')
+        if (not _valid_readout_index('gain_index', status.gain_index)
+                or readout.get('gain_index') not in (None, status.gain_index)
+                or gain_info.get('value') not in (None, status.gain_index)):
+            raise CameraError('Inconsistent PVCAM gain index readback')
     return CameraConfiguration(
-        status, tuple(manager.get_supported_pixel_formats()),
-        tuple(manager.get_supported_readout_configs()), manager.get_readout_config() or {},
-        manager.get_exposure_limits(), manager.get_gain_info(),
+        status, tuple(manager.get_supported_pixel_formats()), modes, readout,
+        manager.get_exposure_limits(), gain_info,
     )
 
 
@@ -75,9 +133,9 @@ def set_readout(manager: BaseCamera, config: dict) -> None:
         raise CameraError('Camera rejected the readout mode')
 
 
-def restore_configuration(manager: BaseCamera, saved: CameraConfiguration) -> list[str]:
-    """Restore parameters in driver order, then report any partial failures."""
-    warnings = []
+def restore_configuration(manager: BaseCamera, saved: CameraConfiguration) -> dict[str, str]:
+    """Try each setting in driver order. The coordinator verifies the final readback."""
+    failures = {}
     status, readout = saved.status, saved.readout
 
     def attempt(name, callback, *args):
@@ -85,26 +143,67 @@ def restore_configuration(manager: BaseCamera, saved: CameraConfiguration) -> li
             if callback(*args) is False:
                 raise CameraError('camera rejected the setting')
         except Exception as exc:
-            warnings.append(f'{name} restore failed: {exc}')
+            failures[name] = str(exc) or type(exc).__name__
 
     if readout:
         attempt('readout', set_readout, manager, readout)
     if status.backend != 'photometrics':
         attempt('pixel format', manager.set_pixel_format, status.pixel_format)
     attempt('ROI', manager.set_roi, *saved.roi)
-    attempt('exposure', manager.set_exposure, status.exposure_us)
+    attempt('exposure (us)', manager.set_exposure, status.exposure_us)
     if status.backend != 'photometrics' or readout.get('gain_index') is None:
         attempt('gain', manager.set_gain, status.gain_value)
-    return warnings
+    return failures
+
+
+def check_restoration(saved: CameraConfiguration, actual: CameraConfiguration,
+                      failures: dict[str, str]) -> dict[str, str]:
+    """Include ignored writes and settings changed by a subsequent SDK call."""
+    issues = failures.copy()
+
+    def check(name, previous, current, *, numeric=False):
+        if numeric and math.isclose(previous, current, rel_tol=1e-6, abs_tol=1e-6):
+            return
+        if previous != current:
+            if numeric:
+                previous, current = f'{previous:.8g}', f'{current:.8g}'
+            detail = f'expected {previous}, read back {current}'
+            issues[name] = f'{issues[name]} ({detail})' if name in issues else detail
+
+    check('ROI', saved.roi, actual.roi)
+    check('binning', saved.status.binning, actual.status.binning)
+    check('decimation', saved.status.decimation, actual.status.decimation)
+    check('orientation', saved.status.reverse, actual.status.reverse)
+    check('full image size', (saved.status.sensor_width, saved.status.sensor_height),
+          (actual.status.sensor_width, actual.status.sensor_height))
+    check('pixel format', saved.status.pixel_format, actual.status.pixel_format)
+    check('bit depth', saved.bit_depth, actual.bit_depth)
+    # PVCAM exposure times are exact whole microseconds, even on long exposures.
+    check('exposure (us)', saved.status.exposure_us, actual.status.exposure_us,
+          numeric=actual.status.backend != 'photometrics')
+    check('gain', saved.status.gain_value, actual.status.gain_value, numeric=True)
+    for key in READOUT_INDICES:
+        if saved.readout.get(key) is not None:
+            check(key, saved.readout[key], actual.readout.get(key))
+    return issues
 
 
 def apply_readback(session: CameraSession, config: CameraConfiguration, *,
-                   translate_reference=False, config_loaded=False) -> list[str]:
+                   translate_reference=False) -> list[str]:
     """Apply a complete readback even when the preceding write partly failed."""
     image, previous = session.image, session.config
     warnings = []
-    if previous and previous.roi != config.roi and image.reference:
-        image.reference = (image.reference.translated(previous.roi, config.roi)
+    if previous and previous.sensor_mapping != config.sensor_mapping:
+        # Equal ROI dimensions need not refer to the same physical pixels.
+        reason = 'a change in sampling, orientation or full image size'
+        if image.background:
+            image.set_background(None)
+            warnings.append(f'Cleared background after {reason}')
+        if image.reference:
+            image.reference = None
+            warnings.append(f'Cleared alignment reference after {reason}')
+    elif previous and previous.output_roi != config.output_roi and image.reference:
+        image.reference = (image.reference.translated(previous.output_roi, config.output_roi)
                            if translate_reference else None)
         if image.reference is None:
             warnings.append('Cleared alignment reference after ROI change')
@@ -112,43 +211,38 @@ def apply_readback(session: CameraSession, config: CameraConfiguration, *,
     session.revision += 1
     if image.background:
         reasons = image.background.changes(config)
-        if config_loaded:
-            reasons.append('camera config load')
-        if reasons:
-            if not image.stale_reasons:
-                warnings.append(f'Background may be stale after {reasons[0]}. Recapture Bg.')
-            image.stale_reasons = tuple(dict.fromkeys((*image.stale_reasons, *reasons)))
-            image.restored = False
+        if image.mark_background_stale(*reasons):
+            warnings.append(f'Background may be stale after {reasons[0]}. Recapture Bg.')
     return warnings
 
 
 def apply_connection(session: CameraSession, config: CameraConfiguration,
-                     saved: SavedCamera | None, warnings: list[str], *,
+                     saved: SavedCamera | None, issues: dict[str, str], *,
                      from_cache: bool) -> list[str]:
     """Adopt only compatible image state. Use live edits made during recovery."""
+    warnings = []
+    if issues:
+        details = '. '.join(f'{name}: {message}' for name, message in issues.items())
+        warnings.append(f'Camera #{session.number} settings not fully restored. {details}')
     if saved is None:
         session.image = ImageState.for_model(config.status.device_model)
     else:
-        old = saved.config
         image = session.image = replace(saved.image) if from_cache else saved.image
         restored, cleared = [], []
-        same_roi = old.roi == config.roi and not any(w.startswith('ROI ') for w in warnings)
         if image.background:
             # The same verified MAC can now have a readable serial. Rebind only
             # the capture belonging to that exact identity before checking ROI.
             previous = image.background.camera_identity
             if previous != session.identity and session.device.matches_identity(previous):
                 image.background = replace(image.background, camera_identity=session.identity)
-            if (not same_roi or warnings or old.status.pixel_format != config.status.pixel_format
-                    or old.bit_depth != config.bit_depth
-                    or image.background.for_roi(session.identity, config.roi) is None):
+            if issues or image.background.for_roi(session.identity, config.output_roi) is None:
                 image.set_background(None)
                 cleared.append('background')
             elif from_cache:
                 image.restored = True
                 restored.append('background')
         if image.reference is not None:
-            if not same_roi:
+            if 'ROI' in issues or saved.config.sensor_mapping != config.sensor_mapping:
                 image.reference = None
                 cleared.append('alignment reference')
             elif from_cache:
@@ -165,16 +259,10 @@ def apply_connection(session: CameraSession, config: CameraConfiguration,
 def save_config(manager: BaseCamera, path: Path) -> Path:
     """Replace a good snapshot only after the SDK has written a new one."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Close the temporary handle before the Windows SDK opens the file.
-    with NamedTemporaryFile(dir=path.parent, suffix=path.suffix, delete=False) as temp:
-        staging = Path(temp.name)
-    try:
+    with staged_output(path, suffix=path.suffix) as staging:
         if not manager.save_config(str(staging)):
             raise CameraError('Camera SDK rejected the config save')
         check_config_file(staging)
-        staging.replace(path)
-    finally:
-        staging.unlink(missing_ok=True)
     return path
 
 

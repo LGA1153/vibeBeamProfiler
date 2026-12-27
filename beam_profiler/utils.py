@@ -5,16 +5,19 @@ Helpers are extracted from MVS OpenCV sample code patterns.
 """
 
 import ctypes
+import operator
+
 import numpy as np
 
 # ---------------------------------------------------------------------------
 # Pixel format constants (subset relevant to beam profiling — monochrome)
-# Values from mvs_ref/Python/MvImport/PixelType_header.py
+# Values from MVS 4.7 MvImport/PixelType_header.py
 # ---------------------------------------------------------------------------
 
 # Standard monochrome
 PIXEL_TYPE_MONO8 = 0x01080001
 PIXEL_TYPE_MONO8_SIGNED = 0x01080002
+SIGNED_MONO_ERROR = "Mono8_Signed is unsupported for profiling. Select an unsigned monochrome format."
 PIXEL_TYPE_MONO10 = 0x01100003
 PIXEL_TYPE_MONO10_PACKED = 0x010C0004
 PIXEL_TYPE_MONO12 = 0x01100005
@@ -32,20 +35,12 @@ HB_MONO12 = 0x81100005
 HB_MONO12_PACKED = 0x810C0006
 HB_MONO16 = 0x81100007
 
-# Bayer patterns (for color cameras that may be used)
+# MVS assigns the same four pattern offsets to 8, 10, 12, packed 10,
+# packed 12 and 16 bit Bayer formats.
 BAYER_PATTERNS = {
-    0x01080009: "GR",
-    0x0108000A: "RG",
-    0x0108000B: "GB",
-    0x0108000C: "BG",
-    0x0110000F: "GR",
-    0x01100010: "RG",
-    0x01100011: "GB",
-    0x01100012: "BG",
-    0x0110002B: "GR",
-    0x0110002C: "RG",
-    0x0110002D: "GB",
-    0x0110002E: "BG",
+    base + offset: pattern
+    for base in (0x01080008, 0x0110000C, 0x01100010, 0x010C0026, 0x010C002A, 0x0110002E)
+    for offset, pattern in enumerate(("GR", "RG", "GB", "BG"))
 }
 
 MONO_FORMATS = {
@@ -98,27 +93,21 @@ def is_hb_mono(en_pixel_type: int) -> bool:
     return (int(en_pixel_type) & 0xFFFFFFFF) in HB_MONO_FORMATS
 
 
-def pixel_bytes_per_pixel(en_pixel_type: int) -> int:
-    """Return bytes per pixel for known monochrome formats."""
-    mapping = {
-        PIXEL_TYPE_MONO8: 1,
-        PIXEL_TYPE_MONO8_SIGNED: 1,
-        PIXEL_TYPE_MONO10: 2,
-        PIXEL_TYPE_MONO10_PACKED: 2,
-        PIXEL_TYPE_MONO12: 2,
-        PIXEL_TYPE_MONO12_PACKED: 2,
-        PIXEL_TYPE_MONO14: 2,
-        PIXEL_TYPE_MONO16: 2,
-    }
-    return mapping.get(en_pixel_type, 1)
+def pixel_bytes_per_pixel(en_pixel_type: int) -> int | float:
+    """Average storage for each mono pixel, including packed pairs at 1.5 bytes."""
+    if not is_mono_format(en_pixel_type):
+        return 1
+    storage_bits = (int(en_pixel_type) >> 16) & 0xFF
+    return storage_bits // 8 if storage_bits % 8 == 0 else storage_bits / 8
 
 
 def max_for_pixel_format(en_pixel_type: int) -> int:
     """Full scale after HB decode. Color formats are converted to Mono8."""
     en_pixel_type = int(en_pixel_type) & 0xFFFFFFFF
+    if en_pixel_type == PIXEL_TYPE_MONO8_SIGNED:
+        raise ValueError(SIGNED_MONO_ERROR)
     if en_pixel_type in (
         PIXEL_TYPE_MONO8,
-        PIXEL_TYPE_MONO8_SIGNED,
         HB_MONO8,
     ):
         return 255
@@ -147,18 +136,27 @@ def buffer_to_numpy(p_buf_addr, width: int, height: int,
                     en_pixel_type: int) -> np.ndarray:
     """Convert an MVS frame buffer pointer to a float32 numpy array (H, W).
 
-    Handles Mono8/10/12/16. For 10/12/14/16 bit, values are preserved as-is
-    in float32 (not normalized to [0,1] or [0,255]).
+    Handles unsigned monochrome, including legacy Packed pairs.
+    Values are preserved in float32 without scaling.
 
     Args:
-        p_buf_addr: ctypes pointer to raw image data.
+        p_buf_addr: ctypes array or a pointer with a caller-verified buffer size.
         width, height: Image dimensions in pixels.
         en_pixel_type: MVS pixel type constant.
 
     Returns:
         numpy float32 array of shape (height, width).
     """
-    if en_pixel_type == PIXEL_TYPE_MONO8 or en_pixel_type == PIXEL_TYPE_MONO8_SIGNED:
+    if width <= 0 or height <= 0 or not p_buf_addr:
+        raise ValueError("Expected a non-empty image buffer")
+    if isinstance(p_buf_addr, ctypes.Array):
+        # Casting to a larger ctypes array would silently lose the size bound.
+        if ctypes.sizeof(p_buf_addr) < width * height * pixel_bytes_per_pixel(en_pixel_type):
+            raise ValueError("Image buffer is too short for the advertised dimensions")
+
+    if en_pixel_type == PIXEL_TYPE_MONO8_SIGNED:
+        raise ValueError(SIGNED_MONO_ERROR)
+    if en_pixel_type == PIXEL_TYPE_MONO8:
         buf = ctypes.cast(p_buf_addr, ctypes.POINTER(ctypes.c_ubyte * (width * height)))
         arr = np.frombuffer(buf.contents, dtype=np.uint8).reshape(height, width)
         return arr.astype(np.float32)
@@ -185,10 +183,7 @@ def buffer_to_numpy(p_buf_addr, width: int, height: int,
         out[1::2] = (second.astype(np.uint16) << low_bits) | ((middle >> 4) & mask)
         return out.reshape(height, width).astype(np.float32)
 
-    # Fallback: treat as 8-bit
-    raw = ctypes.string_at(p_buf_addr, width * height)
-    arr = np.frombuffer(raw, dtype=np.uint8).reshape(height, width)
-    return arr.astype(np.float32)
+    raise ValueError(f"Unsupported raw monochrome format: 0x{en_pixel_type & 0xFFFFFFFF:08X}")
 
 
 def max_value_for_bit_depth(bit_depth: int) -> int:
@@ -199,7 +194,8 @@ def max_value_for_bit_depth(bit_depth: int) -> int:
         max_value_for_bit_depth(12) → 4095
         max_value_for_bit_depth(16) → 65535
     """
-    return (1 << bit_depth) - 1
+    # NumPy can otherwise perform the shift in the depth scalar's small dtype.
+    return (1 << operator.index(bit_depth)) - 1
 
 
 def bit_depth_to_pixel_name(bit_depth: int) -> str:

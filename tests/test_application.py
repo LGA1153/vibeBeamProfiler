@@ -115,6 +115,73 @@ class TestStartup(unittest.IsolatedAsyncioTestCase):
         app = await self.start()
         self.assertEqual(app.cameras.held_count, 0)
 
+    async def test_damaged_device_record_cannot_reenable_disabled_startup_restore(self):
+        self.path.write_text('{"restore_last_camera":false,"last_camera":42}', encoding='utf-8')
+        app = await self.start()
+        self.assertFalse(app.cameras.sessions)
+        self.assertFalse(app.cameras.preferences.restore_last_camera)
+        await app.cameras.connect(app.cameras.devices[0], start=True)
+        self.assertTrue(await app.shutdown())
+        self.assertFalse(StartupPreferences.read(self.path).restore_last_camera)
+        next_run = await self.start()
+        self.assertFalse(next_run.cameras.sessions)
+        self.assertEqual(self.bus.events.count(('A', 'open')), 1)
+
+    async def test_windows_utf8_bom_preserves_disabled_preference_after_manual_open(self):
+        disabled = replace(self.choice, restore_last_camera=False)
+        disabled.write(self.path)
+        self.path.write_bytes(b'\xef\xbb\xbf' + self.path.read_bytes())
+        app = await self.start()
+        self.assertFalse(app.cameras.preferences.restore_last_camera)
+        await app.cameras.connect(app.cameras.devices[0], start=True)
+        await app.shutdown()
+        second = await self.start()
+        self.assertFalse(second.cameras.sessions)
+        self.assertFalse(second.cameras.preferences.restore_last_camera)
+
+    async def test_invalid_nesting_in_preferences_does_not_break_startup(self):
+        self.path.write_text('[' * 3000 + ']' * 3000, encoding='utf-8')
+        app = await self.start()
+        self.assertFalse(app.cameras.sessions)
+        self.assertEqual(len(app.cameras.devices), 2)
+        self.assertTrue(app.cameras.measurements.analysis.is_alive)
+
+    async def test_duplicate_top_level_camera_records_preserve_an_explicit_opt_out(self):
+        self.path.write_text('{"restore_last_camera":false,"last_camera":null,'
+                             '"last_camera":{"backend":"fake","identity":"fake:serial:A","active":true}}',
+                             encoding='utf-8')
+        app = await self.start()
+        self.assertFalse(app.cameras.sessions)
+        self.assertFalse(app.cameras.preferences.restore_last_camera)
+        await app.cameras.connect(app.cameras.devices[0], start=True)
+        await app.shutdown()
+        self.assertFalse(StartupPreferences.read(self.path).restore_last_camera)
+
+    async def test_sdk_finalization_error_identifies_the_backend_after_release(self):
+        app = await self.start(camera=0)
+        self.driver.finalize_sdk = Mock(side_effect=OSError('driver cleanup failed'))
+        with self.assertLogs('beam_profiler', 'WARNING') as messages:
+            self.assertTrue(await app.shutdown())
+        self.assertFalse(self.bus.opened)
+        self.assertTrue(any('fake' in message and 'driver cleanup failed' in message
+                            for message in messages.output))
+        self.driver.finalize_sdk.assert_called_once()
+
+    async def test_conflicting_device_fields_never_choose_a_camera_by_file_order(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                text = ('{"restore_last_camera":' + str(enabled).lower() + ','
+                        '"last_camera":{"backend":"fake","identity":"fake:serial:A",'
+                        '"identity":"fake:serial:B","active":true}}')
+                self.path.write_text(text, encoding='utf-8')
+                app = await self.start()
+                self.assertFalse(app.cameras.sessions)
+                if not enabled:
+                    self.assertFalse(app.cameras.preferences.restore_last_camera)
+                await app.shutdown()
+                self.assertEqual(self.path.read_text(encoding='utf-8'), text)
+        self.assertEqual(self.bus.peak_handles, 0)
+
     async def test_invalid_explicit_camera_stays_idle_without_falling_back(self):
         self.choice.write(self.path)
         for index in (5, -1):

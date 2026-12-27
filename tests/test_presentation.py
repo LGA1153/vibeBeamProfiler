@@ -50,11 +50,27 @@ class TestReadouts(unittest.TestCase):
         self.assertEqual(fields.alignment['dtheta'], 'Δθ 10.0°')
         fields = readouts(self.measured, 'FWHM', False, Units('mm', 10), self.reference, 'theta')
         self.assertEqual(fields.names['major'], 'FWHM X')
-        self.assertEqual(fields.values['minor'], '0.04 mm')
+        self.assertEqual(fields.values['minor'], '0.03500 mm')
         self.assertEqual(fields.names['theta'], '')
         self.assertEqual(fields.values['theta'], '')
         self.assertEqual(fields.alignment['dtheta'], '')
         self.assertEqual(fields.overlay, 'Δθ 10.0°')
+
+    def test_millimetre_alignment_retains_single_pixel_and_subpixel_changes(self):
+        units = Units('mm', 2.4)
+        measured = replace(self.measured, centroid_x=9, d4sigma_wy=5.5)
+        fields = readouts(measured, 'D4σ', False, units, self.reference, 'position')
+        self.assertEqual(fields.values['centroid'], '(0.0216, 0.0168) mm')
+        self.assertEqual(fields.values['major'], '0.02880 mm')
+        self.assertEqual(fields.alignment['ref_centroid'], 'Ref  (0.0192, 0.0216)')
+        self.assertEqual(fields.alignment['ref_width'], 'D4σ 0.0240×0.0144  θ 5.0°')
+        self.assertEqual(fields.alignment['dx'], 'Δx +0.0024 mm')
+        self.assertEqual(fields.alignment['dy'], 'Δy -0.0048 mm')
+        self.assertEqual(fields.overlay, 'ΔXY +0.0024, -0.0048 mm')
+        fields = readouts(measured, 'D4σ', False, units, self.reference, 'size')
+        self.assertEqual(fields.alignment['dsz_maj'], 'ΔMaj +0.0048 mm')
+        self.assertEqual(fields.alignment['dsz_min'], 'ΔMin -0.0012 mm')
+        self.assertEqual(fields.overlay, 'ΔMaj/Min +0.0048, -0.0012 mm')
 
     def test_no_signal_and_unavailable_fit_are_distinct_from_idle(self):
         idle = readouts(None, 'D4σ', False, Units(), None, 'position')
@@ -77,6 +93,16 @@ class TestReadouts(unittest.TestCase):
             self.assertEqual(fields.alignment['dtheta'], '')
             self.assertEqual(fields.alignment['ref_width'], '')
             self.assertEqual(fields.alignment['ref_peak'], '')
+
+    def test_axis_labels_wrap_to_zero_after_rounding_to_a_tenth(self):
+        for metric in ('D4σ', '1/e²'):
+            for angle, expected in ((-0.01, '0.0°'), (179.98, '0.0°'), (179.94, '179.9°')):
+                with self.subTest(metric=metric, angle=angle):
+                    theta = math.radians(angle)
+                    result = replace(self.measured, d4sigma_theta=theta, gauss_theta=theta)
+                    fields = readouts(result, metric, True, Units(), Reference.measured(result), 'theta')
+                    self.assertEqual(fields.values['theta'], expected)
+                    self.assertTrue(fields.alignment['ref_width'].endswith('θ ' + expected))
 
     def test_averaging_retains_current_frame_warnings_and_raw_data(self):
         values = RollingBeamStatistics(4)

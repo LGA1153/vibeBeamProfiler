@@ -6,7 +6,7 @@ import asyncio
 import time
 from typing import TYPE_CHECKING
 
-from ._camera_base import AcquisitionHealth, CameraIdentityError
+from ._camera_base import AcquisitionHealth, CameraIdentityError, frame_interval_seconds
 from .application_state import CameraSession
 from .camera_operations import OpenSuperseded, camera_log
 from .preferences import matching_devices
@@ -18,13 +18,13 @@ if TYPE_CHECKING:
 RECONNECT_ATTEMPT_DELAYS = (0.0, 5.0, 15.0, 30.0, 60.0)
 
 
-def camera_stale_timeout(exposure_us: float) -> float:
-    return max(5.0, 2.0 * max(float(exposure_us), 0.0) / 1_000_000.0 + 2.0)
+def camera_stale_timeout(exposure_us: float, frame_rate: float | None = None) -> float:
+    return max(5.0, 2.0 * frame_interval_seconds(exposure_us, frame_rate) + 2.0)
 
 
 def acquisition_fault_reason(health: AcquisitionHealth, exposure_us: float,
                              now: float | None = None, *,
-                             expected_active: bool = True) -> str | None:
+                             expected_active: bool = True, frame_rate: float | None = None) -> str | None:
     if not expected_active:
         return None
     now = time.monotonic() if now is None else now
@@ -38,7 +38,7 @@ def acquisition_fault_reason(health: AcquisitionHealth, exposure_us: float,
     if health.last_error and health.consecutive_errors >= 3:
         return health.last_error
     reference = health.last_frame_time or health.stream_started_time
-    if reference is not None and now - reference > camera_stale_timeout(exposure_us):
+    if reference is not None and now - reference > camera_stale_timeout(exposure_us, frame_rate):
         return f'no new frame for {now - reference:.1f} s'
     return None
 
@@ -55,8 +55,9 @@ class CameraRecovery:
                 or source.busy or source.phase != 'Active'):
             return None
         # This is a snapshot under the camera's frame lock, never an SDK query.
+        status = source.config.status
         return acquisition_fault_reason(source.manager.get_acquisition_health(),
-                                        source.config.status.exposure_us)
+                                        status.exposure_us, frame_rate=status.frame_rate)
 
     def check(self) -> None:
         source = self.cameras.active
@@ -122,7 +123,7 @@ class CameraRecovery:
                         index += 1
                         continue
                     try:
-                        await cameras.reopen(source, matches[0])
+                        restored = await cameras.reopen(source, matches[0])
                     except OpenSuperseded:
                         continue
                     except Exception as exc:
@@ -136,7 +137,8 @@ class CameraRecovery:
                         index += 1
                         continue
                     if source.phase == 'Active':
-                        cameras.notify('Camera reconnected automatically', 'positive')
+                        if restored:
+                            cameras.notify('Camera reconnected automatically', 'positive')
                         camera_log(f'recovered {identity}')
                     return
             raise RuntimeError(f'Retries exhausted. {reason}')

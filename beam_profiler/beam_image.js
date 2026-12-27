@@ -1,5 +1,6 @@
 // Coordinates are fractions of the camera ROI, independent of CSS and JPEG sizes.
 const clamp = (value, max) => Math.min(max, Math.max(0, value));
+const inside = p => p.x >= 0 && p.x < 1 && p.y >= 0 && p.y < 1;
 
 async function decode(source) {
   const image = new Image();
@@ -9,10 +10,13 @@ async function decode(source) {
 }
 
 export default {
-  props: { frame: Object, limit: Number },
+  props: { frame: Object, limit: Number, placeholders: Object },
   emits: ["mouse"],
   template: `
-    <div :style="size">
+    <div :style="size" :data-reference="shown?.reference">
+      <template v-if="targetsReady">
+        <teleport v-for="(text, id) in shown?.readouts || placeholders" :key="id" :to="'#' + id">{{ text }}</teleport>
+      </template>
       <canvas ref="surface" :width="width" :height="height"
         aria-label="Live beam. Wheel to zoom, drag to pan, double-click to fit."
         @wheel="wheel" @dblclick="fit"
@@ -44,7 +48,7 @@ export default {
   `,
   data() {
     return {
-      shown: null, tile: null, overview: null, decoding: false,
+      shown: null, tile: null, overview: null, decoding: false, targetsReady: false,
       x: 0, y: 0, zoom: 1, revision: 0, pointer: null, drag: null, grip: null, expanded: true,
     };
   },
@@ -68,7 +72,16 @@ export default {
       return { "--beam-transform": `matrix(${z},0,0,${z},${dx},${dy})`, "--beam-radius": 3 / z + "px" };
     },
   },
-  mounted() { this.load(); },
+  mounted() {
+    // The sidebar is mounted after the canvas. Its labels and the overlay
+    // must always use the decoded frame, even when a newer JPEG is in flight.
+    this.targetsReady = true;
+    // The centered canvas can move even if its own size is capped.
+    this.resizeObserver = new ResizeObserver(this.repositionPointer);
+    this.resizeObserver.observe(this.$el.parentElement);
+    this.load();
+  },
+  beforeUnmount() { this.resizeObserver.disconnect(); },
   watch: { frame() { this.load(); } },
   methods: {
     async load() {
@@ -92,11 +105,13 @@ export default {
           this.zoom = frame.zoom;
           this.revision = frame.revision;
         }
+        const resized = this.width !== frame.geometry[0] || this.height !== frame.geometry[1];
         this.shown = frame;
         this.tile = tile;
         this.overview = overview;
         await this.$nextTick();
         this.draw();
+        if (resized) this.repositionPointer();
       } finally {
         this.decoding = false;
         if (this.$refs.surface && this.frame !== frame) this.load();
@@ -117,9 +132,18 @@ export default {
       ctx.drawImage(this.tile, (x / fw - this.x) * sw, (y / fh - this.y) * sh,
                     bw / fw * sw, bh / fh * sh);
     },
-    position(event) {
-      const rect = event.currentTarget.getBoundingClientRect();
-      return { x: (event.clientX - rect.left) / rect.width, y: (event.clientY - rect.top) / rect.height };
+    position({ clientX, clientY, currentTarget = this.$refs.surface }) {
+      const rect = currentTarget.getBoundingClientRect();
+      return { clientX, clientY, x: (clientX - rect.left) / rect.width, y: (clientY - rect.top) / rect.height };
+    },
+    repositionPointer() {
+      // A resize need not send a pointermove. Reuse the last client coordinates
+      // for both the crosshair and the raw pixel sent to the Cursor panel.
+      if (!this.shown || !this.pointer || !this.$refs.surface) return;
+      const p = this.position(this.pointer);
+      this.pointer = inside(p) ? p : null;
+      if (this.drag) this.drag = this.pointer;
+      this.report();
     },
     report() {
       // One throttled message carries both the desired crop and the cursor.
@@ -166,7 +190,7 @@ export default {
     move(event) {
       if (!this.shown) return;
       const p = this.position(event);
-      this.pointer = p.x >= 0 && p.x < 1 && p.y >= 0 && p.y < 1 ? p : null;
+      this.pointer = inside(p) ? p : null;
       if (this.drag) {
         this.view(this.x + (this.drag.x - p.x) / this.zoom,
                   this.y + (this.drag.y - p.y) / this.zoom, this.zoom);

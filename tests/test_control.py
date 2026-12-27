@@ -4,6 +4,7 @@ import tempfile
 import unittest
 
 from beam_profiler.application import ProfilerApplication
+from beam_profiler.auto_exposure import AutoExposureStatus
 from beam_profiler.control import Control, ControlLost
 from tests.fake_camera import FakeBus, Gate
 
@@ -122,6 +123,32 @@ class TestPendingOperations(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await asyncio.wait_for(self.app.shutdown(), 2))
         self.assertTrue(cancel.is_set())
         self.assertFalse(await capture)
+        self.assertFalse(self.bus.opened)
+        self.assertEqual(self.bus.events[-1], ('', 'finalize'))
+
+    async def test_only_shutdown_interrupts_a_trial_after_takeover_and_background_clear(self):
+        gate = Gate()
+        self.s.manager._get_auto_exposure_max_value = lambda: 255
+        trial = []
+
+        def capture(*, cancel, **kwargs):
+            trial.append(cancel)
+            gate.entered.set()
+            cancel.wait(3)
+            raise TimeoutError('Trial interrupted')
+
+        self.s.manager._grab_single_frame = capture
+        pending = asyncio.create_task(self.c.controls.auto_expose(self.s, lease=self.owner))
+        self.assertTrue(await asyncio.to_thread(gate.entered.wait, 2))
+        current = self.c.control.take_over('second')
+        self.c.controls.clear_background(self.s, lease=current)
+        with self.assertRaises(ControlLost):
+            await self.c.stop(self.s, lease=self.owner)
+        self.assertFalse(trial[0].is_set())
+        self.assertTrue(await asyncio.wait_for(self.app.shutdown(), 2))
+        self.assertEqual((await pending).status, AutoExposureStatus.CANCELLED)
+        self.assertEqual(len(trial), 1)
+        self.assertTrue(trial[0].is_set())
         self.assertFalse(self.bus.opened)
         self.assertEqual(self.bus.events[-1], ('', 'finalize'))
 

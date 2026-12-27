@@ -19,7 +19,7 @@ from .plots import render_plots
 from .presentation import (
     Units, _map_display_image_position_to_raw_frame_pixel, auto_exposure_notification,
     background_status, displayed_result, integration_badge_content,
-    measurement_warning_badge_content, readouts, recent_window_warnings,
+    measurement_warning_badge_content, readout_choices, readouts, recent_window_warnings,
 )
 from .analysis_service import frame_conversion_warning
 from .utils import max_value_for_bit_depth
@@ -43,7 +43,7 @@ class PageState:
     seen: dict = field(default_factory=dict)
     image_key: tuple | None = None
     plot_key: tuple | None = None
-    presented_reference: Reference | None = None
+    references: dict[str, tuple[tuple, Reference]] = field(default_factory=dict)
     started: float = field(default_factory=time.monotonic)
     ticks: int = 0
     plots: int = 0
@@ -53,6 +53,19 @@ class PageState:
     @property
     def geometry(self):
         return self.image.geometry if self.image else None
+
+    def remember_reference(self, publication, result) -> str | None:
+        """Keep only scalar measurements while earlier JPEGs may still be visible."""
+        if result is None or not result.integration.accepted:
+            self.references.clear()
+            return None
+        token = publication.configuration_token
+        key = '/'.join(map(str, (*token, *publication.frame_snapshot.token)))
+        if key not in self.references:
+            self.references[key] = token, Reference.measured(result)
+            if len(self.references) > 32:
+                self.references.pop(next(iter(self.references)))
+        return key
 
 
 def device_name(device) -> str:
@@ -126,7 +139,7 @@ class MainView:
 
     @property
     def units(self) -> Units:
-        return Units(self.image.display_unit, self.image.pixel_size_um)
+        return Units.for_camera(self.image, self.bound.config if self.bound else None)
 
     def on(self, action: str, *args):
         """Each handler captures this view's original lease, even after a later takeover."""
@@ -300,12 +313,14 @@ class MainView:
         elif action == 'overlay_mode':
             display.overlay_mode = live.mode.value
         elif action == 'reference':
-            # The analysis worker may already be ahead of the page. Keep only
-            # the scalars from the last Results update, scoped to its settings.
-            state = self.state
-            if (state.presented_reference is not None and state.image_key
-                    and state.image_key[0] == self.stream.token and self.stream.latest_analysis() is not None):
-                self.image.reference = state.presented_reference
+            # The browser identifies the decoded image. Never take measurement
+            # values from the client or substitute the newest frame on a miss.
+            if not args or not isinstance(args[0], str):
+                return
+            entry = self.state.references.get(args[0])
+            if not entry or entry[0] != self.stream.token or self.stream.latest_analysis() is None:
+                raise ValueError('Displayed frame expired. Set the reference again.')
+            self.image.reference = entry[1]
         elif action == 'clear_ref':
             self.image.reference = None
             live.x.value = live.y.value = None
@@ -401,14 +416,18 @@ class MainView:
                 control.value = None
             return
         st = config.status
-        live.exposure.min, live.exposure.max = config.exposure_limits
+        # Number.sanitize clamps on blur, even when the user did not edit.
+        # Optional limits must never turn focus changes into camera writes.
+        low, high = config.exposure_limits
+        low, high = min(low, st.exposure_us), max(high, st.exposure_us)
+        live.exposure.min, live.exposure.max = low, high
         live.exposure.value = st.exposure_us
         live.exposure.update()
-        low, high = config.exposure_limits
         live.limits.set_text(f'{low:.0f}–{high:.0f}')
         panel.exposure_range.set_text(f'{low:.0f} – {high:.0f} us')
         gain, info = panel.gain, config.gain_info
-        gain.min, gain.max = info.get('min', 0), info.get('max', 30)
+        gain.min = min(info.get('min', 0), st.gain_value)
+        gain.max = max(info.get('max', 30), st.gain_value)
         step = info.get('step', 0.1)
         gain.set_label('Gain Index' if st.backend == 'photometrics' else 'Gain')
         gain.format, gain.precision = ('%d', 0) if step >= 1 else ('%.2f', 2)
@@ -423,14 +442,9 @@ class MainView:
         if st.pixel_format not in formats:
             formats.append(st.pixel_format)
         panel.format.set_options(formats, value=st.pixel_format)
-        readouts = {i: f"{item.get('port_name') or item['port']} | {item['speed_name']} | "
-                       f"{item['gain_name']} | {item['bit_depth']}-bit"
-                    for i, item in enumerate(config.readout_configs)}
-        current = next((i for i, item in enumerate(config.readout_configs)
-                        if all(item.get(key) == config.readout.get(key)
-                               for key in ('port', 'speed_index', 'gain_index'))), None)
-        panel.readout.set_visibility(bool(readouts))
-        panel.readout.set_options(readouts, value=current)
+        choices, current = readout_choices(config)
+        panel.readout.set_visibility(bool(choices))
+        panel.readout.set_options(choices, value=current)
 
     def sync(self):
         """Only changed committed values replace input drafts."""
@@ -442,7 +456,8 @@ class MainView:
             # Analysis changes may blank the image without starting a new
             # acquisition. Keep the viewport until the source or ROI changes.
             active = self.stream.active
-            scene = (self.stream.token[:2], active.config.roi if active and active.config else None)
+            config = active.config if active else None
+            scene = (self.stream.token[:2], (config.output_roi, config.sensor_mapping) if config else None)
             if self.state.seen.get('scene') != scene:
                 self.state.seen['scene'] = scene
                 self.state.viewport = Viewport()
@@ -508,6 +523,14 @@ class MainView:
             if camera.config:
                 s = camera.config.status
                 detail += f' · {s.width}×{s.height} · {s.pixel_format} · {s.transport}'
+                if s.binning != (1, 1) or s.decimation != (1, 1):
+                    for name, factors in (('Binning', s.binning), ('Decimation', s.decimation)):
+                        if factors != (1, 1):
+                            detail += f' · {name} {factors[0]}×{factors[1]}'
+                    pitch = self.units.pitch
+                    detail += f' · {pitch:g} µm/px' if pitch else ' · px only'
+                if any(s.reverse):
+                    detail += ' · Reverse ' + ''.join(axis for axis, on in zip('XY', s.reverse) if on)
         if self.stream.error:
             detail += ' · Analysis failed. Retrying on new frames.'
         if self.cameras.scan_errors:
@@ -599,7 +622,7 @@ class MainView:
         self.live.skipped.set_text(skipped)
         self.live.skipped_tip.set_text(summary)
         warnings = measurement_warning_badge_content(
-            publication.result if publication else None, config.roi if config else None,
+            publication.result if publication else None, config.output_roi if config else None,
             config.sensor_size if config else None)
         color = frame_conversion_warning(publication.frame_snapshot.metadata if publication else {})
         if self.state.seen.get('warnings') == (warnings, color):
@@ -623,15 +646,17 @@ class MainView:
             stats = publication.statistics if publication else None
             live.average.set_text(f'AVG {stats.sample_count if stats else 0}/{options.window_size}')
         result = displayed_result(publication) if publication else None
-        self.state.presented_reference = (Reference.measured(result)
-                                          if result and result.integration.accepted else None)
-        live.reference.set_enabled(self.state.presented_reference is not None)
+        reference = self.state.remember_reference(publication, result)
+        live.reference.set_enabled(reference is not None)
         fields = readouts(result, display.metric, options.gaussian, self.units,
                           self.image.reference, display.overlay_mode)
+        labels = {}
         for widgets, texts in ((live.names, fields.names), (live.values, fields.values),
                                (live.alignment, fields.alignment)):
             for key, text in texts.items():
-                widgets[key].set_text(text)
+                label = widgets[key]
+                label.text = text
+                labels[label.html_id] = text
         frame = publication.frame_snapshot.frame if publication else None
         for label, value in zip(live.cursor, self.units.cursor(frame, self.state.cursor)):
             label.set_text(value)
@@ -639,9 +664,11 @@ class MainView:
         if result:
             geometry = self.state.geometry
             font = overlay_font_size(display.delta_font, fields.overlay, *geometry[:2])
-            svg = render_overlay(result, geometry, self.image.reference, fields.overlay, font)
+            svg = render_overlay(result, geometry, self.image.reference, fields.overlay, font,
+                                 metric=display.metric)
         state = self.state
-        live.image.present(state.image, svg, state.scene, state.view_revision, state.viewport)
+        live.image.present(state.image, svg, state.scene, state.view_revision, state.viewport,
+                           labels, reference)
 
     def _empty(self):
         state, live = self.state, self.live
@@ -730,8 +757,12 @@ class MainView:
             self.plot_timer.interval = .01
             return
         self.plot_timer.interval = _PLOT_INTERVAL
+        # Analysis can fail, clear the page and recover with the same settings
+        # while the previous frame's histogram is still being drawn.
+        scene = self.state.scene
         plots = await asyncio.to_thread(render_plots, publication.result, units)
-        if (not self.authorized or self.stream.token != publication.configuration_token
+        if (not self.authorized or self.state.scene != scene
+                or self.stream.token != publication.configuration_token
                 or self.stream.latest_analysis() is None or self.units != units
                 or not self.state.image_key or self.state.image_key[0] != publication.configuration_token):
             return

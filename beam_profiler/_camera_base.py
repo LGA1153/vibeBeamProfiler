@@ -12,14 +12,17 @@ Usage:
 """
 
 import logging
+import math
 import re
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
 
+from ._file_output import staged_output
 from .auto_exposure import (
     AutoExposureResult,
     AutoExposureStatus,
@@ -30,6 +33,17 @@ from .auto_exposure import (
 # ============================================================================
 # Dataclasses
 # ============================================================================
+
+
+def frame_interval_seconds(exposure_us: float, frame_rate: float | None = None) -> float:
+    """Allow for a slower readout or frame-rate limit even at short exposures."""
+    exposure = max(0.0, exposure_us / 1_000_000.0)
+    if frame_rate and frame_rate > 0 and math.isfinite(frame_rate):
+        interval = 1.0 / frame_rate
+        # Reject unusable SDK rates before passing a timeout to Condition.wait.
+        if 2.0 * interval + 2.0 <= threading.TIMEOUT_MAX:
+            return max(exposure, interval)
+    return exposure
 
 
 def _stable_camera_id(backend: str, serial: str, mac: str) -> str | None:
@@ -145,7 +159,7 @@ class CameraStatus:
     ip: str = ""
     packet_size: int = 0
     # Temperature
-    temperature_c: float = 0.0
+    temperature_c: float | None = None
     # Multi-backend additions
     gain_name: str = ""            # "Gain 1" (PVCAM) / "Gain" (MVS)
     gain_index: int = 0            # integer gain index (PVCAM only)
@@ -157,6 +171,10 @@ class CameraStatus:
     # Connection state
     is_connected: bool = False
     is_streaming: bool = False
+    # Horizontal and vertical settings that change the sensor pixels at a given ROI index.
+    binning: tuple[int, int] = (1, 1)
+    decimation: tuple[int, int] = (1, 1)
+    reverse: tuple[bool, bool] = (False, False)
 
     @property
     def gain_value(self) -> int | float:
@@ -178,7 +196,9 @@ class CameraStatus:
             f"  Pixel fmt:  {self.pixel_format}",
             f"  Exposure:   {self.exposure_us:.1f} us",
         ]
-        if self.gain_db:
+        if self.backend == "photometrics" and self.gain_index:
+            lines.append(f"  Gain index: {self.gain_index}")
+        elif self.gain_db or (self.backend == "hikvision" and self.is_connected):
             lines.append(f"  Gain:       {self.gain_db:.2f} dB")
         if self.gain_name:
             lines.append(f"  Gain name:  {self.gain_name}")
@@ -187,7 +207,7 @@ class CameraStatus:
         lines.append(f"  Frame rate: {self.frame_rate:.1f} fps")
         lines.append(f"  Trigger:    {self.trigger_mode}  "
                      f"source={self.trigger_source}")
-        if self.temperature_c > 0:
+        if self.temperature_c is not None and math.isfinite(self.temperature_c):
             lines.append(f"  Temp:       {self.temperature_c:.1f} C")
         return "\n".join(lines)
 
@@ -284,10 +304,12 @@ class BaseCamera:
         self._publication_sequence = 0
         self._expected_frame_shape: tuple[int, int] | None = None
         self._expected_pixel_type = 0
+        self._expected_exposure_us: float | None = None
+        self._expected_frame_rate: float | None = None
         self._latest_frame: Optional[np.ndarray] = None
         self._latest_frame_info: Optional[dict] = None
         self._frame_count: int = 0
-        self._new_frame_event = threading.Event()
+        self._last_timed_sequence = 0
 
         self._thread: Optional[threading.Thread] = None
         self._opened: bool = False
@@ -413,8 +435,7 @@ class BaseCamera:
     ) -> FrameSnapshot | None:
         """Atomically read a new publication; unchanged polls never copy pixels.
 
-        A condition (rather than the legacy single-consumer event) permits
-        analysis and background capture to wait independently for fresh frames.
+        Analysis and background capture wait independently for fresh frames.
         Read-only consumers can share the Python-owned publication. Drivers
         replace it on every frame and never reuse the published array.
         """
@@ -471,18 +492,23 @@ class BaseCamera:
 
     def get_latest_frame(self, timeout: Optional[float] = None
                          ) -> Optional[np.ndarray]:
-        """Return the most recent frame as a float32 numpy array (H, W).
+        """Copy the latest frame, or wait for a fresh one with a timeout.
 
-        Blocks up to *timeout* seconds for a new frame if given.
-        Returns ``None`` if no frame is available.
+        Each timed read consumes one publication, returning None on timeout.
+        Untimed reads just peek. Independent readers should use get_frame_snapshot
+        with their own last token to pair pixels with metadata.
         """
-        if timeout is not None:
-            self._new_frame_event.wait(timeout)
-            self._new_frame_event.clear()
-        with self._lock:
-            if self._latest_frame is not None:
-                return self._latest_frame.copy()
-            return None
+        with self._frame_condition:
+            if timeout is not None:
+                if not self._frame_condition.wait_for(
+                        lambda: self._latest_frame is not None
+                        and self._publication_sequence != self._last_timed_sequence,
+                        timeout=timeout):
+                    return None
+                self._last_timed_sequence = self._publication_sequence
+            frame = self._latest_frame
+        # Published arrays are never reused. Large copies must not block the producer.
+        return frame.copy() if frame is not None else None
 
     def get_latest_frame_info(self) -> Optional[dict]:
         """Return metadata dict for the most recent frame."""
@@ -508,17 +534,33 @@ class BaseCamera:
     def _clear_frame_locked(self):
         self._latest_frame = None
         self._latest_frame_info = None
-        self._new_frame_event.clear()
+
+    def _reset_frame_source(self) -> None:
+        """Forget the previous handle's data and constraints on a fresh open."""
+        with self._lock:
+            self._clear_frame_locked()
+            self._frame_count = 0
+            self._stream_started_time = self._last_frame_time = None
+            self._last_acquisition_error = self._last_acquisition_error_time = None
+            self._consecutive_acquisition_errors = 0
+            self._expected_frame_shape = None
+            self._expected_pixel_type = 0
+            self._expected_exposure_us = self._expected_frame_rate = None
+            self._roi_aligned = False
 
     def discard_latest_frame(self):
         """Drop the stopped source's buffer without invalidating existing snapshots."""
         with self._lock:
             self._clear_frame_locked()
 
-    def expect_frame_format(self, width: int, height: int, pixel_type: int = 0) -> None:
+    def expect_frame_format(self, width: int, height: int, pixel_type: int = 0,
+                            *, exposure_us: float | None = None,
+                            frame_rate: float | None = None) -> None:
         """Bind the stopped stream to the readback used for the next acquisition."""
         self._expected_frame_shape = (height, width)
         self._expected_pixel_type = pixel_type & 0xFFFFFFFF
+        self._expected_exposure_us = exposure_us
+        self._expected_frame_rate = frame_rate
 
     def _check_frame_size(self, frame: np.ndarray) -> None:
         expected = self._expected_frame_shape
@@ -559,7 +601,6 @@ class BaseCamera:
             self._last_acquisition_error_time = None
             self._consecutive_acquisition_errors = 0
             self._frame_condition.notify_all()
-        self._new_frame_event.set()
 
     def _record_acquisition_error(self, error):
         """Record an SDK acquisition error for the UI health monitor."""
@@ -725,6 +766,10 @@ class BaseCamera:
         """Query live camera status snapshot."""
         raise NotImplementedError
 
+    def get_profiler_status(self) -> CameraStatus:
+        """Read settings and verify backend-specific constraints for live profiling."""
+        return self.get_status()
+
     def get_device_info(self) -> Optional[DeviceInfo]:
         """Return DeviceInfo for the currently connected camera."""
         raise NotImplementedError
@@ -732,18 +777,26 @@ class BaseCamera:
     # ---- image save / dark frame (default impls — may override) -----
 
     def save_image(self, path: str):
-        """Save the latest frame as an 8-bit-normalised PNG."""
+        """Save an 8-bit preview, using the file extension to select the encoder."""
         frame = self.get_latest_frame()
         if frame is None:
             return
+        # get_latest_frame returns a copy. Sanitize only this preview.
+        np.maximum(frame, 0, out=frame)
         fmax = frame.max()
+        if not np.isfinite(fmax):
+            np.nan_to_num(frame, copy=False, posinf=0.0)
+            fmax = frame.max()
         if fmax > 255:
-            frame_u8 = ((frame / fmax) * 255).astype(np.uint8) \
-                if fmax > 0 else frame.astype(np.uint8)
-        else:
-            frame_u8 = frame.astype(np.uint8)
+            frame = frame / fmax * 255
+        # OpenCV's Windows filename conversion can silently change Unicode paths.
         import cv2
-        cv2.imwrite(path, frame_u8)
+        target = Path(path)
+        ok, data = cv2.imencode(target.suffix, frame.astype(np.uint8))
+        if not ok:
+            raise OSError(f'Could not encode image for {target}')
+        with staged_output(target) as temp:
+            temp.write_bytes(data)
 
     def capture_dark_frame(self, n_frames: int = 10, *,
                            cancel: threading.Event | None = None) -> Optional[np.ndarray]:
@@ -754,8 +807,10 @@ class BaseCamera:
             if cancel is not None and cancel.is_set():
                 return None
             token = (self._acquisition_generation, self._publication_sequence)
-        exposure_us = self.get_exposure() or 0.0
-        timeout = max(1.0, 2.0 * exposure_us / 1_000_000.0 + 1.0)
+        exposure_us = self._expected_exposure_us
+        if exposure_us is None:
+            exposure_us = self.get_exposure() or 0.0
+        timeout = 2.0 * frame_interval_seconds(exposure_us, self._expected_frame_rate) + 1.0
         total = None
         for _ in range(n_frames):
             snapshot = self.get_frame_snapshot(token, timeout=timeout, copy=False, cancel=cancel)
@@ -784,6 +839,8 @@ class BaseCamera:
         self,
         timeout_ms: int,
         expected_exposure_us: float | None = None,
+        *,
+        cancel: threading.Event | None = None,
     ) -> np.ndarray:
         """Capture one raw frame while continuous streaming is stopped."""
         raise NotImplementedError
@@ -792,6 +849,8 @@ class BaseCamera:
         self,
         target_pct: float = 0.9,
         max_iters: int = 16,
+        *,
+        cancel: threading.Event | None = None,
     ) -> AutoExposureResult:
         """Adjust exposure and return a verified, explicit terminal state."""
 
@@ -806,8 +865,8 @@ class BaseCamera:
             return self.set_exposure(value)
 
         def capture(expected_exposure_us, timeout_ms):
-            frame = self._grab_single_frame(
-                timeout_ms=timeout_ms, expected_exposure_us=expected_exposure_us)
+            frame = self._grab_single_frame(timeout_ms=timeout_ms,
+                                            expected_exposure_us=expected_exposure_us, cancel=cancel)
             self._check_frame_size(frame)
             return frame
 
@@ -836,10 +895,19 @@ class BaseCamera:
                 success_min_fraction=max(0.0, target_pct - 0.05),
                 success_max_fraction=min(0.99, target_pct + 0.05),
                 max_iterations=max_iters,
+                cancel=cancel,
             )
         finally:
-            if was_streaming and not self.stop_error:
-                self.start_streaming()
+            if not self.stop_error:
+                if self._expected_exposure_us is not None:
+                    # Trials and rollback can change a prepared stream's
+                    # exposure even when acquisition will be resumed later.
+                    actual = self.get_exposure()
+                    if actual is None or not math.isfinite(actual) or actual <= 0:
+                        raise CameraError('Cannot verify the exposure for the next acquisition')
+                    self._expected_exposure_us = actual
+                if was_streaming:
+                    self.start_streaming()
 
     # ---- context manager --------------------------------------------
 

@@ -41,9 +41,65 @@ class AnalysisSnapshot:
     recent_windows: tuple[str, ...] = ()
 
 
+def _scale_ellipse(major: float, minor: float, theta: float,
+                   sx: float, sy: float) -> tuple[float, float, float]:
+    """Restore the principal axes of an ellipse on the raw pixel grid."""
+    if sx == sy or major == 0:
+        return major * sx, minor * sy, theta
+    # Squared axis lengths give a covariance matrix up to a common
+    # factor, so S C S works for both D4σ diameters and Gaussian radii.
+    c, s = math.cos(theta), math.sin(theta)
+    gap = (major - minor) * (major + minor)
+    xx = sx * sx * (minor * minor + gap * c * c)
+    yy = sy * sy * (minor * minor + gap * s * s)
+    xy = sx * sy * gap * c * s
+    span = math.hypot(xx - yy, 2 * xy)
+    longest = math.sqrt((xx + yy + span) / 2)
+    # Use the area scale to avoid subtracting nearly equal eigenvalue terms
+    # for a narrow spot. Clamp a possible rounding error on a circle.
+    shortest = min(longest, sx * sy * major * minor / longest)
+    return longest, shortest, math.atan2(2 * xy, xx - yy) / 2
+
+
+def _restore_geometry(result: BeamResult, sx: float, sy: float, has_signal: bool) -> None:
+    """Convert resized Full ROI measurements while retaining legacy placeholders."""
+    if has_signal:
+        result.centroid_x = (result.centroid_x + .5) * sx - .5
+        result.centroid_y = (result.centroid_y + .5) * sy - .5
+    else:
+        # Both axes of the existing no-signal sentinel use the horizontal scale.
+        sy = sx
+        result.centroid_x *= sx
+        result.centroid_y *= sx
+    result.fwhm_x *= sx
+    result.fwhm_y *= sy
+    result.d4sigma_wx, result.d4sigma_wy, result.d4sigma_theta = _scale_ellipse(
+        result.d4sigma_wx, result.d4sigma_wy, result.d4sigma_theta, sx, sy)
+    if sx != sy:
+        result.ellipticity = result.d4sigma_wy / result.d4sigma_wx if result.d4sigma_wx > 0 else 1.0
+
+    has_fit = result.gauss_r2 > 0 and result.gauss_wx > 0 and result.gauss_wy > 0
+    if has_fit:
+        result.gauss_cx = (result.gauss_cx + .5) * sx - .5
+        result.gauss_cy = (result.gauss_cy + .5) * sy - .5
+    else:
+        result.gauss_cx *= sx
+        result.gauss_cy *= sx
+
+    # Only transform the ellipse for a fit eligible for Gaussian statistics.
+    if has_fit and all(math.isfinite(value) for value in (
+            result.gauss_wx, result.gauss_wy, result.gauss_theta, result.gauss_r2)):
+        result.gauss_wx, result.gauss_wy, result.gauss_theta = _scale_ellipse(
+            result.gauss_wx, result.gauss_wy, result.gauss_theta, sx, sy)
+    else:
+        # Failed fits can contain nonzero moment estimates or placeholder radii.
+        result.gauss_wx *= sx
+        result.gauss_wy *= sx
+
+
 def analyze_snapshot(frame_snapshot: FrameSnapshot,
                      settings: AnalysisSettings) -> BeamResult:
-    """Analyze raw ROI pixels; restore ROI-local centers, retain width semantics."""
+    """Analyze raw ROI pixels and report measurements in that same grid."""
     frame = frame_snapshot.frame
     height, width = frame.shape
     if height < 1 or width < 1:
@@ -74,23 +130,7 @@ def analyze_snapshot(frame_snapshot: FrameSnapshot,
         )
         has_signal = bool(np.any(result.frame > 0))
     if analysis_width != width and (not settings.adaptive or not has_signal):
-        scale_x, scale_y = width / analysis_width, height / analysis_height
-        if has_signal:
-            result.centroid_x = (result.centroid_x + 0.5) * scale_x - 0.5
-            result.centroid_y = (result.centroid_y + 0.5) * scale_y - 0.5
-        else:
-            # Preserve the existing multiplication-only no-signal sentinel.
-            result.centroid_x *= scale_x
-            result.centroid_y *= scale_x
-        if result.gauss_r2 > 0 and result.gauss_wx > 0 and result.gauss_wy > 0:
-            result.gauss_cx = (result.gauss_cx + 0.5) * scale_x - 0.5
-            result.gauss_cy = (result.gauss_cy + 0.5) * scale_y - 0.5
-        else:
-            result.gauss_cx *= scale_x
-            result.gauss_cy *= scale_x
-        for name in ('gauss_wx', 'gauss_wy', 'd4sigma_wx', 'd4sigma_wy',
-                     'fwhm_x', 'fwhm_y'):
-            setattr(result, name, getattr(result, name) * scale_x)
+        _restore_geometry(result, width / analysis_width, height / analysis_height, has_signal)
     attach_profiles(result, frame)
     result.frame = frame
     return result

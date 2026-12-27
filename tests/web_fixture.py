@@ -3,6 +3,7 @@
 import inspect
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -60,6 +61,12 @@ class WebTest(unittest.IsolatedAsyncioTestCase):
 
     async def click(self, browser, name):
         with browser.client:
+            if name == 'Set Ref':
+                # The real browser sends the ID of the last decoded frame.
+                live = browser.view.live
+                frame = live.image.props.get('frame') or {}
+                listener, = (e for e in live.reference._event_listeners.values() if e.type == 'click')
+                return listener.handler(SimpleNamespace(args=frame.get('reference')))
             result = self.button(browser, name)()
             if inspect.isawaitable(result):
                 await result

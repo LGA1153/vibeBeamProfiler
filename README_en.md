@@ -60,13 +60,39 @@ Set the environment variable:
 MVCAM_COMMON_RUNENV=C:\Program Files (x86)\MVS\Development
 ```
 No additional Python package needed (the MVS Python bindings ship with the SDK).
-When opening the camera the app requests **TriggerMode Off**. If the driver
-rejects this and readback confirms triggering is still enabled, the app reports
-the error and closes the connection to avoid repeated timeouts and retries.
+When opening the camera the app requests **TriggerMode Off**. If triggering
+remains enabled, the app reports an error and closes the connection even if
+the driver reported success. This avoids repeated timeouts and retries.
+Before switching from automatic to manual exposure or gain, the app verifies
+that the corresponding camera auto mode switched off.
+Each configuration readback in the web app checks **TriggerMode**, **ExposureAuto**
+and **GainAuto**. If **Load** enables any of these, even during a partial load,
+the app names the setting and keeps acquisition stopped.
+Live acquisition temporarily switches a single-frame or finite-burst camera
+to **Continuous** and restores the previous mode on stop. If the app cannot
+verify the switch, streaming stays stopped. Single automatic exposure trials
+do not require a switch to continuous mode.
 Frames with packet loss reported by MVS are excluded from measurements,
 background capture and automatic exposure. Packet loss and conversion failures
 count as acquisition errors. If MVS cannot release a frame buffer, the worker
 stops and the app handles the fault.
+Supported unsigned monochrome formats include **Mono10Packed** and **Mono12Packed**.
+For `Mono8_Signed`, switch to an unsigned format in the camera utility before
+profiling. The app discards truncated frames and unexpected decoder output.
+
+On some MVS cameras, `FrameSpecInfo` overwrites the first sensor pixels with
+exposure, gain or other data. This occurred on the MV-CS200-10UM in Mono8,
+Mono10Packed, Mono12Packed and Mono12. For streaming and automatic exposure,
+the app temporarily disables enabled frame information fields and restores
+their switches and selector after the driver confirms acquisition has stopped.
+It restores the selector even if all switches were already off.
+On reopening the device, MVS may reset the selector to Timestamp. This only
+changes which switch is selected for inspection.
+If a field cannot be disabled, acquisition stays stopped. If restoration
+fails, retry **Stop**. The first image row stays intact and the app does
+not write nonvolatile settings. If the SDK separately reports a nonzero
+frame exposure, frames with a substantial mismatch are discarded. A zero
+exposure field means the information is unavailable.
 
 #### Teledyne Photometrics (PVCAM)
 
@@ -74,6 +100,11 @@ stops and the app handles the fault.
 2. PyVCAM ships in the portable build. For a source checkout, uv installs it.
 
 The PVCAM runtime DLLs are bundled with the driver; no environment variable needed.
+The host must deliver uncompressed, single-sample pixels with a storage width
+matching PyVCAM. Camera-side compression is fine if the driver decompresses
+the data. The app leaves compression settings unchanged. Older drivers without
+host format nodes keep their existing read path. Header-only and invalid ROIs
+are excluded from measurements and automatic exposure.
 
 ## Quick start
 
@@ -114,13 +145,22 @@ is already occupied. Native mode continues to choose an available port
 automatically unless `--port` is specified. The locked environment and the
 portable builds omit optional pywebview. Browser mode is the default.
 
+By default, only this computer can access the app. To control it from another
+computer on a trusted network, run `python live_profiler_web.py --allow-lan`.
+This listens on every IPv4 interface. The app has no login, so anyone who can
+reach the port can take control. The option cannot be combined with `--native`.
+
 On first use, select a device in **Available**, click **Connect**, then click
 **Start**. In subsequent sessions, **Settings → Camera → Restore last camera at
 startup** is on by default. The app records the last camera you successfully
 opened and its latest Active or Standby state in `runtime/user_settings.json`.
 If you open B while A is streaming, B is the startup target, even if B stays
 in standby. Normal **Quit** preserves this choice. Disconnecting that device
-or using **Disconnect All** clears it.
+or using **Disconnect All** clears it. If you disabled startup restore, a
+damaged device record will not turn it back on when you connect manually.
+The settings file accepts UTF-8 with or without a BOM. Duplicate fields
+invalidate a device record. An explicit opt-out survives conflicting camera
+records in the same file.
 
 Without `--camera`, the app opens at most one device. Its backend and serial
 number or MAC must match uniquely in the passive scan. First use, disabled
@@ -128,21 +168,31 @@ restore, a missing or invalid record, an unavailable device, or an uncertain
 identity leaves the app idle. An explicit `--camera N` takes priority and
 starts that device. A failed selection never falls back to index 0.
 `--demo` takes precedence over both, skips hardware discovery and leaves
-real-camera preferences untouched. Startup never loads an SDK snapshot,
-background or reference from disk.
+real-camera preferences untouched.
+
+Automatic startup restore remembers the device and its Active or Standby
+state. Exposure, gain and ROI come from the camera when it opens. An explicit
+`--camera N` requests a 10 ms exposure, 0 dB gain on MVS or gain index 1
+on PVCAM, and resets the ROI to the full sensor. Neither startup path loads
+an SDK snapshot, background or reference from disk.
 
 When restoring by MAC, the app checks each address even if a serial number
 has become available. Multiple matches on the same backend prevent automatic
 opening. A recorded serial number must still match that exact serial.
+An MVS serial number that cannot be decoded as UTF-8 is unavailable for
+identity checks. A unique, verified MAC can still identify the device.
 
 ### Status console and logs
 
 The interactive Windows dashboard updates once per second. **Web UI** shows whether a
 page has control. **Acquisition** counts new frames published by the current source.
 **Analysis** counts results accepted for the current configuration. Each row shows
-the rate per second and the time since the last update. Rates reset on a source switch.
+the rate per second and the time since the last update. Rates reset when you
+switch sources or restart acquisition.
 `Idle` means there is no active source. `Waiting` means the first update is pending.
 The dashboard never scans for or opens cameras.
+If SDK cleanup fails after all handles have been released, the shutdown
+log identifies the affected backend.
 
 | Key | Action |
 | --- | --- |
@@ -233,10 +283,13 @@ axes. Check the following conditions when taking measurements.
   preserve their native count values and enter the application as `float32`.
   This includes legacy `Mono10Packed` (0–1023) and `Mono12Packed` (0–4095).
   Both store two pixels per three bytes, with a layout different from
-  `Mono10p` and `Mono12p`. After a format switch, frames whose pixel type
+  `Mono10p` and `Mono12p`. The profiler reads counts directly from the packed bytes.
+  On an MV-CS200-10UM with MVS SDK 4.7.1.4, converting `Mono10Packed` to
+  `Mono16` put the upper eight bits in positions 15–8 and the lower two in
+  positions 5–4. Shifting that SDK result right by six loses the lower two bits.
+  After a format switch, frames whose pixel type
   differs from the camera readback are excluded from analysis and automatic
-  exposure. Earlier versions
-  mixed bits between adjacent pixels in these formats. Recheck measurements
+  exposure. Earlier versions mixed bits between adjacent pixels in these formats. Recheck measurements
   made with those versions before comparing them with new results.
   Recognized MVS high-bandwidth (HB) formats go through SDK decompression
   first. HB monochrome uses the native ADC range.
@@ -249,11 +302,21 @@ axes. Check the following conditions when taking measurements.
   Position follows the Results unit and also includes integer px coordinates
   when µm or mm is selected. `Gray Value` is the full-resolution
   acquisition-frame ADC count before colormapping, JPEG encoding, background
-  subtraction, thresholding, or rolling averaging. The readout clears when the
-  pointer leaves the image.
-- Core positions and widths are in pixels. The UI multiplies them by pixel pitch
-  for µm and by pixel pitch / 1000 for mm. These physical units describe the
-  **camera sensor plane only**; no imaging magnification is included.
+  subtraction, thresholding, or rolling averaging. After a window or pane resize,
+  the crosshair and readout follow the pixel under the stationary pointer.
+  The readout clears when the pointer leaves the image.
+- Core positions and widths use acquisition-frame pixels. **Native pixel size (µm)**
+  is the pitch of a single sensor pixel. On each axis, the output pixel spacing
+  equals the native pitch times the binning and decimation factors on that axis.
+  When both axes have the same spacing, results, cursor positions, alignment
+  differences and profiles use that spacing for µm and divide by 1000 for mm.
+  For example, with the MV-CS200-10UM's 2.4 µm pitch and either 2×2 binning or
+  2×2 decimation, 50 px corresponds to 240 µm. Only px is available when
+  the two spacings differ or the pitch is unknown. Physical units describe the
+  **camera sensor plane only** and exclude imaging magnification.
+  In mm, positions, references and alignment differences use four decimal
+  places and Results widths use five. This retains the same detail as the µm
+  readout. Display precision does not imply measurement accuracy.
 - Known camera models use the `PIXEL_SIZE_UM` table. Unknown models initially
   display px and have no assumed pitch. Physical units remain unavailable until
   a verified finite positive pitch is entered. Manual values are cached per camera identity.
@@ -280,17 +343,24 @@ reference after changing modes.
 4. Replace nonfinite inputs with zero, clamp negative inputs and subtract any
    active dark frame pixel by pixel. Adaptive uses the signed residual for
    localization. For measurement, clamp negative residuals, calculate `Power`
-   across the field, then zero pixels strictly below **Thr**. Thr starts at 0
+   across the field, then zero pixels strictly below **Thr**. The comparison
+   retains equality and uses the stored residual without rounding Thr down.
+   The same rule applies to secondary spots and edge warnings. Thr starts at 0
    for cameras. The synthetic `--demo` starts at 12 counts for its 5-count
    pedestal and 2-count noise standard deviation.
 5. Measure the intensity centroid, D4σ, X/Y FWHM and optional Gaussian fit in
    the selected region. Adaptive adds back the window origin. After resizing,
    Full ROI restores signal centers with `(coordinate + 0.5) * axis_scale - 0.5`
-   separately for each axis. Widths retain the horizontal scale factor.
+   separately for each axis. X and Y FWHM use the width and height ratios,
+   respectively. For example, resizing 2048×23 to 512×5 gives factors of 4 and
+   4.6. For D4σ and valid Gaussian fits, scale the whole ellipse along X and Y
+   before recovering the principal axes and angle. Ellipticity uses the restored
+   D4σ minor-to-major ratio. Scaling cannot recover lost detail. Increase
+   **Analysis px** to cross-check small spots.
 6. The image, histogram and X/Y slices through the live centroid use raw counts
    even while averaging. An all-black frame puts every pixel in the first
    histogram bin and sets the peak to zero. Nonfinite values do not contribute
-   to peak or saturation counts. Profiles plot them at zero and the cursor
+   to the histogram, peak or saturation counts. Profiles plot them at zero and the cursor
    reports the raw reading as unavailable.
 
 ### Adaptive integration window
@@ -425,8 +495,9 @@ The major/minor diameters are returned as `4√λmajor` and `4√λminor`, where
 **FWHM.** The algorithm rounds the centroid to a pixel, takes the horizontal row
 and vertical column through that pixel, and defines half height as
 `(slice_max + slice_min) / 2`. It uses the first and last samples at or above
-half height and linearly interpolates both outer crossings. FWHM is therefore
-reported as X/Y slice width, not as ellipse major/minor width.
+half height and linearly interpolates both outer crossings. Even a single
+sample above half height can have a crossing on each side. Treat such narrow
+peaks as undersampled. FWHM describes X/Y slice widths.
 
 **2D Gaussian.** The optional fit uses
 
@@ -450,6 +521,8 @@ larger one, or 1 when both widths are zero.
 **Angle.** Internally, Gaussian and D4σ angles are radians. The UI displays
 degrees with 0° horizontal to the right, positive clockwise in image
 coordinates, normalized to `[0°, 180°)`.
+Live and reference angles use one decimal place. Angles that round to 180.0°
+display as the equivalent 0.0°.
 
 ### Peak, Power, display, and limitations
 
@@ -466,7 +539,8 @@ coordinates, normalized to `[0°, 180°)`.
 - Saturation and beam clipping at an ROI/sensor edge can bias every metric,
   especially D4σ. The live status row reports them independently:
   - `SAT WARN` means at least one full-resolution raw pixel has reached the
-    current ADC full scale.
+    current ADC full scale. For 12-bit data the limit is 4095, regardless of
+    the integer type used to store the pixels or the bit depth.
   - `EDGE WARN` means the background-subtracted, thresholded analysis signal
     reaches at least 5% of its peak on an ROI or sensor edge. This is a
     conservative indication of possible clipping, not proof of it.
@@ -492,7 +566,7 @@ opens a camera or starts acquisition.
 | **Connect** | Open the selected available device, verify its identity and read its settings. It enters **Standby** and can still be unavailable to other applications. Repeat for additional devices. |
 | **Start** | Stream the selected connected camera. The previous source must stop first and retains its handle. A failed start leaves other cameras in standby. |
 | **Stop** | Stop the selected camera and retain its connection. No automatic restart follows a manual stop. |
-| **Reconnect** (sync icon) | Release and retry the selected session. The original identity must be verified before restoring settings. Pressing **Stop** during a manual reconnect leaves the camera in standby if the connection succeeds. |
+| **Reconnect** (sync icon) | Release and retry the selected session. The original identity must be verified before restoring settings. **Stop** during reconnection leaves the camera in standby if it connects. **Disconnect** or **Disconnect All** cancels the remaining steps and releases the handle once any driver call in progress finishes. |
 | **Disconnect** | Cancel retries and release the selected camera. Releasing the active camera leaves the others in standby. |
 | **Disconnect All** | Attempt every release and return to **Idle** when all succeed. You can connect again without restarting. |
 
@@ -513,6 +587,14 @@ retries frames with the wrong ROI size or nonfinite pixels before making an
 adjustment. A mismatched exposure readback after restoration is reported as a
 failure.
 
+During **Auto Exp**, pressing **Stop**, switching sources, reconnecting or
+disconnecting the active camera, or quitting cancels further trials. Once the
+driver confirms the current grab has stopped, the app attempts to restore
+and verify the exposure from before **Auto Exp**. MVS and PVCAM request
+at most 250 ms per trial frame poll. Driver cleanup can take additional time.
+During regular acquisition, **Stop** keeps the current exposure. Refreshing
+or taking over the page leaves automatic exposure running.
+
 Auto exposure assumes steady light and an approximately linear relationship
 between peak signal and exposure time. It allows for ADC rounding at low
 counts. PVCAM uses the current camera tick
@@ -524,11 +606,21 @@ capturing. If a further increase would exceed the estimated limit, the app
 keeps the measured lower setting and warns you. Manual PVCAM entries still
 round down to whole ticks. Light fluctuations or nonlinear response can
 still saturate a trial frame. Check the final **Peak** and **SAT** indicators.
+If the final exposure differs from the trial exposure, the automatic exposure
+result marks the trial peak as unavailable. Even on long PVCAM exposures, a
+one-microsecond tick difference counts as a different setting.
 
-If stopping fails,
-retry **Stop**. The app checks the settings again after confirming the stop.
-If essential settings cannot be read, acquisition stays stopped. Check the
-connection and use **Reconnect**.
+If stopping fails, retry **Stop**. The app checks the settings again after
+confirming the stop. It verifies exposure, gain, ROI, pixel format, bit depth
+and any known or requested readout port, speed and gain indices. If those
+checks fail, the app displays `Readback failed`, keeps acquisition stopped and
+retains the last confirmed settings. Check the connection and use **Reconnect**.
+Missing optional readout labels do not block acquisition or mark the background stale.
+PVCAM uses the minimum valid tick count when the initial exposure is zero.
+The two limits are read independently, so a missing bound leaves the other in
+effect. An unavailable upper limit does not shorten a known long exposure.
+Negative, fractional or nonfinite tick counts for the exposure or its limits
+cause a readback error.
 
 ### Main page and recovery
 
@@ -542,13 +634,19 @@ connection and use **Reconnect**.
   acquisition and measurements. Unsubmitted edits and display size belong
   to that page. Monitoring continues with no browser open. Use **Quit** to
   release all devices and stop the server.
-- After a stalled stream, frame timeout or repeated errors, the app checks
+- Stream monitoring and **Bg** use both the exposure time and the reported
+  frame rate when waiting for a new frame. This accommodates low frame rates
+  at short exposures. When the rate is unknown, only exposure time is used.
+  After a stalled stream, frame timeout or repeated errors, the app checks
   the active camera again before disconnecting. If frames have resumed normally,
   it keeps the connection. Persistent faults trigger retries at 0, 5, 15,
   30 and 60 seconds. Each attempt requires a unique match to the original
   serial or MAC. Identity conflicts stop retries. If recovery ends, use
   **Refresh** and **Reconnect**, or disconnect the old session and select
   a device manually. A name alone cannot authorize automatic recovery.
+  If a PVCAM name now has a different serial, the app rejects the connection
+  and drops the stale hint. Disconnect the old session, click **Refresh**
+  and select the replacement manually.
 - If stopping fails, another source cannot start. If release fails, the
   original handle stays listed and blocks reopening that camera and SDK
   cleanup. Retry **Stop**, **Disconnect** or **Disconnect All** after
@@ -557,7 +655,24 @@ connection and use **Reconnect**.
   is released. The runtime logs include driver and retry details.
 - Each verified camera has separate in-memory settings, pixel pitch, background
   and reference. Reopening it in the same process attempts to restore compatible
-  state. Check the optical setup when you see `Bg: ON (restored)`. Incompatible
+  state. When a serial becomes available later, settings saved under a MAC
+  require a unique match and verification of that MAC on the open handle.
+  On reconnection the app checks the final exposure, gain, ROI, pixel format,
+  bit depth and recorded readout indices. If acquisition fails to restart,
+  the next attempt still uses the pre-fault settings and checks the original
+  background and alignment reference for compatibility.
+  If startup fails and the driver cannot confirm a stop, retry **Stop**.
+  On success the app reads the settings again and applies the same checks
+  to the pixel pitch, background and reference. The camera stays in standby
+  until you click **Start**.
+  If valid settings differ from the saved values, the app reports the
+  differences, uses the actual settings and clears the incompatible background.
+  A failed ROI restore also clears the alignment reference.
+  A change in binning, decimation or image reversal clears the background
+  and alignment reference even when the ROI is unchanged. The status line
+  identifies active sampling and reversal modes and shows the effective
+  spacing or `px only` when binning or decimation is enabled.
+  Check the optical setup when you see `Bg: ON (restored)`. Incompatible
   data is cleared with a warning. Clearing a background or reference during
   recovery also applies to the recovered session.
 
@@ -587,6 +702,9 @@ connection and use **Reconnect**.
 Camera and Background stay side by side at normal workspace widths. Exposure limits
 and background status sit in their own group headers; controls adapt to the available
 width before the groups stack on very narrow panels.
+On narrower panels, Δθ appears below the width differences to fit longer readings.
+When you widen the panel, the window height limits how tall the plots can grow
+to keep the camera status row in view.
 
 | Section | Controls |
 |---------|----------|
@@ -601,8 +719,11 @@ width before the groups stack on very narrow panels.
 **Reading the frame rates**
 
 The main UI and diagnostic plots each target about 20 FPS. Each plot update takes the latest
-analysis and skips older frames. If the next frame has not arrived, the preview checks again
-once after about 10 ms. For large images, workers count pixels in parallel. The histogram
+analysis and skips older frames. If an analysis error clears the display, the page discards
+plots still rendering from before the error. If the next frame has not arrived, the preview
+checks again once after about 10 ms. After decoding, the browser updates the image, overlay,
+**Results** and **Alignment** readings together. Diagnostic plots refresh independently.
+For large images, workers count pixels in parallel. The histogram
 assigns each raw pixel to a bin before storing the bin number (0–63) in a byte. High-bit-depth
 and fractional inputs retain the same bin boundaries. Raw frames and measurements are unchanged.
 
@@ -618,13 +739,25 @@ and fractional inputs retain the same bin boundaries. Raw frames and measurement
 
 **Settings panel** (toggle via header ⚙ button, 4 tabs):
 - **Camera** includes startup restore, pixel format, gain and exposure limits. PVCAM **Readout** lists the port, speed, gain and bit depth. **Save** and **Load** use the MVS settings file `runtime/camera_config.cfg` and are disabled for PVCAM. Acquisition pauses for SDK file operations. Hardware settings are read back even after a partial failure.
+  The readout menu shows numeric indices when labels are unavailable. It skips modes
+  without valid port, speed and gain indices.
   With the standard launcher, the installation path may include non-ASCII characters.
   **Save** replaces the previous file only when the SDK reports success and the new file is nonempty.
   **Load** rejects missing or empty files without interrupting acquisition.
+  If the app attempts a load but cannot verify the resulting settings, any
+  retained background still shows `Bg: ON (stale)` after reconnection.
 - **ROI** uses center coordinates CX/CY and dimensions in pixels, checked against
-  the sensor bounds. Click **Full** to restore the full sensor. The app verifies
-  offsets and dimensions and reports a failed reset if the driver rejects it or
-  the readback differs.
+  the sensor bounds. MVS rounds each offset and dimension down to a valid step
+  from its own minimum. Click **Full** to restore the largest frame available
+  in the current sampling mode, such as 2736×1824 with 2×2 binning on the
+  MV-CS200-10UM. If the readback
+  differs from the aligned target, the app reports a failure and shows the
+  actual offsets and dimensions.
+  On MVS, CX/CY use camera coordinates. With **Reverse X/Y**, the background,
+  reference and **EDGE** indicators use positions in the flipped full frame.
+  Acquisition stays stopped if the app cannot verify the full extent of a
+  reversed axis. On PVCAM, ROI offsets and dimensions use output pixels
+  after binning. The app supports one rectangular ROI.
 - **Display** controls the colormap and preview size. By default, the preview follows the window.
   Change **Max px** and leave the field to set a preview width limit. Leaving the value
   unchanged keeps automatic sizing. Reload the page to restore automatic sizing after
@@ -636,10 +769,18 @@ and takeovers, including **1/e²**. At least one
 width metric must stay enabled. If you disable the active one, Results uses
 the first enabled option in the order D4σ, FWHM, 1/e².
 
-**Gain Index** on PVCAM starts at 1. MVS **Gain** is in dB. PVCAM rechecks the
-time unit after readout changes and displays **Exp (us)** in microseconds.
+**Gain Index** on PVCAM starts at 1. MVS **Gain** is in dB. If an exposure or
+gain limit is unavailable, the input range still includes the current value.
+Leaving a field unchanged never writes a setting or pauses acquisition.
+PVCAM rechecks the time unit after readout changes and displays **Exp (us)**
+in microseconds. If a previously available time unit disappears or successive
+reads disagree on the host bit depth or gain index, the app reports a
+readback failure and keeps acquisition stopped. Reconnect to check the settings again.
 If the driver has no exposure set on a new connection, acquisition starts at
 the shortest supported positive exposure.
+PVCAM sequences accept at most 4,294,967,295 exposure ticks. The camera
+may impose a lower limit. If sequence startup fails, the app requests an
+abort. If it cannot confirm the stop, it retains the handle. Retry **Stop**.
 PVCAM continuous acquisition uses batches of 1 to 1000 frames sized for a 256 MiB
 pixel budget. For example, 2048×2048 16-bit images use 32 frames per batch.
 The next batch starts as soon as the last frame has been read.
@@ -659,15 +800,20 @@ write.
 2. Click **Auto Exp** — exposure targets 90% of ADC full scale and succeeds within 85–95%. A blocked/absent beam restores the previous exposure; an unreachable target or camera error is shown as a warning/error rather than success
 3. Block the laser, click **Bg** in Background to capture a background frame at the same exposure, then unblock. Background subtraction is now active
 4. If the window is unstable or D4σ is noisy, check background and exposure first. Adjust **Thr** in small steps and check how much the width changes. Excessive Thr can underestimate width. The threshold limit follows the bit depth (255 at 8-bit, 4095 at 12-bit, 65535 at 16-bit).
-5. Known models default to µm using their model pitch. Unknown models remain in px until a verified pixel size is entered. Use the dropdown next to Results to select available units
+5. Known models default to µm when both axes have the same spacing. Unknown models remain in px until a verified native pitch is entered. Use the dropdown next to Results to select available units
 6. Read beam widths from the Results panel. Switch the **metric dropdown** (D4σ / FWHM / 1/e²) to compare different width measures. Enable Gaussian fit in Settings → Analysis to see 1/e² and R²
 7. For a steadier readout, enable **Average** in Settings → Analysis, choose the frame window, and watch `AVG n/N` fill. Use **Reset** before starting a new comparison.
 
 ### Beam alignment with the reference overlay
 
+Live and reference marks follow the metric selected in **Results**. D4σ and 1/e²
+each show their own ellipse. A missing Gaussian fit leaves only the centroid
+for that mark. FWHM shows horizontal and vertical spans centered on the centroid,
+matching the width markers on the profiles. A manual target keeps its full crosshair.
+
 The **Alignment** section records a reference beam for alignment and focus:
 
-- **Set Ref** records the centroid, widths, angle, and peak from the latest **Results** update sent to this page. With rolling averaging enabled, it records the displayed averages. After switching cameras or changing analysis settings, wait for the new readings to appear.
+- **Set Ref** records the centroid, widths, angle, and peak shown in **Results** when you click. With rolling averaging enabled, it records the displayed averages. After switching cameras or changing analysis settings, wait for the new readings to appear. If the displayed frame has expired, the previous reference stays in place and the page asks you to try again.
 - **Alignment by position:** Switch to the second beam — the Delta (Δ) line shows real-time displacement (Δx, Δy) and size difference (ΔMaj, ΔMin, Δθ). Adjust until all deltas approach zero.
 - **Focus finding:** Set Ref on a well-focused beam, then adjust focus — watch ΔMaj/ΔMin to minimize beam size.
 - Enter **Target X/Y** to place a fixed crosshair. When you leave a field, alignment uses the nonnegative integer pixel coordinates shown in the inputs. The reference shows only the target position. Widths, angle, and peak stay blank.
@@ -677,14 +823,43 @@ The **Alignment** section records a reference beam for alignment and focus:
 ### Physical unit measurement
 
 - The unit dropdown (px / µm / mm) converts all spatial results in real-time
-- Pixel size is set in **Settings** → _Pixel size (µm)_
+- Enter the native pitch in **Settings** → **Analysis** → **Native pixel size (µm)**. The app applies the binning and decimation factors automatically.
 - Known camera models (e.g. MV-CS200-10UM → 2.4 µm) are auto-detected; unknown models default to px units — set the pixel size manually in Settings
+
+### Saving a preview from Python
+
+With a connected camera, `camera.save_image("runtime/spot.png")` saves the latest
+frame as an 8-bit grayscale preview. The destination directory must exist.
+Unicode paths are supported. The extension selects the encoder. Peaks above
+255 are scaled to 255. Negative and nonfinite values appear black. Use
+`camera.get_latest_frame()` for raw ADC counts. With no frame, no file is
+written. Encoding or writing failures raise an exception and preserve the
+previous file. **Save** in the browser saves camera settings.
+
+`camera.get_latest_frame()` can return the same frame repeatedly. With
+`timeout` in seconds, timed reads return each frame at most once and return
+`None` if no new frame arrives. Independent readers can keep their own
+`snapshot.token` and call `camera.get_frame_snapshot(after_token=token, timeout=1)`.
+Reopening a camera discards pixels from the previous handle. If you enabled
+exposure checks with `expect_frame_format`, `auto_exposure()` uses the final
+exposure readback when resuming acquisition and stays stopped if verification fails.
+A camera already in standby stays in standby with the updated check for its next start.
+
+`camera.get_status().summary()` includes 0 dB gain on MVS, the gain index
+on PVCAM and temperatures at or below freezing. The Python status field
+`temperature_c` is `None` for an unavailable reading and `0.0` for a measured 0 °C.
+
+When controlling a camera directly from Python, stop continuous acquisition
+before starting an independent single-frame grab. MVS reports failed trigger
+settings and software trigger commands as exceptions. On PVCAM, pass the name
+or value of a supported trigger mode to `set_trigger_mode(True, source)`.
 
 ## Project structure
 
 ```
 beam_profiler/               # Core library
 ├── _camera_base.py          # Shared base class, dataclasses, factory
+├── _file_output.py          # Stage local writes before replacing existing files
 ├── camera.py                # Import facade + backward-compat re-exports
 ├── camera_hikvision.py      # Hikvision MVS backend
 ├── camera_photometrics.py   # Teledyne PVCAM backend

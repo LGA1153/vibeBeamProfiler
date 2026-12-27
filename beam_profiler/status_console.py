@@ -54,8 +54,10 @@ def sample(application: ProfilerApplication, previous: Status | None = None) -> 
         source = (0, 0)
         frames, last_frame = stream.analysis.demo_progress
     elif active and active.phase == 'Active' and active.manager is not None:
-        generation, frames, last_frame = active.manager.frame_progress
-        source = (active.number, generation)
+        _, frames, last_frame = active.manager.frame_progress
+        # A replacement driver starts its local generation counter at one.
+        # Only the application token distinguishes a fast reconnect in place.
+        source = stream.token[:2]
     if source is not None:
         results, last_result = stream.result_progress
 

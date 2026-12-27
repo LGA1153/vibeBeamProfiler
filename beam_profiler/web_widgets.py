@@ -45,19 +45,31 @@ def workspace_styles():
         .beam-map img {display: block; width: 100%; height: 100%; pointer-events: none}
         .beam-map span {position: absolute; border: 2px solid #70eeff; box-sizing: border-box;
                         pointer-events: none; box-shadow: 0 0 0 1px #000, 0 0 0 300px #06102155}
-        .beam-sidebar {font-variant-numeric: tabular-nums}
+        .beam-sidebar {font-variant-numeric: tabular-nums; container-type: inline-size}
         .beam-sidebar .text-grey {color: #526477 !important}
         .beam-sidebar .beam-meter {display: grid; grid-template-columns: minmax(0,1.65fr)
-                  minmax(0,.7fr) minmax(0,1fr); column-gap: 1rem; width: 100%}
+                  minmax(0,.7fr) minmax(0,1.08fr); column-gap: .65rem; width: 100%}
         .beam-field {display: grid; column-gap: .25rem; align-items: baseline;
                      white-space: nowrap; width: 100%}
         .beam-alignment {display: grid; width: 100%; gap: 0 .4rem; align-items: start;
-                         grid-template-columns: 1.4fr .92fr 1.4fr .62fr; min-height: 3.6rem}
+                         grid-template-columns: 1.4fr .92fr 1.4fr .62fr; min-height: 3.75rem}
         .beam-alignment > div {min-width: 0; white-space: nowrap}
+        @container (max-width: 780px) {
+            .beam-alignment {grid-template-columns: 38fr 22fr 40fr}
+            .beam-alignment > :nth-child(-n+2) {grid-row: span 2}
+            :is(.beam-alignment, .beam-field) .text-caption {letter-spacing: normal}
+            :is(.beam-alignment, .beam-field) .text-body1 {
+                font-size: clamp(13px, 2.35cqw, 16px); letter-spacing: normal}
+            .beam-alignment .text-body1 {line-height: 1.25rem}
+        }
+        @container (max-width: 600px) {
+            .beam-alignment {grid-template-columns: 36fr 64fr}
+            .beam-alignment > :first-child {grid-area: 1 / 1 / 2 / -1}
+        }
         .beam-plot {width: 100%; min-height: 7.5rem}
         .beam-plot:empty::before {content: 'Waiting for live data'; display: grid; place-items: center;
                                     min-height: 7.5rem; color: #62788a; background: #f5f8fb}
-        .beam-plot svg {width: 100%; max-height: min(18vh, 250px); display: block}
+        .beam-plot svg {width: 100%; max-height: min(15vh, 250px); display: block}
         .beam-status {width: 100%; display: flex; align-items: center; min-height: 20px;
                       color: #516478; font-size: 13px; font-variant-numeric: tabular-nums}
         @media (max-width: 1750px) {
@@ -147,9 +159,10 @@ class Settings:
                         self.analysis_width = ui.number(value=options.max_width, min=128, max=2048,
                                                         format='%d').classes('w-18')
                         self.analysis_width.on('blur', on('analysis_width'))
-                        ui.label('Pixel size (µm):')
+                        ui.label('Native pixel size (µm)')
                         # Preserve exact input. Validate before any UI rounding or clamping.
                         self.pitch = ui.number().classes('w-24')
+                        self.pitch.tooltip('Enter the sensor pixel size before binning or decimation.')
                         self.pitch.on('blur', on('pitch'))
                         ui.label('Delta font:')
                         self.font = ui.number(value=display.delta_font, min=12, max=200,
@@ -176,8 +189,14 @@ class Settings:
         self.hardware = [self.gain, *self.roi, self.set_roi, self.reset_roi, self.readout]
 
 
+class FrameLabel(ui.element):
+    """Text is sent with the image. The browser fills this target after JPEG decode."""
+
+    text: str = ''
+
+
 class BeamImage(ui.element, component='beam_image.js'):
-    """Deliver a tile, its registration and its trusted SVG as one update."""
+    """Deliver a tile, its registration, measurement labels and SVG together."""
 
     def __init__(self, view):
         super().__init__()
@@ -193,14 +212,17 @@ class BeamImage(ui.element, component='beam_image.js'):
     def content(self):
         return self.props['frame']['svg'] if self.props.get('frame') else ''
 
-    def present(self, image: DisplayImage | None, svg: str, scene: int, revision: int, view: Viewport):
+    def present(self, image: DisplayImage | None, svg: str, scene: int, revision: int,
+                view: Viewport, readouts: dict[str, str], reference: str | None):
         if image is None:
+            if self.props.get('placeholders') != readouts:
+                self.props['placeholders'] = readouts
             if self.props.get('frame'):
                 self.props['frame'] = None
             return
         frame = dict(source=image.source, geometry=image.geometry, bounds=image.bounds,
-                     overview=image.overview, svg=svg, scene=scene, revision=revision,
-                     x=view.x, y=view.y, zoom=view.zoom)
+                     overview=image.overview, svg=svg, readouts=readouts, scene=scene, revision=revision,
+                     x=view.x, y=view.y, zoom=view.zoom, reference=reference)
         if self.props.get('frame') != frame:
             self.props['frame'] = frame
 
@@ -237,15 +259,15 @@ class LiveWidgets:
                         self.skipped_tip = ui.tooltip('').props('max-width=26rem').classes('text-body2')
                 self.names, self.values = {}, {}
                 with ui.element('div').classes('beam-meter'):
-                    for fields, columns in ((('centroid', 'major', 'minor'), '1fr 1.2fr'),
+                    for fields, columns in ((('centroid', 'major', 'minor'), '1fr 1.45fr'),
                                             (('theta', 'ellipt'), '.9fr 1fr'),
-                                            (('peak', 'power', 'r2'), '.95fr 1fr')):
+                                            (('peak', 'power', 'r2'), '.6fr 1fr')):
                         with ui.column().classes('w-full gap-0 min-w-0'):
                             for field in fields:
                                 with ui.element('div').classes('beam-field').style(
                                         f'grid-template-columns: {columns}'):
-                                    self.names[field] = ui.label('').classes('text-caption text-grey')
-                                    self.values[field] = ui.label('').classes('text-body1')
+                                    self.names[field] = FrameLabel().classes('text-caption text-grey')
+                                    self.values[field] = FrameLabel().classes('text-body1')
                 ui.separator()
                 ui.label('Cursor').classes('text-subtitle2 text-bold')
                 with ui.element('div').style(
@@ -272,9 +294,12 @@ class LiveWidgets:
                         with ui.column().classes('gap-0'):
                             for field in fields:
                                 style = 'text-caption' if field.startswith('ref_') else 'text-body1'
-                                self.alignment[field] = ui.label('').classes(style)
+                                self.alignment[field] = FrameLabel().classes(style)
                 with ui.row().classes('gap-1 items-center'):
-                    self.reference = ui.button('Set Ref', icon='push_pin', on_click=on('reference')).props('flat dense')
+                    self.reference = ui.button('Set Ref', icon='push_pin').props('flat dense')
+                    self.reference.on('click', lambda event: on('reference', event.args)(),
+                                      js_handler=f"() => emit(document.getElementById('{self.image.html_id}')"
+                                                 "?.dataset.reference ?? null)")
                     self.clear = ui.button('Clear', icon='clear', on_click=on('clear_ref')).props('flat dense')
                     ui.label('Overlay:').classes('text-caption text-grey')
                     self.mode = ui.select({'position': 'ΔXY', 'size': 'ΔSize', 'theta': 'Δθ'},

@@ -7,11 +7,29 @@ import math
 import numpy as np
 
 from ._camera_base import AutoExposureResult, AutoExposureStatus
-from .application_state import CameraSession, Reference, valid_pixel_pitch
+from .application_state import (
+    READOUT_INDICES, CameraConfiguration, CameraSession, ImageState, Reference, valid_pixel_pitch,
+)
 from .analysis_service import AnalysisSnapshot
 from .beam_analysis import BeamResult
 from .integration import MAX_ITERATIONS
 from .measurement_statistics import apply_averaged_statistics
+
+
+def readout_choices(config: CameraConfiguration) -> tuple[dict[int, str], int | None]:
+    """Match by hardware indices even when display labels are missing."""
+    options = {}
+    selected = None
+    for index, mode in enumerate(config.readout_configs):
+        port = mode.get('port_name') or f"Port {mode['port']}"
+        speed = mode.get('speed_name') or f"Speed {mode['speed_index']}"
+        gain = mode.get('gain_name') or f"Gain {mode['gain_index']}"
+        depth = mode.get('bit_depth')
+        suffix = f' | {depth}-bit' if depth else ''
+        options[index] = f'{port} | {speed} | {gain}{suffix}'
+        if all(mode[key] == config.readout.get(key) for key in READOUT_INDICES):
+            selected = index
+    return options, selected
 
 
 def auto_exposure_notification(
@@ -31,6 +49,8 @@ def auto_exposure_notification(
             f"Auto exposure: {exposure_text}{peak_text}",
             "positive",
         )
+    if result.status is AutoExposureStatus.CANCELLED:
+        return f"Auto exposure cancelled. Exposure is {exposure_text}", "info"
     if result.status is AutoExposureStatus.NO_SIGNAL:
         return (
             f"Auto exposure: no signal; restored {exposure_text}",
@@ -68,6 +88,11 @@ def image_axis_angle_degrees(theta_radians: float) -> float:
     if math.isclose(angle_degrees, 180.0, rel_tol=0.0, abs_tol=1e-12):
         return 0.0
     return angle_degrees
+
+
+def _format_axis_angle(theta: float) -> str:
+    # Round before wrapping so an almost horizontal axis never reads 180.0°.
+    return f'{round(image_axis_angle_degrees(theta), 1) % 180:.1f}°'
 
 
 def image_axis_angle_difference_degrees(current_radians: float,
@@ -282,16 +307,10 @@ def _format_cursor_position_values(
     if display_unit == 'px':
         return f'{frame_x} px', f'{frame_y} px', ''
 
-    display_x = _convert_pixels_to_display_unit(
-        frame_x, display_unit, pixel_size_um
-    )
-    display_y = _convert_pixels_to_display_unit(
-        frame_y, display_unit, pixel_size_um
-    )
-    unit_label = 'µm' if display_unit == 'um' else 'mm'
+    units = Units(display_unit, pixel_size_um)
     return (
-        f'{display_x:.1f} {unit_label}',
-        f'{display_y:.1f} {unit_label}',
+        f'{units.format_length(frame_x)} {units.label}',
+        f'{units.format_length(frame_y)} {units.label}',
         f'({frame_x}, {frame_y} px)',
     )
 
@@ -310,12 +329,27 @@ class Units:
     name: str = 'px'
     pitch: float | None = None
 
+    @classmethod
+    def for_camera(cls, image: ImageState, config: CameraConfiguration | None) -> 'Units':
+        """The stored pitch describes one native pixel, independent of readout and zoom."""
+        step = config.sampling_factor if config else 1
+        if step is None or not valid_pixel_pitch(image.pixel_size_um):
+            return cls()
+        pitch = image.pixel_size_um * step
+        return cls(image.display_unit, pitch) if valid_pixel_pitch(pitch) else cls()
+
     @property
     def label(self) -> str:
         return 'µm' if self.name == 'um' else self.name
 
     def convert(self, value: float) -> float:
         return _convert_pixels_to_display_unit(value, self.name, self.pitch)
+
+    def format_length(self, pixels: float, *, digits: int = 1, signed: bool = False) -> str:
+        """Keep the same sensor-plane resolution when switching from µm to mm."""
+        places = digits + (3 if self.name == 'mm' else 0)
+        value = self.convert(pixels)
+        return f'{value:+.{places}f}' if signed else f'{value:.{places}f}'
 
     def cursor(self, frame, pixel) -> tuple[str, str, str, str]:
         position = _format_cursor_position_values(pixel, self.name, self.pitch)
@@ -383,13 +417,13 @@ def readouts(result: BeamResult | None, metric: str, gaussian: bool, units: Unit
     if result is None:
         return Readouts(names, {k: '—' if v else '' for k, v in names.items()}, alignment, '')
 
-    convert, label = units.convert, units.label
+    length, label = units.format_length, units.label
     current = widths(result, metric)
     values = dict(
-        centroid=f'({convert(result.centroid_x):.1f}, {convert(result.centroid_y):.1f}) {label}',
-        major=f'{convert(current.x):.2f} {label}' if current.valid else 'N/A',
-        minor=f'{convert(current.y):.2f} {label}' if current.valid else 'N/A',
-        theta=f'{image_axis_angle_degrees(current.theta):.1f}°' if current.valid else 'N/A',
+        centroid=f'({length(result.centroid_x)}, {length(result.centroid_y)}) {label}',
+        major=f'{length(current.x, digits=2)} {label}' if current.valid else 'N/A',
+        minor=f'{length(current.y, digits=2)} {label}' if current.valid else 'N/A',
+        theta=_format_axis_angle(current.theta) if current.valid else 'N/A',
         ellipt=f'{result.ellipticity:.4f}', peak=f'{result.peak_fluence:.0f}',
         power=f'{result.total_power:.0f}', r2='',
     )
@@ -403,22 +437,22 @@ def readouts(result: BeamResult | None, metric: str, gaussian: bool, units: Unit
     if reference is None:
         return Readouts(names, values, alignment, '')
 
-    alignment['ref_centroid'] = f'Ref  ({convert(reference.centroid_x):.1f}, {convert(reference.centroid_y):.1f})'
+    alignment['ref_centroid'] = f'Ref  ({length(reference.centroid_x)}, {length(reference.centroid_y)})'
     previous = None if reference.manual else widths(reference, metric)
     if previous is not None:
         prefix = '1/e² Diameter' if metric == '1/e²' else metric
         ref_width = f'{prefix} N/A'
         if previous.valid:
-            ref_width = f'{prefix} {convert(previous.x):.1f}×{convert(previous.y):.1f}'
+            ref_width = f'{prefix} {length(previous.x)}×{length(previous.y)}'
             if metric != 'FWHM':
-                ref_width += f'  θ {image_axis_angle_degrees(previous.theta):.1f}°'
+                ref_width += f'  θ {_format_axis_angle(previous.theta)}'
         alignment.update(ref_width=ref_width, ref_peak=f'Peak {reference.peak_fluence:.0f}')
     if not result.integration.accepted:
         return Readouts(names, values, alignment, '')
-    dx = convert(result.centroid_x - reference.centroid_x)
-    dy = convert(result.centroid_y - reference.centroid_y)
-    alignment.update(dx=f'Δx {dx:+.1f} {label}', dy=f'Δy {dy:+.1f} {label}')
-    overlays = dict(position=f'ΔXY {dx:+.1f}, {dy:+.1f} {label}',
+    dx = length(result.centroid_x - reference.centroid_x, signed=True)
+    dy = length(result.centroid_y - reference.centroid_y, signed=True)
+    alignment.update(dx=f'Δx {dx} {label}', dy=f'Δy {dy} {label}')
+    overlays = dict(position=f'ΔXY {dx}, {dy} {label}',
                     size='ΔSize N/A', theta='Δθ N/A')
     if previous is not None:
         if current.valid and previous.valid:
@@ -427,13 +461,13 @@ def readouts(result: BeamResult | None, metric: str, gaussian: bool, units: Unit
                 '1/e²': ('Diameter Major', 'Diameter Minor', '1/e² Diameter Maj/Min'),
                 'FWHM': ('FWHM X', 'FWHM Y', 'FWHM X/Y'),
             }[metric]
-            dw = convert(current.x - previous.x)
-            dh = convert(current.y - previous.y)
+            dw = length(current.x - previous.x, signed=True)
+            dh = length(current.y - previous.y, signed=True)
             angle = image_axis_angle_difference_degrees(current.theta, previous.theta)
-            overlays.update(size=f'Δ{pair_name} {dw:+.1f}, {dh:+.1f} {label}',
+            overlays.update(size=f'Δ{pair_name} {dw}, {dh} {label}',
                             theta=f'Δθ {angle:.1f}°')
-            alignment.update(dsz_maj=f'Δ{x_name} {dw:+.1f} {label}',
-                             dsz_min=f'Δ{y_name} {dh:+.1f} {label}',
+            alignment.update(dsz_maj=f'Δ{x_name} {dw} {label}',
+                             dsz_min=f'Δ{y_name} {dh} {label}',
                              dtheta='' if metric == 'FWHM' else overlays['theta'])
         else:
             alignment.update(dsz_maj='ΔDiameter Major N/A', dsz_min='ΔDiameter Minor N/A',

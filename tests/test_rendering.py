@@ -2,9 +2,11 @@
 
 import asyncio
 import base64
+from dataclasses import replace
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from xml.etree import ElementTree
 
 import cv2
 from matplotlib import colormaps
@@ -16,6 +18,7 @@ from beam_profiler.image_rendering import (
     resize_frame,
 )
 from tests.fake_camera import Gate
+from tests.test_beam_analysis import beam_result_for_overlay
 from tests.web_fixture import WebTest
 
 
@@ -168,6 +171,98 @@ class TestRenderUpdates(WebTest):
         self.assertEqual(self.view.live.alignment['ref_peak'].text, 'Peak 20')
         self.assertEqual(self.view.live.values['peak'].text, '40')
 
+    async def test_set_ref_uses_decoded_frame_even_when_a_newer_image_has_been_sent(self):
+        self.stream.configure(average=True, adaptive=False)
+        self.publish(10)
+        self.publish(30)
+        await self.render()
+        first = self.view.live.image.props['frame']['reference']
+        self.publish(80)
+        await self.render()
+        second = self.view.live.image.props['frame']['reference']
+        self.assertNotEqual(first, second)
+        self.view.on('reference', first)()
+        self.assertEqual(self.session.image.reference.peak_fluence, 20)
+        self.view.on('reference', second)()
+        self.assertEqual(self.session.image.reference.peak_fluence, 40)
+
+    async def test_reference_id_cannot_cross_settings_or_select_unavailable_frames(self):
+        self.stream.configure(adaptive=False)
+        self.publish(10)
+        await self.render()
+        stale = self.view.live.image.props['frame']['reference']
+        self.stream.configure(threshold=15)
+        self.publish(35)
+        await self.render()
+        for candidate in (stale, None, {}, ['bad'], True, 'unknown'):
+            self.view.on('reference', candidate)()
+            self.assertIsNone(self.session.image.reference)
+        previous = self.view.live.image.props['frame']['reference']
+        for value in range(40, 80):
+            self.publish(value)
+            await self.render()
+        self.view.on('reference', previous)()
+        self.assertIsNone(self.session.image.reference)
+        await self.click(self.browser, 'Set Ref')
+        self.assertEqual(self.session.image.reference.peak_fluence, 79)
+
+    async def test_image_and_measurement_labels_share_an_immutable_presentation(self):
+        self.stream.configure(adaptive=False)
+        self.publish(10)
+        await self.render()
+        live = self.view.live
+        first = live.image.props['frame']
+        peak = live.values['peak'].html_id
+        self.assertEqual(first['readouts'][peak], '10')
+        self.assertEqual(first['readouts'][live.names['major'].html_id], 'Major')
+        await self.click(self.browser, 'Set Ref')
+        self.publish(30)
+        await self.render()
+        second = live.image.props['frame']
+        self.assertEqual(first['readouts'][peak], '10')
+        self.assertEqual(second['readouts'][peak], '30')
+        self.assertEqual(second['readouts'][live.alignment['ref_peak'].html_id], 'Peak 10')
+        self.assertIn('ΔXY', second['svg'])
+        await self.cameras.stop(self.session)
+        await self.render()
+        self.assertIsNone(live.image.props['frame'])
+        self.assertEqual(live.image.props['placeholders'][peak], '—')
+        self.assertEqual(live.image.props['placeholders'][live.alignment['dx'].html_id], '')
+
+    async def test_selected_width_drives_both_live_and_reference_marks(self):
+        self.stream.configure(gaussian=True, adaptive=False)
+        sample = replace(beam_result_for_overlay(gaussian=True), fwhm_x=22, fwhm_y=8)
+        self.session.image.reference = Reference.measured(replace(sample, gauss_r2=0))
+        with patch.object(self.stream.analysis, 'analyzer', return_value=sample):
+            self.publish()
+        live = self.view.live
+
+        async def drawing(metric):
+            live.metric.value = metric
+            await self.render()
+            root = ElementTree.fromstring(f'<svg>{live.image.content}</svg>')
+            return root.find("g[@class='beam-marks']")
+
+        marks = await drawing('D4σ')
+        self.assertIn('+0.0', live.alignment['dsz_maj'].text)
+        self.assertEqual([float(el.get('rx')) for el in marks.findall('ellipse')], [20, 20])
+        marks = await drawing('1/e²')
+        self.assertIn('N/A', live.alignment['ref_width'].text)
+        self.assertEqual([float(el.get('rx')) for el in marks.findall('ellipse')], [16])
+        self.assertEqual(len(marks.findall('circle')), 2)
+        marks = await drawing('FWHM')
+        self.assertFalse(marks.findall('ellipse'))
+        spans = [(float(el.get('x2')) - float(el.get('x1')),
+                  float(el.get('y2')) - float(el.get('y1'))) for el in marks.findall('line')]
+        self.assertEqual(spans, [(22, 0), (0, 8)] * 2)
+        self.session.image.reference = Reference(15, 25)
+        self.view.state.width, self.view.state.height = 128, 96
+        marks = await drawing('FWHM')
+        spans = [(float(el.get('x2')) - float(el.get('x1')),
+                  float(el.get('y2')) - float(el.get('y1'))) for el in marks.findall('line')]
+        self.assertEqual(spans, [(128, 0), (0, 96), (44, 0), (0, 16)])
+        self.encode.assert_called()
+
     async def test_reference_cannot_use_an_unpresented_configuration(self):
         self.stream.configure(adaptive=False)
         self.publish(35)
@@ -285,6 +380,29 @@ class TestRenderUpdates(WebTest):
         self.assertIsNone(self.view.state.cursor)
         self.assertEqual((self.encode.call_count, self.draw.call_count), (3, 1))
 
+    async def test_binned_readouts_overlay_cursor_and_plots_share_one_effective_pitch(self):
+        self.stream.configure(adaptive=False)
+        status = self.session.manager.get_status
+        self.session.manager.get_status = lambda: replace(status(), binning=(2, 2))
+        await self.controls.set_exposure(self.session, 7000)
+        self.session.image.set_pitch(2.4)
+        self.session.image.set_unit('um')
+        self.session.image.reference = Reference(26.5, 20)
+        result = self.publish(53).result
+        await self.render()
+        self.mouse(image_x=8, image_y=4)
+        await self.render()
+        live = self.view.live
+        self.assertEqual(result.centroid_x, 31.5)
+        self.assertEqual(live.values['centroid'].text, '(151.2, 112.8) µm')
+        self.assertEqual(live.values['major'].text, f'{result.d4sigma_wx * 4.8:.2f} µm')
+        self.assertEqual(live.alignment['dx'].text, 'Δx +24.0 µm')
+        self.assertIn('ΔXY +24.0, +16.8 µm', live.image.content)
+        self.assertEqual([w.text for w in live.cursor[:2]], ['38.4 µm', '19.2 µm'])
+        self.assertEqual(live.cursor[-1].text, '53')
+        self.assertEqual(self.draw.call_args.args[1].convert(50), 240)
+        self.assertEqual(self.view.settings.pitch.value, 2.4)
+
     async def test_analysis_pause_preserves_view_but_moved_roi_and_takeover_reset_it(self):
         await self.controls.set_roi(self.session, 16, 12, 32, 24)
         self.publish()
@@ -374,6 +492,36 @@ class TestRenderUpdates(WebTest):
             await worker
         self.assertFalse(self.view.live.image.visible)
         self.assertNotEqual(self.view.live.image.source, 'old')
+
+    async def test_late_plot_cannot_return_after_analysis_error_and_recovery(self):
+        self.stream.configure(adaptive=False, average=True)
+        self.publish(50)
+        await self.tick(self.browser)
+        gate = Gate()
+
+        def slow_plot(*args):
+            gate.wait()
+            return '<svg>old profile</svg>', '<svg>old histogram</svg>'
+
+        self.draw.side_effect = slow_plot
+        worker = asyncio.create_task(self.view.update_plots())
+        try:
+            self.assertTrue(await asyncio.to_thread(gate.entered.wait, 2))
+            self.assertTrue(self.stream.report_analysis_error(self.stream.token, 'bad frame'))
+            await self.tick(self.browser)
+            self.assertFalse(self.view.live.image.visible)
+            recovered = self.publish(90)
+            await self.tick(self.browser)
+        finally:
+            gate.release.set()
+            await worker
+        self.assertEqual(self.view.live.values['peak'].text, '70')
+        self.assertFalse(any(widget.content for widget in self.view.live.plots))
+        self.assertIsNone(self.view.state.plot_key)
+        self.draw.side_effect = None
+        await self.view.update_plots()
+        self.assertIs(self.draw.call_args.args[0], recovered.result)
+        self.assertEqual(self.view.state.plots, 1)
 
     async def test_late_plot_after_takeover_is_discarded(self):
         self.publish()

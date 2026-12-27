@@ -98,8 +98,10 @@ class TestCursorReadout(unittest.TestCase):
 
         self.assertEqual(
             values,
-            ('1.2 mm', '0.6 mm', '(500, 250 px)'),
+            ('1.2000 mm', '0.6000 mm', '(500, 250 px)'),
         )
+        self.assertEqual(_format_cursor_position_values((1, 2), 'mm', 2.4),
+                         ('0.0024 mm', '0.0048 mm', '(1, 2 px)'))
 
     def test_uses_placeholder_without_a_cursor_pixel(self):
         self.assertEqual(

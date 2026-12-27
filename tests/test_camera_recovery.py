@@ -68,6 +68,12 @@ class TestAutoExposurePresentation(unittest.TestCase):
         )
         self.assertEqual(notification_type, 'positive')
 
+    def test_cancellation_shows_the_verified_value_without_reporting_a_fault(self):
+        message, kind = auto_exposure_notification(self.result(AutoExposureStatus.CANCELLED))
+        self.assertEqual(kind, 'info')
+        self.assertIn('cancelled', message)
+        self.assertIn('1234 us', message)
+
     def test_nonconverged_results_use_warning_or_error(self):
         warning_statuses = (
             AutoExposureStatus.NO_SIGNAL,
@@ -221,6 +227,11 @@ class TestAcquisitionHealth(unittest.TestCase):
         self.assertIn('no new frame',
                       acquisition_fault_reason(health, 10_000, now=106.1))
 
+    def test_rate_cannot_shorten_a_long_exposure_or_disable_timeouts(self):
+        for rate in (200.0, 0.0, -1.0, None, float('nan'), float('inf'), 1e-300):
+            with self.subTest(frame_rate=rate):
+                self.assertEqual(camera_stale_timeout(5_000_000, rate), 12.0)
+
 
 class TestRecoveryPolicy(unittest.TestCase):
     def test_retry_schedule_is_bounded(self):
@@ -236,6 +247,20 @@ class TestRecoveryPolicy(unittest.TestCase):
 
 
 class TestHeadlessRecovery(SessionTest):
+    async def test_rate_limited_stream_is_not_reopened_between_frames(self):
+        s = await self.cameras.connect(self.a, start=True)
+        s.config.status.frame_rate = 0.1
+        s.manager.publish(1)
+        last = s.manager.get_acquisition_health().last_frame_time
+        with patch('beam_profiler.camera_recovery.time') as clock:
+            clock.monotonic.return_value = last + 9.9
+            self.assertIsNone(self.cameras.recovery._current_fault(s))
+            clock.monotonic.return_value = last + 22.1
+            self.assertIn('no new frame', self.cameras.recovery._current_fault(s))
+            clock.monotonic.return_value = last + 0.1
+            s.manager.worker_alive = False
+            self.assertIn('thread stopped', self.cameras.recovery._current_fault(s))
+
     async def test_mac_recovery_after_serial_appears_preserves_state_and_later_stop(self):
         before = device('', mac='A0-B1-C2-D3-E4-F5')
         self.bus.devices = [before]
@@ -388,6 +413,149 @@ class TestHeadlessRecovery(SessionTest):
         self.bus.failures = {('A', 'roi')}
         await self.recover(a)
         self.assertIsNone(a.image.reference)
+
+    async def test_recovery_reports_ignored_writes_even_without_background(self):
+        a = await self.cameras.connect(self.a, start=True)
+        await self.controls.set_exposure(a, 12345)
+        await self.controls.set_gain(a, 3)
+        await self.controls.set_pixel_format(a, 'Mono12')
+        self.cameras.notifications.clear()
+        with (patch.object(self.driver, 'set_exposure', lambda cam, value: cam.exposure),
+              patch.object(self.driver, 'set_gain', lambda cam, value: cam.gain),
+              patch.object(self.driver, 'set_pixel_format', return_value=True)):
+            await self.recover(a)
+        self.assertIs(self.cameras.active, a)
+        self.assertEqual(a.config.status.exposure_us, 5000)
+        self.assertEqual(a.config.status.gain_value, 0)
+        self.assertEqual(a.config.status.pixel_format, 'Mono8')
+        notices = self.cameras.notifications
+        text = ' '.join(message for message, level in notices if level == 'warning')
+        for expected in ('exposure', '12345', '5000', 'gain', 'Mono12', 'Mono8'):
+            self.assertIn(expected, text)
+        self.assertFalse(any(level == 'positive' for _, level in notices))
+
+    async def test_failed_start_cannot_replace_the_next_recovery_target(self):
+        a = await self.cameras.connect(self.a, start=True)
+        await self.controls.set_exposure(a, 12345)
+        await self.capture(a, 7)
+        self.cameras.recovery.delays = (0, 0)
+        requested = []
+        write, start = self.driver.set_exposure, self.driver.start_streaming
+
+        def restore(cam, exposure):
+            requested.append(exposure)
+            if len(requested) == 1:
+                return cam.exposure
+            return write(cam, exposure)
+
+        def start_once_ready(cam):
+            start(cam)
+            if len(requested) == 1:
+                raise CameraError('First restart failed')
+
+        with (patch.object(self.driver, 'set_exposure', restore),
+              patch.object(self.driver, 'start_streaming', start_once_ready)):
+            await self.recover(a)
+        self.assertEqual(requested, [12345, 12345])
+        self.assertIs(self.cameras.active, a)
+        self.assertEqual(a.config.status.exposure_us, 12345)
+        self.assertEqual(a.dark_frame.mean(), 7)
+        self.assertEqual(self.bus.peak_streams, 1)
+
+    async def test_stop_retry_after_recovery_compares_fresh_values_before_reusing_background(self):
+        a = await self.cameras.connect(self.a, start=True)
+        await self.controls.set_exposure(a, 9000)
+        await self.capture(a, 7)
+        a.image.reference = Reference(8, 4)
+        self.cameras.recovery.delays = (0,)
+        start = self.driver.start_streaming
+
+        def failed_restart(cam):
+            start(cam)
+            self.bus.failures.add(('A', 'stop'))
+            raise CameraError('Start failed')
+
+        with patch.object(self.driver, 'start_streaming', failed_restart):
+            await self.recover(a)
+        self.assertEqual(a.phase, 'Stop failed')
+        self.assertEqual(a.dark_frame.mean(), 7)
+        self.assertIsNone(self.stream.analysis_job())
+        self.bus.failures.clear()
+        # Only the readback after the confirmed Stop sees this change.
+        a.manager.exposure = 5000
+        await self.cameras.stop(a)
+        self.assertEqual(a.phase, 'Standby')
+        self.assertFalse(a.desired_active or self.bus.streaming)
+        self.assertEqual(a.config.status.exposure_us, 5000)
+        self.assertIsNone(a.image.background)
+        self.assertEqual(a.image.reference, Reference(8, 4))
+        self.assertTrue(any('9000' in message and '5000' in message
+                            for message, level in self.cameras.notifications if level == 'warning'))
+        await self.cameras.start(a)
+        a.manager.publish(18)
+        self.assertTrue(self.stream.analysis.process_next())
+        self.assertEqual(self.stream.latest_analysis().result.peak_fluence, 18)
+
+    async def test_manual_reconnect_failure_preserves_roi_and_reference_for_retry(self):
+        a = await self.cameras.connect(self.a, start=True)
+        await self.controls.set_roi(a, 20, 15, 16, 12)
+        a.image.reference = Reference(3, 4)
+        self.bus.failures = {('A', 'roi'), ('A', 'start')}
+        with self.assertRaisesRegex(CameraError, 'start rejected'):
+            await self.cameras.reconnect(a)
+        self.assertIsNone(a.manager)
+        self.bus.failures.clear()
+        await self.cameras.reconnect(a)
+        self.assertEqual(a.config.roi, (12, 9, 16, 12))
+        self.assertEqual(a.image.reference, Reference(3, 4))
+        self.assertEqual(a.phase, 'Standby')
+
+    async def test_ignored_exposure_on_manual_reconnect_drops_incompatible_background(self):
+        a = await self.cameras.connect(self.a, start=True)
+        await self.controls.set_exposure(a, 9000)
+        await self.capture(a, 7)
+        a.image.reference = Reference(8, 4)
+        with patch.object(self.driver, 'set_exposure', lambda cam, value: cam.exposure):
+            await self.cameras.reconnect(a)
+        self.assertEqual(a.config.status.exposure_us, 5000)
+        self.assertIsNone(a.image.background)
+        self.assertEqual(a.image.reference, Reference(8, 4))
+
+    async def test_rejected_restore_reports_both_driver_error_and_actual_value(self):
+        a = await self.cameras.connect(self.a, start=True)
+        await self.controls.set_exposure(a, 12345)
+        self.bus.failures.add(('A', 'exposure'))
+        self.cameras.notifications.clear()
+        await self.recover(a)
+        self.assertEqual(a.config.status.exposure_us, 5000)
+        warning = next(msg for msg, _ in self.cameras.notifications if 'not fully restored' in msg)
+        for detail in ('exposure rejected', '12345', '5000'):
+            self.assertIn(detail, warning)
+
+    async def test_returning_camera_reports_changed_readout_indices_without_labels(self):
+        a = await self.cameras.connect(self.a, start=True)
+        await self.controls.set_readout(a, dict(port=2, speed_index=3, gain_index=1))
+        await self.capture(a, 5)
+        await self.cameras.disconnect(a)
+
+        def select_other_mode(cam, **settings):
+            cam.readout = dict(port=2, speed_index=0, gain_index=1)
+
+        with patch.object(self.driver, 'set_readout_config', select_other_mode):
+            a = await self.cameras.connect(self.a)
+        self.assertIsNone(a.image.background)
+        self.assertEqual(a.config.readout['speed_index'], 0)
+        self.assertTrue(any('speed_index' in msg for msg, _ in self.cameras.notifications))
+
+    async def test_ignored_roi_restore_warns_without_cached_image_data(self):
+        a = await self.cameras.connect(self.a, start=True)
+        await self.controls.set_roi(a, 20, 15, 16, 12)
+        self.cameras.notifications.clear()
+        with patch.object(self.driver, 'set_roi', lambda cam, *args: cam.roi):
+            await self.cameras.reconnect(a)
+        self.assertEqual(a.config.roi, (0, 0, 64, 48))
+        self.assertTrue(any('ROI' in msg and '64' in msg and level == 'warning'
+                            for msg, level in self.cameras.notifications))
 
     async def test_release_failure_preserves_exact_handle_and_stops_attempts(self):
         a = await self.cameras.connect(self.a, start=True)

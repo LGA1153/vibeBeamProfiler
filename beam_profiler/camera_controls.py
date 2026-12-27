@@ -5,124 +5,91 @@ from __future__ import annotations
 from dataclasses import replace
 import math
 import threading
-import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable, Literal
 
-from ._camera_base import CameraError, CameraStopError
-from .application_state import BackgroundSnapshot, CameraSession
+from ._camera_base import BaseCamera, CameraError
+from .application_state import READOUT_INDICES, BackgroundSnapshot, CameraConfiguration, CameraSession
 from .auto_exposure import AutoExposureResult, AutoExposureStatus
-from .camera_operations import (
-    apply_readback, check_config_file, load_config, read_camera_configuration, run_io,
-    save_config, set_readout,
-)
+from .camera_operations import check_config_file, load_config, run_io, save_config, set_readout
 from .control import Lease
 
 if TYPE_CHECKING:
     from .camera_session import CameraSessionController
 
 
-def _auto_expose(manager):
+_WriteKind = Literal['setting', 'roi', 'auto_exposure', 'save', 'load']
+
+
+def _auto_expose(manager: BaseCamera, *, cancel: threading.Event):
     # Match the driver's settling delay. The coordinator owns any restart.
-    time.sleep(0.2)
-    return manager.auto_exposure()
+    cancel.wait(0.2)
+    return manager.auto_exposure(cancel=cancel)
 
 
 class CameraControls:
     def __init__(self, cameras: CameraSessionController):
         self.cameras = cameras
 
-    async def _write(self, session: CameraSession, operation, *args,
-                     requires_frames=False, lease: Lease | None = None):
+    async def _write(self, session: CameraSession, operation: Callable, *args,
+                     kind: _WriteKind = 'setting', readout: dict | None = None,
+                     lease: Lease | None = None) -> tuple[object, CameraConfiguration]:
+        """Keep pause, validation and readback policy independent of callable identity."""
         cameras = self.cameras
         revision = session.revision
         async with cameras.operation('settings', session, lease):
             if revision != session.revision or not session.ready:
                 raise CameraError('Camera changed before the requested operation')
-            if operation in (save_config, load_config) and not session.manager.supports_config_files:
+            if kind in ('save', 'load') and not session.manager.supports_config_files:
                 raise CameraError('This camera does not support SDK configuration files')
-            if operation is load_config:
+            if kind == 'load':
                 check_config_file(self.config_path)
-            active = cameras.active is session
-            if requires_frames and not active:
+            if kind == 'auto_exposure' and cameras.active is not session:
                 raise CameraError('Start the selected camera first')
-            if active:
-                cameras.measurements.pause()
-            session.busy = True
-            try:
-                # A live write can leave both a cached frame and SDK buffers
-                # exposed under the old settings. MVS frame metadata may be zero.
-                if active:
-                    await cameras._stop_driver(session, temporary=True)
-                try:
-                    if isinstance(operation, str):
-                        result = await run_io(getattr(session.manager, operation), *args)
-                    else:
-                        result = await run_io(operation, session.manager, *args)
-                    if result is False:
-                        raise CameraError('Camera rejected the requested setting')
-                except Exception:
-                    await self.readback(session, operation, success=False)
-                    raise
-                await self.readback(session, operation, success=True)
-                return result
-            finally:
-                try:
-                    if active and cameras.active is session:
-                        await cameras.resume(session)
-                finally:
-                    session.busy = False
-
-    async def readback(self, session: CameraSession, operation=None, *, success=False) -> None:
-        """Refresh a stopped handle under the operation lock, including on Stop retry."""
-        cameras = self.cameras
-        manager = session.manager
-        if manager.stop_error:
-            session.stop_required = True
-            session.phase, session.error = 'Stop failed', manager.stop_error
-            session.desired_active = False
-            if cameras.active is session:
-                cameras.measurements.select(None)
-            raise CameraStopError(manager.stop_error)
-        try:
-            config = await run_io(read_camera_configuration, manager)
-        except Exception as exc:
-            # Without readback do not resume with the previous, possibly false settings.
-            session.phase, session.error = 'Readback failed', str(exc)
-            session.desired_active = False
-            if cameras.active is session:
-                cameras.measurements.select(None)
-            raise CameraError(f'Camera readback failed. Reconnect. {exc}') from exc
-        roi_write = operation in ('set_roi', 'reset_roi')
-        warnings = apply_readback(session, config, translate_reference=success and roi_write,
-                                  config_loaded=operation is load_config)
-        for warning in warnings:
-            cameras.notify(warning, 'warning')
-        if roi_write and success:
-            x, y, width, height = config.roi
-            aligned = getattr(manager, '_roi_aligned', False)
-            heading = 'ROI aligned to hardware' if aligned else 'ROI'
-            cameras.notify(f'{heading}: {width}x{height} center ({x + width//2},{y + height//2})',
-                           'warning' if aligned else 'info')
+            async with cameras.paused_for_settings(
+                    session, roi_write=kind == 'roi', config_loaded=kind == 'load',
+                    readout=readout) as manager:
+                if kind == 'auto_exposure':
+                    with session.capturing('auto_exposure') as cancel:
+                        if cameras.superseded(session):
+                            cancel.set()
+                        result = await run_io(operation, manager, *args, cancel=cancel)
+                else:
+                    result = await run_io(operation, manager, *args)
+                if result is False:
+                    raise CameraError('Camera rejected the requested setting')
+            if kind == 'roi':
+                x, y, width, height = session.config.roi
+                aligned = getattr(manager, '_roi_aligned', False)
+                heading = 'ROI aligned to hardware' if aligned else 'ROI'
+                cameras.notify(f'{heading}: {width}x{height} center ({x + width//2},{y + height//2})',
+                               'warning' if aligned else 'info')
+            # Capture this command's readback before releasing the operation lock.
+            return result, session.config
 
     async def set_exposure(self, session, value, *, lease=None):
         if value is None or not math.isfinite(value) or value <= 0:
             raise ValueError('Exposure must be positive and finite')
-        await self._write(session, 'set_exposure', float(value), lease=lease)
-        return session.config.status.exposure_us
+        _, config = await self._write(session, lambda cam: cam.set_exposure(float(value)), lease=lease)
+        return config.status.exposure_us
 
     async def set_gain(self, session, value, *, lease=None):
         if value is None or not math.isfinite(value):
             raise ValueError('Invalid gain')
-        await self._write(session, 'set_gain', value, lease=lease)
-        return session.config.status.gain_value
+        _, config = await self._write(session, lambda cam: cam.set_gain(value), lease=lease)
+        return config.status.gain_value
 
     async def auto_expose(self, session, *, lease=None):
-        result = await self._write(session, _auto_expose, requires_frames=True, lease=lease)
-        actual = session.config.status.exposure_us
-        if isinstance(result, AutoExposureResult) and not math.isclose(result.exposure_us, actual):
+        result, config = await self._write(session, _auto_expose, kind='auto_exposure', lease=lease)
+        actual = config.status.exposure_us
+        # PVCAM returns whole microseconds. A relative tolerance can hide a
+        # hardware tick on a long exposure.
+        tolerance = 0.0 if config.status.backend == 'photometrics' else 1e-9
+        if (isinstance(result, AutoExposureResult)
+                and not math.isclose(result.exposure_us, actual, rel_tol=tolerance)):
             # A failed write or rollback leaves only the final readback authoritative.
-            return replace(result, exposure_us=actual, status=AutoExposureStatus.EXPOSURE_WRITE_FAILED,
-                           detail=f'{result.detail} Final exposure readback was {actual:g} us.'.strip())
+            return replace(result, exposure_us=actual, peak_value=None,
+                           status=AutoExposureStatus.EXPOSURE_WRITE_FAILED,
+                           detail=f'{result.detail} Final exposure readback was {actual:.16g} us.'.strip())
         return result
 
     async def set_roi(self, session, cx, cy, width, height, *, lease=None):
@@ -134,24 +101,25 @@ class CameraControls:
         sw, sh = session.config.sensor_size
         if width <= 0 or height <= 0 or x < 0 or y < 0 or x + width > sw or y + height > sh:
             raise ValueError(f'ROI out of bounds (sensor {sw}x{sh})')
-        await self._write(session, 'set_roi', x, y, width, height, lease=lease)
-        return session.config.roi
+        _, config = await self._write(session, lambda cam: cam.set_roi(x, y, width, height),
+                                      kind='roi', lease=lease)
+        return config.roi
 
     async def reset_roi(self, session, *, lease=None):
-        await self._write(session, 'reset_roi', lease=lease)
-        return session.config.roi
+        _, config = await self._write(session, lambda cam: cam.reset_roi(), kind='roi', lease=lease)
+        return config.roi
 
     async def set_pixel_format(self, session, value, *, lease=None):
         if session.device.backend == 'photometrics':
             raise CameraError('Use readout settings to change pixel format')
-        await self._write(session, 'set_pixel_format', value, lease=lease)
-        if session.config.status.pixel_format != value:
-            raise CameraError(f'Actual pixel format is {session.config.status.pixel_format}')
+        _, config = await self._write(session, lambda cam: cam.set_pixel_format(value), lease=lease)
+        if config.status.pixel_format != value:
+            raise CameraError(f'Actual pixel format is {config.status.pixel_format}')
 
     async def set_readout(self, session, config, *, lease=None):
-        await self._write(session, set_readout, config, lease=lease)
-        for key in ('port', 'speed_index', 'gain_index'):
-            if config.get(key) is not None and session.config.readout.get(key) != config[key]:
+        _, actual = await self._write(session, set_readout, config, readout=config, lease=lease)
+        for key in READOUT_INDICES:
+            if config.get(key) is not None and actual.readout.get(key) != config[key]:
                 raise CameraError(f'Readout mismatch for {key}')
 
     @property
@@ -159,17 +127,19 @@ class CameraControls:
         return self.cameras.runtime_dir / 'camera_config.cfg'
 
     async def save_config(self, session, *, lease=None):
-        return await self._write(session, save_config, self.config_path, lease=lease)
+        result, _ = await self._write(session, save_config, self.config_path, kind='save', lease=lease)
+        return result
 
     async def load_config(self, session, *, lease=None):
-        return await self._write(session, load_config, self.config_path, lease=lease)
+        result, _ = await self._write(session, load_config, self.config_path, kind='load', lease=lease)
+        return result
 
     def clear_background(self, session: CameraSession, *, lease=None) -> None:
         cameras = self.cameras
         cameras._check(lease)
         if cameras.sessions.get(session.number) is not session:
             raise CameraError('Camera session has changed')
-        session.cancel_background()
+        session.cancel_capture(background_only=True)
         session.image.set_background(None)
         if cameras.active is session:
             cameras.measurements.invalidate()
@@ -186,18 +156,17 @@ class CameraControls:
             session.busy = True
             stream.pause()
             token = stream.token
-            cancel = session.background_cancel = threading.Event()
             try:
-                frame = await run_io(session.manager.capture_dark_frame, 10, cancel=cancel)
-                if frame is None or cancel.is_set():
-                    return False
-                record = await run_io(BackgroundSnapshot.captured, frame, session.identity, session.config)
-                if (cancel.is_set() or token != stream.token or session.image.background_version != version
-                        or cameras.superseded(session)):
-                    return False
-                session.image.set_background(record)
-                return True
+                with session.capturing('background') as cancel:
+                    frame = await run_io(session.manager.capture_dark_frame, 10, cancel=cancel)
+                    if frame is None or cancel.is_set():
+                        return False
+                    record = await run_io(BackgroundSnapshot.captured, frame, session.identity, session.config)
+                    if (cancel.is_set() or token != stream.token or session.image.background_version != version
+                            or cameras.superseded(session)):
+                        return False
+                    session.image.set_background(record)
+                    return True
             finally:
-                session.background_cancel = None
                 stream.resume()
                 session.busy = False

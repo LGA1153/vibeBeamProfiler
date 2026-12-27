@@ -20,6 +20,19 @@ class TestNumericControls(WebTest):
         self.settings = self.view.settings
         self.live = self.view.live
 
+    async def test_reversed_crop_distinguishes_sensor_edges_from_roi_edges(self):
+        status = self.camera.get_status
+        self.camera.get_status = lambda: replace(status(), reverse=(True, True))
+        await self.controls.set_roi(self.session, 16, 12, 32, 24)
+        self.view.sync()
+        self.assertEqual(self.session.config.roi, (0, 0, 32, 24))
+        sample = self.publish()
+        result = replace(sample.result, clipped_edges=('left', 'top', 'right', 'bottom'))
+        self.view._warnings(replace(sample, result=result))
+        detail = self.live.tips[1].text
+        for part in ('left ROI', 'top ROI', 'right sensor', 'bottom sensor'):
+            self.assertIn(part + ' edge', detail)
+
     async def test_first_background_capture_can_be_cleared_while_waiting_for_frames(self):
         waiting = threading.Event()
         self.camera.exposure = 800_000
@@ -63,6 +76,39 @@ class TestNumericControls(WebTest):
         await self.blur(field, None)
         self.assertIsNone(image.pixel_size_um)
         self.assertEqual(image.display_unit, 'px')
+
+    async def test_effective_pitch_follows_sampling_without_compounding_or_losing_manual_input(self):
+        await self.blur(self.settings.pitch, 2.4)
+        self.live.unit.value = 'µm'
+        original = self.camera.get_status
+        for change, pitch in ((dict(binning=(2, 2)), 4.8), (dict(binning=(2, 2)), 4.8),
+                              (dict(decimation=(4, 4)), 9.6), (dict(decimation=(2, 1)), None),
+                              (dict(binning=(1, 4)), None), (dict(reverse=(True, True)), 2.4),
+                              ({}, 2.4)):
+            with self.subTest(change=change):
+                self.camera.get_status = lambda: replace(original(), **change)
+                await self.controls.set_exposure(self.session, 7000)
+                self.view.sync()
+                self.assertEqual(self.settings.pitch.value, 2.4)
+                self.assertEqual(self.session.image.pixel_size_um, 2.4)
+                self.assertEqual(self.view.units.pitch, pitch)
+                self.assertEqual(self.live.unit.value, 'µm' if pitch else 'px')
+                self.assertEqual(self.live.unit.options, ['px', 'µm', 'mm'] if pitch else ['px'])
+                self.assertAlmostEqual(self.view.units.convert(50), 50 * (pitch or 1))
+
+    async def test_unknown_native_pitch_stays_in_pixels_even_with_verified_binning(self):
+        original = self.camera.get_status
+        self.camera.get_status = lambda: replace(original(), binning=(2, 2))
+        await self.controls.set_exposure(self.session, 7000)
+        self.view.sync()
+        self.assertEqual(self.live.unit.options, ['px'])
+        self.assertEqual(self.view.units.convert(50), 50)
+        await self.blur(self.settings.pitch, 2.4)
+        self.live.unit.value = 'mm'
+        self.assertAlmostEqual(self.view.units.convert(50), .24)
+        await self.blur(self.settings.pitch, None)
+        self.assertEqual(self.live.unit.options, ['px'])
+        self.assertEqual(self.view.units.convert(50), 50)
         self.assertEqual(self.live.unit.options, ['px'])
 
     async def test_empty_numeric_inputs_restore_current_values_without_writes(self):
@@ -123,6 +169,23 @@ class TestNumericControls(WebTest):
         self.assertEqual(self.live.limits.text, '44–830000')
         self.assertEqual((self.live.exposure.min, self.live.exposure.max), (44, 830000))
 
+    async def test_leaving_an_unchanged_field_outside_fallback_limits_never_writes(self):
+        self.camera.get_gain_info = lambda: dict(value=self.camera.gain, min=1, max=4, step=1)
+        for exposure, gain in ((10, 6), (950000, 1)):
+            with self.subTest(exposure=exposure, gain=gain):
+                self.camera.exposure, self.camera.gain = exposure, gain
+                apply_readback(self.session, read_camera_configuration(self.camera))
+                self.view.sync()
+                low, high = min(exposure, 44), max(exposure, 830000)
+                self.assertEqual(self.live.limits.text, f'{low}–{high}')
+                self.assertEqual(self.settings.exposure_range.text, f'{low} – {high} us')
+                events = self.bus.events.copy()
+                for field, value in ((self.live.exposure, exposure), (self.settings.gain, gain)):
+                    await self.blur(field, value)
+                    self.assertEqual(field.value, value)
+                self.assertEqual(self.bus.events, events)
+                self.assertEqual((self.camera.exposure, self.camera.gain), (exposure, gain))
+
     async def test_rounding_on_blur_cannot_write_past_the_camera_limits(self):
         gain = self.settings.gain
         for maximum in (23.981199, 23.987):
@@ -155,6 +218,26 @@ class TestNumericControls(WebTest):
         self.view.sync()
         self.assertTrue(self.settings.save.enabled)
         self.assertTrue(self.settings.load.enabled)
+
+    async def test_readout_menu_falls_back_to_indices_and_excludes_unusable_modes(self):
+        valid = dict(port=1, speed_index=2, gain_index=1)
+        self.camera.readout = {**valid, 'bit_depth': 8}
+        self.camera.get_supported_readout_configs = Mock(return_value=[
+            dict(port=1, gain_index=1), {**valid, 'gain_index': 0}, valid,
+            dict(port=0, speed_index=0, gain_index=2, port_name='Fast', bit_depth=12),
+        ])
+        apply_readback(self.session, read_camera_configuration(self.camera))
+        self.view.sync()
+        self.assertEqual(self.settings.readout.options, {
+            0: 'Port 1 | Speed 2 | Gain 1', 1: 'Fast | Speed 0 | Gain 2 | 12-bit'})
+        self.assertEqual(self.settings.readout.value, 0)
+        self.assertNotIn(('A', 'readout'), self.bus.events)
+        self.settings.readout.value = 1
+        await self.view.on('readout')()
+        self.assertEqual(self.camera.readout['port'], 0)
+        self.assertEqual(self.camera.readout['speed_index'], 0)
+        self.assertEqual(self.camera.readout['gain_index'], 2)
+        self.assertEqual(self.settings.readout.value, 1)
 
     async def test_manual_target_matches_the_sanitized_pixel_coordinates(self):
         self.live.x.value, self.live.y.value = 14, 19

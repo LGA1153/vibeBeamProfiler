@@ -15,6 +15,25 @@ from tests.web_fixture import WebTest
 
 
 class TestCameraSelection(WebTest):
+    async def test_status_keeps_sampling_and_flip_visible_until_native_mode_returns(self):
+        session = await self.cameras.connect(self.a, start=True)
+        session.image.set_pitch(2.4)
+        session.image.set_unit('um')
+        browser = self.build_page()
+        status = session.manager.get_status
+        for change, expected in ((dict(binning=(2, 2), reverse=(True, False)), 'Binning 2×2'),
+                                 (dict(decimation=(4, 1)), 'Decimation 4×1'), ({}, '')):
+            with self.subTest(change=change):
+                session.manager.get_status = lambda: replace(status(), **change)
+                await self.controls.set_exposure(session, 7000)
+                self.publish()
+                await self.tick(browser)
+                message = browser.view.live.status.text
+                self.assertIn(expected, message)
+                self.assertEqual('4.8 µm/px' in message, 'binning' in change)
+                self.assertEqual('px only' in message, 'decimation' in change)
+                self.assertEqual('Reverse X' in message, 'reverse' in change)
+
     def test_mac_only_device_does_not_display_a_placeholder_serial(self):
         d = device('N/A', mac='A0-B1-C2-D3-E4-F5')
         self.assertEqual(device_label(d, 2), '#2 [fake] Test · a0:b1:c2:d3:e4:f5')
@@ -270,8 +289,9 @@ class TestCameraSelection(WebTest):
         first, second = self.build_page(), self.build_page()
         gate = self.bus.gates['A', 'exposure'] = Gate()
 
-        def auto_expose():
+        def auto_expose(*, cancel):
             s.manager.set_exposure(6200)
+            self.assertFalse(cancel.is_set())
             return AutoExposureResult(AutoExposureStatus.CONVERGED, 6200, 204, 255, 3)
 
         s.manager.auto_exposure = auto_expose

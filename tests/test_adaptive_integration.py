@@ -26,6 +26,15 @@ def spot(x=130.25, y=120.75, *, peak=200, angle=0, major=7.5, minor=5, size=(256
 
 
 class TestNativeIntegration(unittest.TestCase):
+    def test_numpy_bit_depth_does_not_narrow_the_full_scale_or_change_saturation(self):
+        frame = np.zeros((32, 48), np.uint16)
+        frame[12, 19:23] = [254, 255, 4094, 4095]
+        for depth in (12, np.uint8(12), np.int8(12), np.uint16(12)):
+            for adaptive in (True, False):
+                with self.subTest(dtype=type(depth), adaptive=adaptive), np.errstate(over='raise'):
+                    result = analyze(frame, bit_depth=depth, adaptive=adaptive)
+                    self.assertEqual(result.saturated_pixel_count, 1)
+
     def test_two_column_image_is_not_an_opencv_contour(self):
         data = np.array([[1, 3], [2, 4], [5, 1]], np.float32)
         m = moments(data, 23, 11)
@@ -136,6 +145,42 @@ class TestNativeIntegration(unittest.TestCase):
                 self.assertGreater(x + w, 39)
                 expected = (31.5 * 64 * 200 + 38 * 8.25) / (64 * 200 + 8.25)
                 self.assertAlmostEqual(result.centroid_x, expected, places=11)
+
+    def test_decimal_threshold_does_not_round_down_to_a_dimmer_float32_pixel(self):
+        frame = np.zeros((64, 64), np.float32)
+        frame[28:36, 28:36] = 200
+        frame[31, 39] = frame[0, 39] = 16.3
+        stored = float(frame[31, 39])
+        self.assertLess(stored, 16.3)
+        for adaptive in (True, False):
+            with self.subTest(adaptive=adaptive):
+                above = analyze(frame, threshold=16.3, adaptive=adaptive)
+                self.assertTrue(above.integration.accepted)
+                self.assertEqual(above.centroid_x, 31.5)
+                self.assertEqual(above.clipped_edges, ())
+                equal = analyze(frame, threshold=stored, adaptive=adaptive)
+                self.assertEqual(equal.clipped_edges, ('top',))
+                extra = stored if adaptive else 2 * stored
+                expected = (64 * 200 * 31.5 + extra * 39) / (64 * 200 + extra)
+                self.assertAlmostEqual(equal.centroid_x, expected, places=10)
+
+    def test_subthreshold_float32_component_cannot_trigger_multiple_spots(self):
+        frame = np.zeros((128, 128), np.float32)
+        frame[56:72, 56:72] = 100
+        frame[13:19, 13:19] = 16.3
+        self.assertTrue(analyze(frame, threshold=16.3).integration.accepted)
+        equal = analyze(frame, threshold=float(frame[13, 13]))
+        self.assertEqual(equal.integration.status, 'multiple')
+
+    def test_single_sample_above_half_height_still_has_two_crossings(self):
+        frame = np.rint(spot(x=130, y=120, major=10, minor=.7))
+        for adaptive in (True, False):
+            with self.subTest(adaptive=adaptive):
+                result = analyze(frame, adaptive=adaptive)
+                self.assertTrue(result.integration.accepted)
+                # Profile around the peak is 72, 200, 72 with a zero baseline.
+                self.assertAlmostEqual(result.fwhm_y, 2 * (200 - 100) / (200 - 72))
+                self.assertGreater(result.fwhm_x, 20)
 
     def test_hot_pixel_does_not_replace_the_beam(self):
         frame = spot(peak=30)

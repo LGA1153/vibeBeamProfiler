@@ -3,10 +3,20 @@
 from dataclasses import asdict, dataclass, replace
 import json
 from pathlib import Path
-import tempfile
-import time
 
 from ._camera_base import DeviceInfo, _stable_camera_id
+from ._file_output import staged_output
+
+
+def _camera_record(pairs: list[tuple]) -> dict:
+    """Reject ambiguous fields instead of silently choosing the last occurrence."""
+    record = dict(pairs)
+    if len(record) == len(pairs):
+        return record
+    # Conflicting device records must never override an explicit opt-out.
+    if any(key == 'restore_last_camera' and value is False for key, value in pairs):
+        return {'restore_last_camera': False}
+    return {}
 
 
 @dataclass(frozen=True)
@@ -40,33 +50,29 @@ class StartupPreferences:
     @classmethod
     def read(cls, path: Path) -> 'StartupPreferences':
         try:
-            data = json.loads(path.read_text(encoding='utf-8'))
+            data = json.loads(path.read_text(encoding='utf-8-sig'), object_pairs_hook=_camera_record)
         except FileNotFoundError:
             return cls()
+        except RecursionError as exc:
+            raise ValueError('Invalid nesting in startup preferences') from exc
         if not isinstance(data, dict) or not isinstance(data.get('restore_last_camera'), bool):
             raise ValueError('Invalid startup preferences')
         last = data.get('last_camera')
-        return cls(data['restore_last_camera'], LastCamera.parse(last) if last is not None else None)
+        enabled = data['restore_last_camera']
+        try:
+            return cls(enabled, LastCamera.parse(last) if last is not None else None)
+        except ValueError:
+            # A corrupt device record cannot opt the user back into automatic startup.
+            if not enabled:
+                return cls(restore_last_camera=False)
+            raise
 
     def write(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, suffix='.tmp') as handle:
-            temp = Path(handle.name)
-        try:
+        # Windows readers can briefly deny replacement. Retry in the I/O worker.
+        with staged_output(path, retry_delays=(0.01, 0.025, 0.05, 0.1, 0.2)) as temp:
             temp.write_text(json.dumps(asdict(self), indent=2, ensure_ascii=False) + '\n',
                             encoding='utf-8')
-            # Windows readers can briefly deny replacement of the destination.
-            # Retry in the I/O worker, never truncate a valid previous choice.
-            for delay in (0.01, 0.025, 0.05, 0.1, 0.2, None):
-                try:
-                    temp.replace(path)
-                    break
-                except PermissionError:
-                    if delay is None:
-                        raise
-                    time.sleep(delay)
-        finally:
-            temp.unlink(missing_ok=True)
 
     def opened(self, device: DeviceInfo, active: bool) -> 'StartupPreferences':
         last = LastCamera(device.backend, device.stable_id, active) if device.stable_id else None

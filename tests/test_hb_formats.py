@@ -26,6 +26,7 @@ class TestHighBandwidthFormats(unittest.TestCase):
         ))
         self.camera = mvs.HikvisionCamera()
         self.camera._cam = Mock()
+        self.camera.get_enum_param = Mock(return_value=None)
         self.camera._cam.MV_CC_FreeImageBuffer.return_value = 0
 
     def test_signed_frame_and_unsigned_property_codes_use_same_native_range(self):
@@ -91,6 +92,21 @@ class TestHighBandwidthFormats(unittest.TestCase):
         self.camera._cam.MV_CC_ConvertPixelTypeEx.assert_not_called()
         self.assertFalse(frame_conversion_warning(snapshot.metadata))
 
+    def test_signed_mono_stream_is_released_without_publication_or_conversion(self):
+        def receive(frame, timeout):
+            self._receive_mono(frame)
+            frame.stFrameInfo.enPixelType = 0x01080002
+            frame.pBufAddr = (ctypes.c_int8 * 2)(-1, 0)
+            return 0
+
+        sdk = self.camera._cam
+        sdk.MV_CC_GetImageBuffer.side_effect = receive
+        self.camera._grab_loop()
+        self.assertIsNone(self.camera.get_frame_snapshot())
+        self.assertIn('Mono8_Signed', self.camera.get_acquisition_health().last_error)
+        sdk.MV_CC_FreeImageBuffer.assert_called_once()
+        sdk.MV_CC_ConvertPixelTypeEx.assert_not_called()
+
     def test_hb_mono_packed_keeps_native_low_bits_and_signed_frame_code(self):
         self.camera.expect_frame_format(2, 1, 0x810C0006)
         snapshot = self.grab_one(0x810C0006, bytes.fromhex('03 26 03'))
@@ -101,6 +117,63 @@ class TestHighBandwidthFormats(unittest.TestCase):
     def test_hb_decoder_must_preserve_the_advertised_adc_range(self):
         self.grab_one(0x810C0004, bytes.fromhex('ff ff ff'), expect_frame=False, output_code=0x010C0006)
         self.assertIn('HB decoder', self.camera.get_acquisition_health().last_error)
+
+    def test_hb_color_cannot_publish_a_misidentified_high_depth_mono_frame(self):
+        self.grab_one(0x81080009, b'\x00\x04\xff\x0f', expect_frame=False, output_code=0x01100005)
+        self.assertIn('HB decoder', self.camera.get_acquisition_health().last_error)
+
+    def test_truncated_hb_color_data_never_reaches_the_converter(self):
+        self.grab_one(0x82180014, bytes(5), expect_frame=False)
+        self.camera._cam.MV_CC_ConvertPixelTypeEx.assert_not_called()
+
+    def test_wrong_roi_is_rejected_before_allocating_an_hb_decode_buffer(self):
+        self.camera.expect_frame_format(2, 1, 0x81100005)
+        frame = SimpleNamespace(
+            pBufAddr=(ctypes.c_ubyte * 1)(0),
+            stFrameInfo=SimpleNamespace(nWidth=3, nHeight=2, nFrameLen=1, enPixelType=0x81100005))
+        with self.assertRaisesRegex(mvs.CameraError, 'ROI shape'):
+            self.camera._convert_frame_to_numpy(frame)
+        self.camera._cam.MV_CC_HBDecode.assert_not_called()
+
+    def test_extended_dimensions_do_not_wrap_in_pixels_or_metadata(self):
+        sdk = self.camera._cam
+
+        def receive(frame, timeout):
+            self._receive_mono(frame)
+            info = frame.stFrameInfo
+            info.nWidth, info.nHeight = width & 0xFFFF, height & 0xFFFF
+            info.nExtendWidth, info.nExtendHeight = width, height
+            info.nFrameLen = info.nFrameLenEx = width * height
+            frame.pBufAddr = (ctypes.c_ubyte * info.nFrameLen)()
+            frame.pBufAddr[-1] = 251
+            return 0
+
+        sdk.MV_CC_GetImageBuffer.side_effect = receive
+        for width, height in ((65537, 1), (1, 65536)):
+            with self.subTest(width=width, height=height):
+                self.camera.expect_frame_format(width, height, 0x01080001)
+                self.camera._exit = False
+                self.camera._grab_loop()
+                snap = self.camera.get_frame_snapshot()
+                self.assertIsNotNone(snap)
+                self.assertEqual(snap.frame.shape, (height, width))
+                self.assertEqual(snap.frame[-1, -1], 251)
+                self.assertEqual((snap.metadata['width'], snap.metadata['height']), (width, height))
+        self.assertEqual(sdk.MV_CC_FreeImageBuffer.call_count, 2)
+
+    def test_hb_lengths_cannot_wrap_the_sdk_32_bit_fields(self):
+        info = SimpleNamespace(nWidth=1, nHeight=1, nFrameLen=1, enPixelType=0x81100005,
+                               nFrameLenEx=2**32 + 1)
+        frame = SimpleNamespace(pBufAddr=(ctypes.c_ubyte * 1)(0), stFrameInfo=info)
+        with self.assertRaisesRegex(mvs.CameraError, '32-bit'):
+            self.camera._convert_frame_to_numpy(frame)
+        info.nFrameLenEx = 1
+        info.nWidth, info.nHeight = 65535, 65535
+        # Do not actually allocate this size even if the guard regresses.
+        with patch.object(mvs, 'c_ubyte', object()):
+            with self.assertRaisesRegex(mvs.CameraError, '32-bit'):
+                self.camera._convert_frame_to_numpy(frame)
+        self.camera._cam.MV_CC_HBDecode.assert_not_called()
 
     def test_hb_bayer_preserves_color_warning(self):
         def convert(params):
@@ -162,6 +235,28 @@ class TestHighBandwidthFormats(unittest.TestCase):
         self.camera.expect_frame_format(2, 1, 0x010C0006)
         np.testing.assert_array_equal(self.camera._grab_single_frame(1000), [[4095, 4095]])
         self.assertEqual(sdk.MV_CC_FreeImageBuffer.call_count, 3)
+
+    def test_stale_stream_exposure_is_discarded_but_absent_metadata_is_allowed(self):
+        sdk = self.camera._cam
+        self.camera.expect_frame_format(2, 1, 0x01080001, exposure_us=5000)
+
+        def receive(frame, timeout):
+            self._receive_mono(frame)
+            frame.stFrameInfo.fExposureTime = exposure
+            return 0
+
+        sdk.MV_CC_GetImageBuffer.side_effect = receive
+        for exposure in (100, float('nan'), 0, 5000):
+            with self.subTest(exposure=exposure):
+                self.camera._exit = False
+                self.camera._grab_loop()
+                snapshot = self.camera.get_frame_snapshot()
+                if exposure in (0, 5000):
+                    self.assertEqual(snapshot.metadata['exposure'], exposure)
+                else:
+                    self.assertIsNone(snapshot)
+                    self.assertIn('exposure', self.camera.get_acquisition_health().last_error)
+        self.assertEqual(sdk.MV_CC_FreeImageBuffer.call_count, 4)
 
     def test_packet_loss_never_publishes_a_plausible_but_incomplete_frame(self):
         sdk = self.camera._cam

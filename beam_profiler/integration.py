@@ -130,7 +130,9 @@ def _components(image: np.ndarray, row_peaks: np.ndarray, cutoff: float,
         if count < MIN_COMPONENT_PIXELS:
             continue
         patch = band[y:y+h, x:x+w]
-        if threshold > cutoff and not np.any((patch >= threshold) & active):
+        # Compare the measured value in the precision of the user's threshold.
+        # An array comparison can silently round the threshold down to float32.
+        if threshold > cutoff and float(patch[active].max()) < threshold:
             continue
         regions.append((left + x, top + y, w, h))
         if first is None:
@@ -193,10 +195,12 @@ def integrate(signed: np.ndarray, row_peaks: np.ndarray,
     box = seed.window()
     if reason := invalid(box):
         return Integration(reason), None, None
-    # THRESH_TOZERO is strict. Move the cutoff one representable step down
-    # to retain pixels equal to Thr. At zero we only need to clip negatives.
+    # THRESH_TOZERO is strict. Use the largest pixel value strictly below
+    # Thr. Casting a decimal threshold to float32 can already round it down.
     scalar = signed.dtype.type
-    cutoff = float(np.nextafter(scalar(threshold), scalar(-np.inf))) if threshold > 0 else 0.0
+    cutoff = float(scalar(threshold)) if threshold > 0 else 0.0
+    if threshold > 0 and cutoff >= threshold:
+        cutoff = float(np.nextafter(scalar(cutoff), scalar(-np.inf)))
     previous = None
     dc = dw = None
     for step in range(1, MAX_ITERATIONS + 1):
